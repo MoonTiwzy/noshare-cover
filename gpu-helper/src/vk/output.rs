@@ -26,7 +26,7 @@ pub const DRM_FORMAT_MOD_INVALID: u64 = 0x00ff_ffff_ffff_ffff;
 
 /// Ring sizing bounds: target 3 surfaces in steady state, hard cap 20 held (16 max DPB
 /// reorder depth + display/mailbox/preroll headroom; allocated lazily), keep up to 5 free
-/// (avoids DMA-BUF / EGLImage cache churn across H.264 B-frame bursts; trimmed on `trim_free`).
+/// (avoids DMA-BUF / EGLImage churn across H.264 B-frame decode bursts; trimmed on `trim_free`).
 pub const RING_TARGET: usize = 3;
 pub const MAX_OUT: usize = 20;
 pub const FREE_KEEP: usize = 5;
@@ -234,6 +234,7 @@ struct OutBuf {
     view: vk::VkImageView,
     mem: vk::VkDeviceMemory,
     mem_size: vk::VkDeviceSize,
+    in_vram: bool,
     dmabuf_fd: OwnedFd,
     drm_fourcc: u32,
     modifier: u64,
@@ -258,9 +259,10 @@ impl OutBuf {
                 self.image = vk::VkImage::NULL;
             }
         }
-        ctx.free_memory(self.mem, self.mem_size);
+        ctx.free_memory_with_vram(self.mem, self.mem_size, self.in_vram);
         self.mem = vk::VkDeviceMemory::NULL;
         self.mem_size = 0;
+        self.in_vram = false;
     }
 }
 
@@ -269,6 +271,7 @@ struct Tier2Scratch {
     view: vk::VkImageView,
     mem: vk::VkDeviceMemory,
     mem_size: vk::VkDeviceSize,
+    in_vram: bool,
     width: u32,
     height: u32,
 }
@@ -286,9 +289,10 @@ impl Tier2Scratch {
                 self.image = vk::VkImage::NULL;
             }
         }
-        ctx.free_memory(self.mem, self.mem_size);
+        ctx.free_memory_with_vram(self.mem, self.mem_size, self.in_vram);
         self.mem = vk::VkDeviceMemory::NULL;
         self.mem_size = 0;
+        self.in_vram = false;
     }
 }
 
@@ -297,9 +301,11 @@ struct BgraStaging {
     view: vk::VkImageView,
     img_mem: vk::VkDeviceMemory,
     img_mem_size: vk::VkDeviceSize,
+    img_in_vram: bool,
     buffer: vk::VkBuffer,
     buf_mem: vk::VkDeviceMemory,
     buf_mem_size: vk::VkDeviceSize,
+    buf_in_vram: bool,
     mapped: *mut u8,
     host_coherent: bool,
     width: u32,
@@ -330,12 +336,14 @@ impl BgraStaging {
                 self.image = vk::VkImage::NULL;
             }
         }
-        ctx.free_memory(self.buf_mem, self.buf_mem_size);
+        ctx.free_memory_with_vram(self.buf_mem, self.buf_mem_size, self.buf_in_vram);
         self.buf_mem = vk::VkDeviceMemory::NULL;
         self.buf_mem_size = 0;
-        ctx.free_memory(self.img_mem, self.img_mem_size);
+        self.buf_in_vram = false;
+        ctx.free_memory_with_vram(self.img_mem, self.img_mem_size, self.img_in_vram);
         self.img_mem = vk::VkDeviceMemory::NULL;
         self.img_mem_size = 0;
+        self.img_in_vram = false;
     }
 
     fn byte_len(&self) -> usize {
@@ -672,10 +680,7 @@ impl OutputRing {
 
 impl Drop for OutputRing {
     fn drop(&mut self) {
-        // SAFETY: ensure GPU is idle before freeing output ring images/memory.
-        unsafe {
-            let _ = (self.ctx.dev_fn.device_wait_idle)(self.ctx.device);
-        }
+        self.ctx.wait_compute_queue_idle();
         self.teardown_all();
     }
 }
@@ -1043,6 +1048,8 @@ fn alloc_out_buf(
         return Err("no memory type for DMA-BUF output image".to_owned());
     };
 
+    let in_vram = ctx.is_memory_device_local(mem_type);
+
     // Always use dedicated allocation for exported DMA-BUF images.
     let export_ai = vk::VkExportMemoryAllocateInfo {
         handle_types: vk::VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
@@ -1074,7 +1081,7 @@ fn alloc_out_buf(
     if let Err(e) = vk::vk_ok(r) {
         // SAFETY: cleanup on failure.
         unsafe { (ctx.dev_fn.destroy_image)(ctx.device, image, null()) };
-        ctx.free_memory(mem, size);
+        ctx.free_memory_with_vram(mem, size, in_vram);
         return Err(format!(
             "vkBindImageMemory (dmabuf): {}",
             vk::vk_result_name(e)
@@ -1086,7 +1093,7 @@ fn alloc_out_buf(
         let Some(get_mod) = ctx.dev_fn.get_image_drm_format_modifier_properties_ext else {
             // SAFETY: cleanup on missing extension entry point.
             unsafe { (ctx.dev_fn.destroy_image)(ctx.device, image, null()) };
-            ctx.free_memory(mem, size);
+            ctx.free_memory_with_vram(mem, size, in_vram);
             return Err("missing vkGetImageDrmFormatModifierPropertiesEXT".to_owned());
         };
         let mut mp = vk::VkImageDrmFormatModifierPropertiesEXT::default();
@@ -1095,7 +1102,7 @@ fn alloc_out_buf(
         if let Err(e) = vk::vk_ok(r) {
             // SAFETY: cleanup on failure.
             unsafe { (ctx.dev_fn.destroy_image)(ctx.device, image, null()) };
-            ctx.free_memory(mem, size);
+            ctx.free_memory_with_vram(mem, size, in_vram);
             return Err(format!(
                 "vkGetImageDrmFormatModifierPropertiesEXT: {}",
                 vk::vk_result_name(e)
@@ -1142,13 +1149,13 @@ fn alloc_out_buf(
     if let Err(e) = vk::vk_ok(r) {
         // SAFETY: cleanup on failure.
         unsafe { (ctx.dev_fn.destroy_image)(ctx.device, image, null()) };
-        ctx.free_memory(mem, size);
+        ctx.free_memory_with_vram(mem, size, in_vram);
         return Err(format!("vkGetMemoryFdKHR: {}", vk::vk_result_name(e)));
     }
     if raw_fd < 0 {
         // SAFETY: cleanup on failure.
         unsafe { (ctx.dev_fn.destroy_image)(ctx.device, image, null()) };
-        ctx.free_memory(mem, size);
+        ctx.free_memory_with_vram(mem, size, in_vram);
         return Err("vkGetMemoryFdKHR returned negative fd".to_owned());
     }
     // SAFETY: `raw_fd` is a brand-new owned DMA-BUF file descriptor returned by Vulkan.
@@ -1176,7 +1183,7 @@ fn alloc_out_buf(
         if let Err(e) = vk::vk_ok(r) {
             // SAFETY: cleanup on failure (`dmabuf_fd` drops automatically).
             unsafe { (ctx.dev_fn.destroy_image)(ctx.device, image, null()) };
-            ctx.free_memory(mem, size);
+            ctx.free_memory_with_vram(mem, size, in_vram);
             return Err(format!(
                 "vkCreateImageView (dmabuf): {}",
                 vk::vk_result_name(e)
@@ -1189,6 +1196,7 @@ fn alloc_out_buf(
         view,
         mem,
         mem_size: size,
+        in_vram,
         dmabuf_fd,
         drm_fourcc: plan.drm_fourcc,
         modifier,
@@ -1202,19 +1210,21 @@ fn alloc_out_buf(
 }
 
 fn alloc_tier2_scratch(ctx: &VkContext, width: u32, height: u32) -> Result<Tier2Scratch, String> {
-    let (image, view, mem, mem_size) = alloc_optimal_rgba8_storage(ctx, width, height)?;
+    let (image, view, mem, mem_size, in_vram) = alloc_optimal_rgba8_storage(ctx, width, height)?;
     Ok(Tier2Scratch {
         image,
         view,
         mem,
         mem_size,
+        in_vram,
         width,
         height,
     })
 }
 
 fn alloc_bgra_staging(ctx: &VkContext, width: u32, height: u32) -> Result<BgraStaging, String> {
-    let (image, view, img_mem, img_mem_size) = alloc_optimal_rgba8_storage(ctx, width, height)?;
+    let (image, view, img_mem, img_mem_size, img_in_vram) =
+        alloc_optimal_rgba8_storage(ctx, width, height)?;
     let byte_len = u64::from(width) * u64::from(height) * 4;
     let buf_ci = vk::VkBufferCreateInfo {
         size: byte_len.max(16),
@@ -1233,7 +1243,7 @@ fn alloc_bgra_staging(ctx: &VkContext, width: u32, height: u32) -> Result<BgraSt
             (ctx.dev_fn.destroy_image_view)(ctx.device, view, null());
             (ctx.dev_fn.destroy_image)(ctx.device, image, null());
         }
-        ctx.free_memory(img_mem, img_mem_size);
+        ctx.free_memory_with_vram(img_mem, img_mem_size, img_in_vram);
         return Err(format!(
             "vkCreateBuffer (bgra readback): {}",
             vk::vk_result_name(e)
@@ -1245,16 +1255,18 @@ fn alloc_bgra_staging(ctx: &VkContext, width: u32, height: u32) -> Result<BgraSt
     unsafe { (ctx.dev_fn.get_buffer_memory_requirements)(ctx.device, buffer, &raw mut req) };
 
     let mem_type = ctx
-        .find_memory_type(
+        .find_memory_type_avoiding(
             req.memory_type_bits,
-            vk::VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT,
-            vk::VK_MEMORY_PROPERTY_HOST_CACHED_BIT | vk::VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+            vk::VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | vk::VK_MEMORY_PROPERTY_HOST_CACHED_BIT,
+            vk::VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+            vk::VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
         )
         .or_else(|| {
-            ctx.find_memory_type(
+            ctx.find_memory_type_avoiding(
                 req.memory_type_bits,
                 vk::VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT,
-                vk::VK_MEMORY_PROPERTY_HOST_CACHED_BIT,
+                vk::VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                vk::VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
             )
         });
     let Some(mem_type) = mem_type else {
@@ -1264,10 +1276,11 @@ fn alloc_bgra_staging(ctx: &VkContext, width: u32, height: u32) -> Result<BgraSt
             (ctx.dev_fn.destroy_image_view)(ctx.device, view, null());
             (ctx.dev_fn.destroy_image)(ctx.device, image, null());
         }
-        ctx.free_memory(img_mem, img_mem_size);
+        ctx.free_memory_with_vram(img_mem, img_mem_size, img_in_vram);
         return Err("no HOST_VISIBLE memory type for BGRA readback".to_owned());
     };
     let host_coherent = ctx.is_memory_host_coherent(mem_type);
+    let buf_in_vram = ctx.is_memory_device_local(mem_type);
     let buf_mem_size = req.size.max(byte_len);
     let ai = vk::VkMemoryAllocateInfo {
         allocation_size: buf_mem_size,
@@ -1283,7 +1296,7 @@ fn alloc_bgra_staging(ctx: &VkContext, width: u32, height: u32) -> Result<BgraSt
                 (ctx.dev_fn.destroy_image_view)(ctx.device, view, null());
                 (ctx.dev_fn.destroy_image)(ctx.device, image, null());
             }
-            ctx.free_memory(img_mem, img_mem_size);
+            ctx.free_memory_with_vram(img_mem, img_mem_size, img_in_vram);
             return Err(err);
         }
     };
@@ -1296,8 +1309,8 @@ fn alloc_bgra_staging(ctx: &VkContext, width: u32, height: u32) -> Result<BgraSt
             (ctx.dev_fn.destroy_image_view)(ctx.device, view, null());
             (ctx.dev_fn.destroy_image)(ctx.device, image, null());
         }
-        ctx.free_memory(buf_mem, buf_mem_size);
-        ctx.free_memory(img_mem, img_mem_size);
+        ctx.free_memory_with_vram(buf_mem, buf_mem_size, buf_in_vram);
+        ctx.free_memory_with_vram(img_mem, img_mem_size, img_in_vram);
         return Err(format!(
             "vkBindBufferMemory (bgra readback): {}",
             vk::vk_result_name(e)
@@ -1323,8 +1336,8 @@ fn alloc_bgra_staging(ctx: &VkContext, width: u32, height: u32) -> Result<BgraSt
             (ctx.dev_fn.destroy_image_view)(ctx.device, view, null());
             (ctx.dev_fn.destroy_image)(ctx.device, image, null());
         }
-        ctx.free_memory(buf_mem, buf_mem_size);
-        ctx.free_memory(img_mem, img_mem_size);
+        ctx.free_memory_with_vram(buf_mem, buf_mem_size, buf_in_vram);
+        ctx.free_memory_with_vram(img_mem, img_mem_size, img_in_vram);
         return Err(format!(
             "vkMapMemory (bgra readback): {}",
             vk::vk_result_name(e)
@@ -1336,9 +1349,11 @@ fn alloc_bgra_staging(ctx: &VkContext, width: u32, height: u32) -> Result<BgraSt
         view,
         img_mem,
         img_mem_size,
+        img_in_vram,
         buffer,
         buf_mem,
         buf_mem_size,
+        buf_in_vram,
         mapped: mapped_void.cast(),
         host_coherent,
         width,
@@ -1356,6 +1371,7 @@ fn alloc_optimal_rgba8_storage(
         vk::VkImageView,
         vk::VkDeviceMemory,
         vk::VkDeviceSize,
+        bool,
     ),
     String,
 > {
@@ -1395,6 +1411,7 @@ fn alloc_optimal_rgba8_storage(
         unsafe { (ctx.dev_fn.destroy_image)(ctx.device, image, null()) };
         return Err("no memory type for rgba8 scratch image".to_owned());
     };
+    let in_vram = ctx.is_memory_device_local(mem_type);
     let ai = vk::VkMemoryAllocateInfo {
         allocation_size: size,
         memory_type_index: mem_type,
@@ -1413,7 +1430,7 @@ fn alloc_optimal_rgba8_storage(
     if let Err(e) = vk::vk_ok(r) {
         // SAFETY: cleanup on failure.
         unsafe { (ctx.dev_fn.destroy_image)(ctx.device, image, null()) };
-        ctx.free_memory(mem, size);
+        ctx.free_memory_with_vram(mem, size, in_vram);
         return Err(format!(
             "vkBindImageMemory (rgba8 scratch): {}",
             vk::vk_result_name(e)
@@ -1440,13 +1457,13 @@ fn alloc_optimal_rgba8_storage(
     if let Err(e) = vk::vk_ok(r) {
         // SAFETY: cleanup on failure.
         unsafe { (ctx.dev_fn.destroy_image)(ctx.device, image, null()) };
-        ctx.free_memory(mem, size);
+        ctx.free_memory_with_vram(mem, size, in_vram);
         return Err(format!(
             "vkCreateImageView (rgba8 scratch): {}",
             vk::vk_result_name(e)
         ));
     }
-    Ok((image, view, mem, size))
+    Ok((image, view, mem, size, in_vram))
 }
 
 #[cfg(test)]
@@ -1545,6 +1562,8 @@ mod tests {
     #[test]
     fn ring_capacity_covers_max_dpb_reorder_burst() {
         const { assert!(MAX_OUT == 20) };
+        const { assert!(RING_TARGET == 3) };
+        const { assert!(FREE_KEEP == 5) };
         const { assert!(MAX_OUT >= 16 + RING_TARGET) };
         const { assert!(FREE_KEEP <= MAX_OUT) };
     }

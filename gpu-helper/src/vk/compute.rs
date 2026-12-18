@@ -8,7 +8,7 @@
 use std::ptr::null;
 use std::sync::Arc;
 
-use super::device::VkContext;
+use super::device::{SharedComputeObjects, VkContext};
 use super::output::{ComputePostOp, DmaBufAcquireErr, OutputHandle, OutputRing, OutputShaderPath};
 use super::session::{DisplayTarget, VideoSession};
 use super::shader::{
@@ -49,15 +49,11 @@ pub struct ConvertOutcome {
     pub dmabuf_disabled_reason: Option<String>,
 }
 
-/// Owns the Vulkan compute pipeline (`yuv_to_rgb.comp`), immutable sampler,
-/// descriptor set, and compute queue command buffer + fence.
+/// Per-stream compute execution state referencing device-shared immutable shader pipelines,
+/// owning only a reusable descriptor set, command pool/buffer, and fence on `ctx.compute_qf`.
 pub struct ComputePipeline {
     ctx: Arc<VkContext>,
-    sampler: vk::VkSampler,
-    set_layout: vk::VkDescriptorSetLayout,
-    pipe_layout: vk::VkPipelineLayout,
-    pipe_rgba8: vk::VkPipeline,
-    pipe_formatless: Option<vk::VkPipeline>,
+    shared: SharedComputeObjects,
     desc_pool: vk::VkDescriptorPool,
     desc_set: vk::VkDescriptorSet,
     cmd_pool: vk::VkCommandPool,
@@ -65,20 +61,18 @@ pub struct ComputePipeline {
     fence: vk::VkFence,
 }
 
-// SAFETY: `ComputePipeline` owns its Vulkan handles and is serialized on the decoder thread.
+// SAFETY: `ComputePipeline` owns its per-stream Vulkan handles and shares immutable handles
+// owned by `ctx`; serialized on the decoder thread.
 unsafe impl Send for ComputePipeline {}
 
 impl ComputePipeline {
-    /// Compile the embedded SPIR-V compute shaders and allocate the reusable
-    /// descriptor set, command pool, command buffer, and fence on `ctx.compute_qf`.
+    /// Acquire device-shared compiled SPIR-V compute pipelines from `ctx` and allocate
+    /// per-stream descriptor set, command pool, command buffer, and fence on `ctx.compute_qf`.
     pub fn new(ctx: Arc<VkContext>) -> Result<Self, String> {
+        let shared = ctx.get_or_init_compute_objects(create_shared_compute_objects)?;
         let mut this = Self {
             ctx: Arc::clone(&ctx),
-            sampler: vk::VkSampler::NULL,
-            set_layout: vk::VkDescriptorSetLayout::NULL,
-            pipe_layout: vk::VkPipelineLayout::NULL,
-            pipe_rgba8: vk::VkPipeline::NULL,
-            pipe_formatless: None,
+            shared,
             desc_pool: vk::VkDescriptorPool::NULL,
             desc_set: vk::VkDescriptorSet::NULL,
             cmd_pool: vk::VkCommandPool::NULL,
@@ -86,106 +80,7 @@ impl ComputePipeline {
             fence: vk::VkFence::NULL,
         };
 
-        // 1. Immutable LINEAR / CLAMP_TO_EDGE sampler for Y and UV plane sampling.
-        let samp_ci = vk::VkSamplerCreateInfo {
-            mag_filter: vk::VK_FILTER_LINEAR,
-            min_filter: vk::VK_FILTER_LINEAR,
-            mipmap_mode: vk::VK_SAMPLER_MIPMAP_MODE_NEAREST,
-            address_mode_u: vk::VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
-            address_mode_v: vk::VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
-            address_mode_w: vk::VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
-            max_lod: 0.0,
-            border_color: vk::VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK,
-            unnormalized_coordinates: vk::VK_FALSE,
-            ..Default::default()
-        };
-        // SAFETY: `ctx.device` is live and `samp_ci` lives on stack.
-        let r = unsafe {
-            (ctx.dev_fn.create_sampler)(
-                ctx.device,
-                &raw const samp_ci,
-                null(),
-                &raw mut this.sampler,
-            )
-        };
-        vk::vk_ok(r).map_err(|e| format!("vkCreateSampler: {}", vk::vk_result_name(e)))?;
-
-        // 2. Descriptor set layout: binding 0 (Y), binding 1 (UV), binding 2 (DST storage image).
-        let bindings = [
-            vk::VkDescriptorSetLayoutBinding {
-                binding: 0,
-                descriptor_type: vk::VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-                descriptor_count: 1,
-                stage_flags: vk::VK_SHADER_STAGE_COMPUTE_BIT,
-                p_immutable_samplers: &raw const this.sampler,
-            },
-            vk::VkDescriptorSetLayoutBinding {
-                binding: 1,
-                descriptor_type: vk::VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-                descriptor_count: 1,
-                stage_flags: vk::VK_SHADER_STAGE_COMPUTE_BIT,
-                p_immutable_samplers: &raw const this.sampler,
-            },
-            vk::VkDescriptorSetLayoutBinding {
-                binding: 2,
-                descriptor_type: vk::VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
-                descriptor_count: 1,
-                stage_flags: vk::VK_SHADER_STAGE_COMPUTE_BIT,
-                p_immutable_samplers: null(),
-            },
-        ];
-        let dsl_ci = vk::VkDescriptorSetLayoutCreateInfo {
-            binding_count: bindings.len() as u32,
-            p_bindings: bindings.as_ptr(),
-            ..Default::default()
-        };
-        // SAFETY: `dsl_ci` and `bindings` live on stack; `this.sampler` is live.
-        let r = unsafe {
-            (ctx.dev_fn.create_descriptor_set_layout)(
-                ctx.device,
-                &raw const dsl_ci,
-                null(),
-                &raw mut this.set_layout,
-            )
-        };
-        vk::vk_ok(r)
-            .map_err(|e| format!("vkCreateDescriptorSetLayout: {}", vk::vk_result_name(e)))?;
-
-        // 3. Pipeline layout with 128-byte push constants (exact Vulkan 1.0 minimum budget).
-        let push_range = vk::VkPushConstantRange {
-            stage_flags: vk::VK_SHADER_STAGE_COMPUTE_BIT,
-            offset: 0,
-            size: 128,
-        };
-        let pl_ci = vk::VkPipelineLayoutCreateInfo {
-            set_layout_count: 1,
-            p_set_layouts: &raw const this.set_layout,
-            push_constant_range_count: 1,
-            p_push_constant_ranges: &raw const push_range,
-            ..Default::default()
-        };
-        // SAFETY: `pl_ci`, `this.set_layout`, and `push_range` are live.
-        let r = unsafe {
-            (ctx.dev_fn.create_pipeline_layout)(
-                ctx.device,
-                &raw const pl_ci,
-                null(),
-                &raw mut this.pipe_layout,
-            )
-        };
-        vk::vk_ok(r).map_err(|e| format!("vkCreatePipelineLayout: {}", vk::vk_result_name(e)))?;
-
-        // 4. Compute pipelines (shader modules destroyed immediately after compilation).
-        this.pipe_rgba8 = create_compute_pipeline(&ctx, this.pipe_layout, YUV_TO_RGB_RGBA8_SPV)?;
-        if ctx.ext.storage_write_without_format {
-            this.pipe_formatless = Some(create_compute_pipeline(
-                &ctx,
-                this.pipe_layout,
-                YUV_TO_RGB_FORMATLESS_SPV,
-            )?);
-        }
-
-        // 5. Descriptor pool + single reusable descriptor set.
+        // 1. Descriptor pool + single reusable descriptor set.
         let pool_sizes = [
             vk::VkDescriptorPoolSize {
                 ty: vk::VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
@@ -216,10 +111,10 @@ impl ComputePipeline {
         let ds_ai = vk::VkDescriptorSetAllocateInfo {
             descriptor_pool: this.desc_pool,
             descriptor_set_count: 1,
-            p_set_layouts: &raw const this.set_layout,
+            p_set_layouts: &raw const this.shared.set_layout,
             ..Default::default()
         };
-        // SAFETY: `this.desc_pool` and `this.set_layout` are live.
+        // SAFETY: `this.desc_pool` and `this.shared.set_layout` are live.
         let r = unsafe {
             (ctx.dev_fn.allocate_descriptor_sets)(
                 ctx.device,
@@ -349,9 +244,10 @@ impl ComputePipeline {
 
         let pipeline = match dst.shader_path {
             OutputShaderPath::FormatlessBgra => self
+                .shared
                 .pipe_formatless
                 .ok_or("formatless compute pipeline unavailable on this device")?,
-            OutputShaderPath::Rgba8 => self.pipe_rgba8,
+            OutputShaderPath::Rgba8 => self.shared.pipe_rgba8,
         };
 
         // Update descriptor set bindings 0 (Y), 1 (UV), 2 (DST storage image).
@@ -542,7 +438,7 @@ impl ComputePipeline {
             (self.ctx.dev_fn.cmd_bind_descriptor_sets)(
                 self.cmd_buf,
                 vk::VK_PIPELINE_BIND_POINT_COMPUTE,
-                self.pipe_layout,
+                self.shared.pipe_layout,
                 0,
                 1,
                 &raw const self.desc_set,
@@ -551,7 +447,7 @@ impl ComputePipeline {
             );
             (self.ctx.dev_fn.cmd_push_constants)(
                 self.cmd_buf,
-                self.pipe_layout,
+                self.shared.pipe_layout,
                 vk::VK_SHADER_STAGE_COMPUTE_BIT,
                 0,
                 push_bytes.len() as u32,
@@ -741,15 +637,8 @@ impl ComputePipeline {
             p_command_buffer_infos: &raw const cb_info,
             ..Default::default()
         };
-        // SAFETY: `self.cmd_buf` is executable and `self.fence` is unsignaled.
-        let r = unsafe {
-            (self.ctx.dev_fn.queue_submit2)(
-                self.ctx.compute_queue,
-                1,
-                &raw const submit,
-                self.fence,
-            )
-        };
+        // SAFETY: `self.cmd_buf` is executable on `compute_qf` and `self.fence` is unsignaled.
+        let r = unsafe { self.ctx.submit_compute_queue(&submit, self.fence) };
         vk::vk_ok(r).map_err(|e| format!("vkQueueSubmit2 (compute): {}", vk::vk_result_name(e)))?;
 
         // SAFETY: `self.fence` was just submitted on `compute_queue`.
@@ -768,9 +657,10 @@ impl ComputePipeline {
 
 impl Drop for ComputePipeline {
     fn drop(&mut self) {
-        // SAFETY: drain device before destroying compute pipeline objects.
+        self.ctx.wait_compute_queue_idle();
+        // SAFETY: compute queue is idle and per-stream handles belong to `self.ctx.device`.
+        // Shared immutable compute objects are destroyed when the final `Arc<VkContext>` drops.
         unsafe {
-            let _ = (self.ctx.dev_fn.device_wait_idle)(self.ctx.device);
             if !self.fence.is_null() {
                 (self.ctx.dev_fn.destroy_fence)(self.ctx.device, self.fence, null());
             }
@@ -780,6 +670,23 @@ impl Drop for ComputePipeline {
             if !self.desc_pool.is_null() {
                 (self.ctx.dev_fn.destroy_descriptor_pool)(self.ctx.device, self.desc_pool, null());
             }
+        }
+    }
+}
+
+struct SharedComputeGuard<'a> {
+    ctx: &'a VkContext,
+    sampler: vk::VkSampler,
+    set_layout: vk::VkDescriptorSetLayout,
+    pipe_layout: vk::VkPipelineLayout,
+    pipe_rgba8: vk::VkPipeline,
+    pipe_formatless: Option<vk::VkPipeline>,
+}
+
+impl Drop for SharedComputeGuard<'_> {
+    fn drop(&mut self) {
+        // SAFETY: destroys only partially-created handles if initialization returned early.
+        unsafe {
             if let Some(p) = self.pipe_formatless.take()
                 && !p.is_null()
             {
@@ -807,6 +714,125 @@ impl Drop for ComputePipeline {
             }
         }
     }
+}
+
+fn create_shared_compute_objects(ctx: &VkContext) -> Result<SharedComputeObjects, String> {
+    let mut guard = SharedComputeGuard {
+        ctx,
+        sampler: vk::VkSampler::NULL,
+        set_layout: vk::VkDescriptorSetLayout::NULL,
+        pipe_layout: vk::VkPipelineLayout::NULL,
+        pipe_rgba8: vk::VkPipeline::NULL,
+        pipe_formatless: None,
+    };
+
+    let samp_ci = vk::VkSamplerCreateInfo {
+        mag_filter: vk::VK_FILTER_LINEAR,
+        min_filter: vk::VK_FILTER_LINEAR,
+        mipmap_mode: vk::VK_SAMPLER_MIPMAP_MODE_NEAREST,
+        address_mode_u: vk::VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+        address_mode_v: vk::VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+        address_mode_w: vk::VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+        max_lod: 0.0,
+        border_color: vk::VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK,
+        unnormalized_coordinates: vk::VK_FALSE,
+        ..Default::default()
+    };
+    // SAFETY: `ctx.device` is live and `samp_ci` lives on stack.
+    let r = unsafe {
+        (ctx.dev_fn.create_sampler)(
+            ctx.device,
+            &raw const samp_ci,
+            null(),
+            &raw mut guard.sampler,
+        )
+    };
+    vk::vk_ok(r).map_err(|e| format!("vkCreateSampler: {}", vk::vk_result_name(e)))?;
+
+    let bindings = [
+        vk::VkDescriptorSetLayoutBinding {
+            binding: 0,
+            descriptor_type: vk::VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+            descriptor_count: 1,
+            stage_flags: vk::VK_SHADER_STAGE_COMPUTE_BIT,
+            p_immutable_samplers: &raw const guard.sampler,
+        },
+        vk::VkDescriptorSetLayoutBinding {
+            binding: 1,
+            descriptor_type: vk::VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+            descriptor_count: 1,
+            stage_flags: vk::VK_SHADER_STAGE_COMPUTE_BIT,
+            p_immutable_samplers: &raw const guard.sampler,
+        },
+        vk::VkDescriptorSetLayoutBinding {
+            binding: 2,
+            descriptor_type: vk::VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+            descriptor_count: 1,
+            stage_flags: vk::VK_SHADER_STAGE_COMPUTE_BIT,
+            p_immutable_samplers: null(),
+        },
+    ];
+    let dsl_ci = vk::VkDescriptorSetLayoutCreateInfo {
+        binding_count: bindings.len() as u32,
+        p_bindings: bindings.as_ptr(),
+        ..Default::default()
+    };
+    // SAFETY: `dsl_ci` and `bindings` live on stack; `guard.sampler` is live.
+    let r = unsafe {
+        (ctx.dev_fn.create_descriptor_set_layout)(
+            ctx.device,
+            &raw const dsl_ci,
+            null(),
+            &raw mut guard.set_layout,
+        )
+    };
+    vk::vk_ok(r).map_err(|e| format!("vkCreateDescriptorSetLayout: {}", vk::vk_result_name(e)))?;
+
+    let push_range = vk::VkPushConstantRange {
+        stage_flags: vk::VK_SHADER_STAGE_COMPUTE_BIT,
+        offset: 0,
+        size: 128,
+    };
+    let pl_ci = vk::VkPipelineLayoutCreateInfo {
+        set_layout_count: 1,
+        p_set_layouts: &raw const guard.set_layout,
+        push_constant_range_count: 1,
+        p_push_constant_ranges: &raw const push_range,
+        ..Default::default()
+    };
+    // SAFETY: `pl_ci`, `guard.set_layout`, and `push_range` are live.
+    let r = unsafe {
+        (ctx.dev_fn.create_pipeline_layout)(
+            ctx.device,
+            &raw const pl_ci,
+            null(),
+            &raw mut guard.pipe_layout,
+        )
+    };
+    vk::vk_ok(r).map_err(|e| format!("vkCreatePipelineLayout: {}", vk::vk_result_name(e)))?;
+
+    guard.pipe_rgba8 = create_compute_pipeline(ctx, guard.pipe_layout, YUV_TO_RGB_RGBA8_SPV)?;
+    if ctx.ext.storage_write_without_format {
+        guard.pipe_formatless = Some(create_compute_pipeline(
+            ctx,
+            guard.pipe_layout,
+            YUV_TO_RGB_FORMATLESS_SPV,
+        )?);
+    }
+
+    let out = SharedComputeObjects {
+        sampler: guard.sampler,
+        set_layout: guard.set_layout,
+        pipe_layout: guard.pipe_layout,
+        pipe_rgba8: guard.pipe_rgba8,
+        pipe_formatless: guard.pipe_formatless,
+    };
+    guard.pipe_formatless = None;
+    guard.pipe_rgba8 = vk::VkPipeline::NULL;
+    guard.pipe_layout = vk::VkPipelineLayout::NULL;
+    guard.set_layout = vk::VkDescriptorSetLayout::NULL;
+    guard.sampler = vk::VkSampler::NULL;
+    Ok(out)
 }
 
 fn create_compute_pipeline(

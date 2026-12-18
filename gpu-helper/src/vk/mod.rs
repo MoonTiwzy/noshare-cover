@@ -22,8 +22,11 @@ use output::{OutputHandle, OutputRing};
 use session::{DisplayTarget, VideoSession};
 use shader::{ChromaSiting, ColorMatrix};
 
-/// Minimum downscaled output dimension when halving toward `target` (matches `vaapi.rs`).
+/// Minimum downscaled output dimension when shrinking toward `target` (matches `vaapi.rs`).
 pub const MIN_OUT_DIM: u32 = 16;
+/// Width bucket granularity in pixels for compute downscaling (absorbs small window resizes
+/// without DMA-BUF ring reallocations while capping 4K streams on 1440p/1080p targets cleanly).
+pub const OUT_BUCKET: u32 = 128;
 
 /// Supported Vulkan Video decode codecs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -141,20 +144,35 @@ pub trait CodecPipeline: Send {
     }
 }
 
-/// Compute output dimensions by halving `src` in powers of 2 while still covering `target`,
-/// avoiding DMA-BUF ring reallocation on small window resizes.
+/// Compute aspect-preserving output dimensions covering `target`, rounded up to
+/// [`OUT_BUCKET`]px width buckets so small window resizes avoid DMA-BUF ring churn
+/// while 4K sources downscale cleanly to 1440p/1080p/window sizes without ever upscaling.
 pub fn compute_out_size(src: (u32, u32), target: (u32, u32)) -> (u32, u32) {
-    let (mut w, mut h) = (src.0.max(1), src.1.max(1));
+    let (sw, sh) = (src.0.max(1), src.1.max(1));
     let (tw, th) = target;
-    if tw > 0 && th > 0 {
-        let min_w = tw.max(MIN_OUT_DIM);
-        let min_h = th.max(MIN_OUT_DIM);
-        while w / 2 >= min_w && h / 2 >= min_h {
-            w /= 2;
-            h /= 2;
-        }
+    if tw == 0 || th == 0 {
+        return (sw, sh);
     }
-    (w, h)
+    let min_w = tw.max(MIN_OUT_DIM);
+    let min_h = th.max(MIN_OUT_DIM);
+    if sw <= min_w || sh <= min_h {
+        return (sw, sh);
+    }
+
+    let req_w_for_h = (u64::from(sw) * u64::from(min_h)).div_ceil(u64::from(sh));
+    let needed_w = u64::from(min_w).max(req_w_for_h);
+    let bucket_w = needed_w
+        .div_ceil(u64::from(OUT_BUCKET))
+        .saturating_mul(u64::from(OUT_BUCKET));
+    if bucket_w >= u64::from(sw) {
+        return (sw, sh);
+    }
+
+    let dw = (bucket_w as u32).max(MIN_OUT_DIM);
+    let raw_h = (u64::from(sh) * u64::from(dw)).div_ceil(u64::from(sw)) as u32;
+    let even_h = raw_h.saturating_add(1) & !1;
+    let dh = even_h.max(min_h).min(sh).max(MIN_OUT_DIM);
+    (dw, dh)
 }
 
 /// Map shader [`ColorMatrix`] to ABI v5 `NSC_MATRIX_*` tag.
@@ -392,7 +410,8 @@ impl VkDecoder {
         &self.last_err
     }
 
-    /// Live `VkDeviceMemory` bytes currently allocated by this decoder (`0` after hard teardown).
+    /// Live `DEVICE_LOCAL` `VkDeviceMemory` bytes currently allocated across the shared
+    /// [`VkContext`] backing this decoder (`0` after hard teardown when this decoder is inactive).
     pub fn vram_bytes(&self) -> u64 {
         self.live.as_ref().map_or(0, |l| l.ctx.vram_bytes())
     }
@@ -543,14 +562,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn compute_out_size_halves_cleanly_without_upscaling() {
+    fn compute_out_size_buckets_aspect_preserving_without_upscaling() {
+        // Zero target disables downscaling.
         assert_eq!(compute_out_size((3840, 2160), (0, 0)), (3840, 2160));
+        // 4K -> 1440p / 1080p / intermediate / small windows bucket cleanly to 128px multiples.
+        assert_eq!(compute_out_size((3840, 2160), (2560, 1440)), (2560, 1440));
+        assert_eq!(compute_out_size((3840, 2160), (2500, 1400)), (2560, 1440));
+        assert_eq!(compute_out_size((3840, 2160), (2000, 1100)), (2048, 1152));
         assert_eq!(compute_out_size((3840, 2160), (1920, 1080)), (1920, 1080));
-        assert_eq!(compute_out_size((3840, 2160), (800, 450)), (960, 540));
+        assert_eq!(compute_out_size((3840, 2160), (800, 450)), (896, 504));
+        // Tall portrait window still covers both axes without upscaling or distorting aspect.
+        assert_eq!(compute_out_size((3840, 2160), (600, 1200)), (2176, 1224));
+        // Never upscales when either axis is already <= target.
         assert_eq!(compute_out_size((1920, 1080), (1920, 1080)), (1920, 1080));
         assert_eq!(compute_out_size((640, 360), (1920, 1080)), (640, 360));
-        // Clamps downscale floor at MIN_OUT_DIM (16).
-        assert_eq!(compute_out_size((128, 128), (4, 4)), (16, 16));
+        assert_eq!(compute_out_size((1920, 1080), (600, 1200)), (1920, 1080));
+        // Tiny targets clamp to one width bucket (or source size if smaller) with even height.
+        assert_eq!(compute_out_size((3840, 2160), (4, 4)), (128, 72));
+        assert_eq!(compute_out_size((128, 128), (4, 4)), (128, 128));
     }
 
     #[test]

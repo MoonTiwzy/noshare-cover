@@ -3,11 +3,13 @@
 
 #include "shim.hpp"
 
+#include <algorithm>
 #include <array>
 #include <drm_fourcc.h>
 #include <numeric>
 #include <ranges>
 #include <utility>
+#include <vector>
 
 #include "config/ConfigValue.hpp"
 #include "desktop/state/LayerState.hpp"
@@ -43,6 +45,11 @@ namespace nsc {
 
     namespace {
 
+        struct SBufferTex {
+            uint64_t             id = 0;
+            SP<Render::ITexture> tex;
+        };
+
         // Texture cache keyed by cover id. Cleared entirely when the core epoch changes.
         struct SCachedTexture {
             SP<Render::ITexture> tex;
@@ -52,11 +59,13 @@ namespace nsc {
             // Frames in video memory: the decoder puts them into a few buffers in turn, and a
             // texture imported from a buffer shows whatever was last decoded into it. So each
             // buffer is imported once (by its id) and a new frame only picks its texture.
-            std::unordered_map<uint64_t, SP<Render::ITexture>> buffers;
+            // Ordered from least-recently-used (front) to most-recently-used (back).
+            std::vector<SBufferTex> buffers;
         };
 
-        // more than a decoder ever has at a time: beyond it the ids are of buffers long gone
-        constexpr size_t MAX_BUFFER_TEXTURES = 12;
+        // Keep at most 6 imported DMA-BUF textures per cover (LRU-evicted) to absorb
+        // B-frame reorder bursts without churning EGLImages or pinning stale trimmed buffers.
+        constexpr size_t MAX_BUFFER_TEXTURES = 6;
 
         std::unordered_map<uint64_t, SCachedTexture> g_textures;
 
@@ -99,24 +108,33 @@ namespace nsc {
                 }
                 if (c.w != f.width || c.h != f.height)
                     c.buffers.clear(); // the decoder changed the size: those buffers are gone
-                auto known = f.buffer_id ? c.buffers.find(f.buffer_id) : c.buffers.end();
-                if (known != c.buffers.end() && known->second && known->second->ok() && known->second->m_size == attrs.size)
-                    c.tex = known->second;
-                else {
-                    c.tex = g_pHyprRenderer->createTexture(attrs);
+                auto known = f.buffer_id ? std::ranges::find(c.buffers, f.buffer_id, &SBufferTex::id) : c.buffers.end();
+                if (known != c.buffers.end() && known->tex && known->tex->ok() && known->tex->m_size == attrs.size) {
+                    c.tex = known->tex;
+                    if (std::next(known) != c.buffers.end())
+                        std::rotate(known, std::next(known), c.buffers.end());
+                } else {
+                    if (known != c.buffers.end())
+                        c.buffers.erase(known);
+                    auto imported = g_pHyprRenderer->createTexture(attrs);
                     NSC_TRACE("cover %llu: %ux%u from video memory, buffer %llu imported: %s\n", static_cast<unsigned long long>(f.cover_id), f.width, f.height,
-                              static_cast<unsigned long long>(f.buffer_id), c.tex && c.tex->ok() ? "ok" : "failed");
-                    if (!c.tex || !c.tex->ok()) {
+                              static_cast<unsigned long long>(f.buffer_id), imported && imported->ok() ? "ok" : "failed");
+                    if (!imported || !imported->ok()) {
                         // this GPU's driver doesn't take what the decoder exported: black for
                         // this frame, and the core sends pixels from the next one on
                         nsc_refuse_video_memory(f.cover_id);
                         c = SCachedTexture{};
                         return nullptr;
                     }
+                    c.tex = std::move(imported);
                     if (f.buffer_id) {
-                        if (c.buffers.size() >= MAX_BUFFER_TEXTURES)
-                            c.buffers.clear();
-                        c.buffers[f.buffer_id] = c.tex;
+                        while (c.buffers.size() >= MAX_BUFFER_TEXTURES) {
+                            auto victim = std::ranges::find_if(c.buffers, [&](const SBufferTex& e) { return e.id != f.buffer_id && e.tex != c.tex; });
+                            if (victim == c.buffers.end())
+                                break;
+                            c.buffers.erase(victim);
+                        }
+                        c.buffers.push_back(SBufferTex{.id = f.buffer_id, .tex = c.tex});
                     }
                 }
                 c.dmabuf = true;
