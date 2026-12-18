@@ -60,6 +60,15 @@ namespace nsc {
         return v->mapped() && v->acceptsInput() && v->alphaNonZero();
     }
 
+    // CLayerSurface::isHiddenByFullscreen was added after Hyprland 0.57.0
+    template <class L, class M>
+    bool layerHiddenByFullscreen(const L& l, const M& mon) {
+        if constexpr (requires { l->isHiddenByFullscreen(mon); })
+            return l->isHiddenByFullscreen(mon);
+        else
+            return false;
+    }
+
     // top-left of the client's own geometry inside its surface (popups are relative to it)
     inline Vector2D windowClientGeometryPos(const PHLWINDOW& w) {
         return w->backend().geometry().box.pos();

@@ -42,7 +42,7 @@ namespace nsc {
                 out.keys.insert(reinterpret_cast<uintptr_t>(w.get()));
         }
         for (const auto& l : Desktop::layerState()->layers()) {
-            if (!hidden(l) || !viewVisible(l) || l->m_monitor.lock() != mon || l->isHiddenByFullscreen(mon))
+            if (!hidden(l) || !viewVisible(l) || l->m_monitor.lock() != mon || layerHiddenByFullscreen(l, mon))
                 continue;
             if (isRegion) {
                 const auto pos  = l->position(Desktop::View::IGeometric::GEOMETRIC_CURRENT);

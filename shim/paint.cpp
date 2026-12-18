@@ -776,7 +776,7 @@ namespace nsc {
         };
         std::unordered_map<uintptr_t, SLayerCover> layerCovers;
         for (const auto& l : Desktop::layerState()->layers()) {
-            if (!l || !l->m_ruleApplicator || !l->m_ruleApplicator->noScreenShare().valueOrDefault() || !viewVisible(l) || l->m_monitor.lock() != mon || l->isHiddenByFullscreen(mon))
+            if (!l || !l->m_ruleApplicator || !l->m_ruleApplicator->noScreenShare().valueOrDefault() || !viewVisible(l) || l->m_monitor.lock() != mon || layerHiddenByFullscreen(l, mon))
                 continue;
             const auto pos  = l->position(Desktop::View::IGeometric::GEOMETRIC_CURRENT);
             const auto size = l->size(Desktop::View::IGeometric::GEOMETRIC_CURRENT);
@@ -969,7 +969,7 @@ namespace nsc {
         for (uint32_t level = 0; level < mon->m_layerSurfaceLayers.size(); ++level) {
             for (const auto& ref : mon->m_layerSurfaceLayers[level]) {
                 const auto l = ref.lock();
-                if (!l || !l->m_ruleApplicator || !viewVisible(l) || l->m_monitor.lock() != mon || l->isHiddenByFullscreen(mon))
+                if (!l || !l->m_ruleApplicator || !viewVisible(l) || l->m_monitor.lock() != mon || layerHiddenByFullscreen(l, mon))
                     continue;
                 const auto pos = l->position(Desktop::View::IGeometric::GEOMETRIC_CURRENT);
                 if (const auto it = layerCovers.find(reinterpret_cast<uintptr_t>(l.get())); it != layerCovers.end()) {
