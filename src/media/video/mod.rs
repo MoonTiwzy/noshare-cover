@@ -34,6 +34,9 @@ const LATE_IN_A_ROW: u32 = 3;
 /// "Any moment now": the next frame is still being decoded, or its time has come and the
 /// thread is about to hand it over.
 const SOON: Duration = Duration::from_millis(2);
+/// Upper bound returned by `next_frame_in` while a video is active so the shim's pump
+/// checks in before `IDLE_AFTER` (400 ms), while still covers sleep a full second.
+const KEEPALIVE_MAX: Duration = Duration::from_millis(250);
 
 #[derive(Default)]
 struct Shared {
@@ -172,7 +175,7 @@ impl Source for VideoSource {
         let mut st = self.sync.lock();
         self.watch(&mut st, now);
         // a new frame, or the error the next poll reports
-        if st.generation != self.sent || st.error.is_some() {
+        if (st.generation != self.sent && st.latest.is_some()) || st.error.is_some() {
             return Some(Duration::ZERO);
         }
         if st.ended {
@@ -180,7 +183,8 @@ impl Source for VideoSource {
         }
         Some(
             st.next_due
-                .map_or(SOON, |due| due.saturating_duration_since(now).max(SOON)),
+                .map_or(SOON, |due| due.saturating_duration_since(now).max(SOON))
+                .min(KEEPALIVE_MAX),
         )
     }
 }
@@ -251,10 +255,25 @@ fn run(mut pipe: Pipeline, speed: f64, sync: &Sync) {
     loop {
         // nobody is watching: give back what is only kept between frames (outside the
         // lock: the render thread takes it for every poll), then sleep
-        let idle = {
-            let st = sync.lock();
-            !st.quit && !wanted(&st)
+        let (idle, dropped) = {
+            let mut st = sync.lock();
+            let idle = !st.quit && !wanted(&st);
+            let dropped = if idle
+                && !is_watched(&st)
+                && st.shown.is_some()
+                && pipe.looped()
+                && st
+                    .latest
+                    .as_ref()
+                    .is_some_and(|f| !matches!(f.data, FrameData::Cpu(_)))
+            {
+                st.latest.take()
+            } else {
+                None
+            };
+            (idle, dropped)
         };
+        drop(dropped);
         if idle {
             // A frame that was waiting for its time in video memory holds one of the
             // decoder's buffers for as long as this sleeps, possibly for good: let it go
@@ -271,11 +290,8 @@ fn run(mut pipe: Pipeline, speed: f64, sync: &Sync) {
             let mut slept = false;
             while !st.quit && !wanted(&st) {
                 slept = true;
-                st = sync
-                    .cv
-                    .wait_timeout(st, IDLE_AFTER)
-                    .map(|(g, _)| g)
-                    .unwrap_or_else(|e| e.into_inner().0);
+                // Sleep until watch()/shown()/drop() notifies us; zero wakeups while idle.
+                st = sync.cv.wait(st).unwrap_or_else(|e| e.into_inner());
             }
             if st.quit {
                 return;
@@ -633,17 +649,26 @@ mod tests {
         );
         let mut s = shown(pipe, "still");
         wait_frame(&mut s, Duration::from_secs(2)).expect("the picture");
-        // the next pass is read as soon as the picture is handed out: it is due in a minute
+        // the next pass is read as soon as the picture is handed out: it is due in a minute,
+        // while next_frame_in clamps to KEEPALIVE_MAX so the pump keeps the thread awake
         let far = Duration::from_secs(50);
         let end = Instant::now() + Duration::from_secs(2);
-        while Instant::now() < end && s.next_frame_in(Instant::now()).is_some_and(|d| d < far) {
+        let due_in = |s: &VideoSource| {
+            s.sync
+                .lock()
+                .next_due
+                .map(|d| d.saturating_duration_since(Instant::now()))
+        };
+        while Instant::now() < end && due_in(&s).is_none_or(|d| d < far) {
+            s.next_frame_in(Instant::now());
             std::thread::sleep(ms(2));
         }
-        let wait = s.next_frame_in(Instant::now());
+        let scheduled = due_in(&s);
         assert!(
-            wait.is_some_and(|d| d >= far),
-            "the picture comes again in {wait:?}"
+            scheduled.is_some_and(|d| d >= far),
+            "the picture comes again in {scheduled:?}"
         );
+        assert_eq!(s.next_frame_in(Instant::now()), Some(KEEPALIVE_MAX));
         let before = s.sync.lock().generation;
         let end = Instant::now() + ms(300);
         while Instant::now() < end {
@@ -834,6 +859,49 @@ mod tests {
             let next_one = wait_frame(&mut s, Duration::from_secs(5)).expect("the next frame");
             assert_eq!(number(&next_one), next, "looped: {looped}");
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cold_open_in_video_memory_keeps_first_frame_and_idle_drops_unpolled_frame() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let pipe = Pipeline::new(
+            Box::new(FakeDemux::new(10, Duration::from_millis(5))),
+            Box::new(InVideoMemory(FakeDecoder::default(), Arc::clone(&log))),
+            true,
+        );
+        // Cold open without calling `shown()` yet (matches Loader::load).
+        let mut s = VideoSource::spawn(pipe, 1.0, "cold, in video memory".into());
+        let first = match s.poll(Instant::now()).unwrap() {
+            Some(f) => f,
+            None => {
+                // Give the worker time to publish frame 0 and loop back to its idle check.
+                std::thread::sleep(Duration::from_millis(40));
+                wait_frame(&mut s, Duration::from_secs(1))
+                    .expect("frame 0 must not be dropped before poll")
+            }
+        };
+        assert_eq!(number(&first), 0);
+
+        // Once shown, let subsequent frames publish into `st.latest` unpolled, then go idle.
+        s.shown();
+        std::thread::sleep(IDLE_AFTER * 3);
+        let seen = log.lock().unwrap().clone();
+        let last_idle = seen.iter().rposition(|e| e == "idle");
+        let last_drop = seen.iter().rposition(|e| e.starts_with("let go of "));
+        assert!(
+            last_idle.is_some() && last_drop.is_some() && last_idle > last_drop,
+            "expected unpolled dmabuf frame to be released before idle: {seen:?}"
+        );
+        // After dropping unpolled `st.latest`, next_frame_in must not claim a frame is ready now.
+        assert_ne!(
+            s.next_frame_in(Instant::now()),
+            Some(Duration::ZERO),
+            "no ready frame remains in st.latest after idle drop"
+        );
+        // Resuming produces a fresh frame cleanly.
+        let resumed = wait_frame(&mut s, Duration::from_secs(2)).expect("resumed frame");
+        assert!(number(&resumed) > 0);
     }
 
     /// A frame, then one at the end of time.

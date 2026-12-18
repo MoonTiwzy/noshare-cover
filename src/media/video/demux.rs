@@ -36,16 +36,21 @@ impl Framing {
         }
     }
 
-    fn packet(&self, data: Vec<u8>, pts: Duration, keyframe: bool) -> Option<Packet> {
-        let data = match self {
-            Framing::Nal(cfg) => bitstream::to_annexb(&data, cfg, keyframe)?,
-            Framing::Raw => data,
-        };
-        Some(Packet {
-            pts,
-            keyframe,
-            data,
-        })
+    fn packet_into(
+        &self,
+        pkt: &mut Packet,
+        pts: Duration,
+        keyframe: bool,
+        scratch: &mut Vec<u8>,
+    ) -> bool {
+        if let Framing::Nal(cfg) = self
+            && bitstream::to_annexb_in_place(&mut pkt.data, cfg, keyframe, scratch).is_none()
+        {
+            return false;
+        }
+        pkt.pts = pts;
+        pkt.keyframe = keyframe;
+        true
     }
 }
 
@@ -97,10 +102,13 @@ pub fn open(path: &Path) -> PipeResult<Box<dyn Demuxer>> {
 
 pub struct Mp4Demux {
     file: BufReader<File>,
+    /// Current stream offset of `file`, or `u64::MAX` when unknown.
+    pos: u64,
     info: VideoInfo,
     framing: Framing,
     samples: Vec<re_mp4::Sample>,
     next: usize,
+    scratch: Vec<u8>,
 }
 
 impl Mp4Demux {
@@ -144,12 +152,15 @@ impl Mp4Demux {
             .map(|track| track.samples)
             .unwrap_or_default();
 
+        let pos = reader.stream_position().unwrap_or(u64::MAX);
         Ok(Self {
             info,
             framing,
             samples,
             file: reader,
+            pos,
             next: 0,
+            scratch: Vec::new(),
         })
     }
 }
@@ -172,30 +183,54 @@ impl Demuxer for Mp4Demux {
     }
 
     fn next_packet(&mut self) -> PipeResult<Option<Packet>> {
+        let mut pkt = Packet::default();
+        Ok(self.next_packet_into(&mut pkt)?.then_some(pkt))
+    }
+
+    fn next_packet_into(&mut self, pkt: &mut Packet) -> PipeResult<bool> {
         // skip broken samples, but not indefinitely
         while let Some(s) = self.samples.get(self.next).copied() {
             self.next += 1;
             if s.size == 0 || s.size > 256 * 1024 * 1024 {
                 continue;
             }
+            if self.pos != s.offset {
+                let cur = self.pos;
+                self.pos = u64::MAX;
+                if cur != u64::MAX && s.offset > cur && s.offset - cur <= 4096 {
+                    self.file
+                        .seek_relative((s.offset - cur) as i64)
+                        .map_err(|e| e.to_string())?;
+                } else {
+                    self.file
+                        .seek(SeekFrom::Start(s.offset))
+                        .map_err(|e| e.to_string())?;
+                }
+            }
+            self.pos = u64::MAX;
+            pkt.data.resize(s.size as usize, 0);
             self.file
-                .seek(SeekFrom::Start(s.offset))
-                .map_err(|e| e.to_string())?;
-            let mut data = vec![0u8; s.size as usize];
-            self.file
-                .read_exact(&mut data)
+                .read_exact(&mut pkt.data)
                 .map_err(|e| format!("MP4 sample {}: {e}", s.id))?;
+            self.pos = s.offset.saturating_add(s.size);
             let pts_units = s.composition_timestamp.max(0) as f64;
             let pts = if s.timescale > 0 {
                 Duration::from_secs_f64(pts_units / s.timescale as f64)
             } else {
                 Duration::ZERO
             };
-            if let Some(p) = self.framing.packet(data, pts, s.is_sync) {
-                return Ok(Some(p));
+            if self
+                .framing
+                .packet_into(pkt, pts, s.is_sync, &mut self.scratch)
+            {
+                return Ok(true);
             }
         }
-        Ok(None)
+        Ok(false)
+    }
+
+    fn idle(&mut self) {
+        self.scratch = Vec::new();
     }
 
     fn rewind(&mut self) -> PipeResult<()> {
@@ -219,6 +254,7 @@ pub struct MkvDemux {
     /// bytes the muxer stripped from the front of every frame (header stripping)
     stripped: Vec<u8>,
     frame: matroska_demuxer::Frame,
+    scratch: Vec<u8>,
     /// nothing read yet since the start of the file
     first: bool,
     /// the video track's DefaultDuration, in nanoseconds
@@ -272,6 +308,7 @@ impl MkvDemux {
             track,
             scale_ns,
             frame: Default::default(),
+            scratch: Vec::new(),
             first: true,
             default_ns,
             frames_end: None,
@@ -375,13 +412,18 @@ impl Demuxer for MkvDemux {
     }
 
     fn next_packet(&mut self) -> PipeResult<Option<Packet>> {
+        let mut pkt = Packet::default();
+        Ok(self.next_packet_into(&mut pkt)?.then_some(pkt))
+    }
+
+    fn next_packet_into(&mut self, pkt: &mut Packet) -> PipeResult<bool> {
         loop {
             let more = self
                 .mkv
                 .next_frame(&mut self.frame)
                 .map_err(|e| format!("MKV: {e}"))?;
             if !more {
-                return Ok(None);
+                return Ok(false);
             }
             // an invisible frame (a VP8 alt-ref) is decoded like any other, it only has no
             // picture of its own: left out, every frame that refers to it comes out broken
@@ -400,15 +442,22 @@ impl Demuxer for MkvDemux {
             // is_keyframe is only known for SimpleBlock; otherwise treat the first frame as a keyframe
             let key = self.frame.is_keyframe.unwrap_or(self.first);
             self.first = false;
-            let mut data = std::mem::take(&mut self.frame.data);
+            // Keep `self.frame.data`'s capacity so matroska-demuxer reuses it next call.
+            pkt.data.clear();
             if !self.stripped.is_empty() {
                 // before the framing: what was stripped is usually the start of a NAL length
-                data.splice(0..0, self.stripped.iter().copied());
+                pkt.data.extend_from_slice(&self.stripped);
             }
-            if let Some(p) = self.framing.packet(data, pts, key) {
-                return Ok(Some(p));
+            pkt.data.extend_from_slice(&self.frame.data);
+            if self.framing.packet_into(pkt, pts, key, &mut self.scratch) {
+                return Ok(true);
             }
         }
+    }
+
+    fn idle(&mut self) {
+        self.scratch = Vec::new();
+        self.frame.data = Vec::new();
     }
 
     fn frames_end(&self) -> Option<Duration> {

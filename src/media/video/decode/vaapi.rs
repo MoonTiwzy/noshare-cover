@@ -14,6 +14,7 @@
 //! texture. Such a picture belongs to this frame until the frame is dropped; then its
 //! token goes back to the helper (on the decoder thread, with the next packet).
 
+use std::collections::VecDeque;
 use std::ffi::{CString, c_char, c_int, c_void};
 use std::os::fd::{FromRawFd, OwnedFd};
 use std::path::Path;
@@ -27,7 +28,7 @@ use crate::media::video::pipeline::{Codec, DecodedFrame, Decoder, Packet, PipeRe
 use crate::media::video::yuv::{Chroma, ChromaPlanes, Converter, Matrix, Plane, YuvImage};
 
 #[cfg(nsc_vaapi_embedded)]
-const HELPER_ABI: u32 = 3;
+const HELPER_ABI: u32 = 4;
 
 #[cfg(nsc_vaapi_embedded)]
 static HELPER_SO: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vaapi-helper.so"));
@@ -69,6 +70,7 @@ struct Helper {
     export: unsafe extern "C" fn(*mut c_void, bool) -> c_int,
     set_target: unsafe extern "C" fn(*mut c_void, u32, u32),
     release: unsafe extern "C" fn(*mut c_void, u64),
+    idle: unsafe extern "C" fn(*mut c_void),
     note: unsafe extern "C" fn(*mut c_void, *mut c_char, usize) -> bool,
     #[allow(dead_code)] // tests read pictures back
     read: unsafe extern "C" fn(*mut c_void, u64, *mut u8, usize) -> c_int,
@@ -138,6 +140,7 @@ fn load() -> Result<Helper, String> {
                 .get(b"nsc_vaapi_set_target\0")
                 .map_err(|e| e.to_string())?,
             release: *lib.get(b"nsc_vaapi_release\0").map_err(|e| e.to_string())?,
+            idle: *lib.get(b"nsc_vaapi_idle\0").map_err(|e| e.to_string())?,
             note: *lib.get(b"nsc_vaapi_note\0").map_err(|e| e.to_string())?,
             read: *lib.get(b"nsc_vaapi_read\0").map_err(|e| e.to_string())?,
             error: *lib.get(b"nsc_vaapi_error\0").map_err(|e| e.to_string())?,
@@ -173,7 +176,7 @@ pub struct VaapiDecoder {
 /// What the helper's frame callback gets: where the frames go, what converts the ones
 /// that come as NV12, and where the tokens of the others go back.
 struct Sink<'a> {
-    frames: Vec<DecodedFrame>,
+    frames: &'a mut VecDeque<DecodedFrame>,
     conv: &'a mut Converter,
     released: &'a Released,
 }
@@ -323,7 +326,7 @@ unsafe extern "C" fn on_frame(user: *mut c_void, f: *const NscVaFrame) {
             }),
         };
         if let Some(cpu) = sink.conv.convert(&img) {
-            sink.frames.push(DecodedFrame {
+            sink.frames.push_back(DecodedFrame {
                 pts: Duration::from_nanos(f.pts_ns),
                 data: FrameData::Cpu(cpu),
             });
@@ -337,9 +340,15 @@ impl Decoder for VaapiDecoder {
     }
 
     fn decode(&mut self, packet: &Packet) -> PipeResult<Vec<DecodedFrame>> {
+        let mut out = VecDeque::new();
+        self.decode_into(packet, &mut out)?;
+        Ok(out.into())
+    }
+
+    fn decode_into(&mut self, packet: &Packet, out: &mut VecDeque<DecodedFrame>) -> PipeResult<()> {
         self.give_back();
         let mut sink = Sink {
-            frames: Vec::new(),
+            frames: out,
             conv: &mut self.conv,
             released: &self.released,
         };
@@ -355,27 +364,31 @@ impl Decoder for VaapiDecoder {
                 (&raw mut sink).cast(),
             )
         };
-        let frames = sink.frames;
         if r != 0 {
             return Err(self.last_error());
         }
-        Ok(frames)
+        Ok(())
     }
 
     fn flush(&mut self) -> PipeResult<Vec<DecodedFrame>> {
+        let mut out = VecDeque::new();
+        self.flush_into(&mut out)?;
+        Ok(out.into())
+    }
+
+    fn flush_into(&mut self, out: &mut VecDeque<DecodedFrame>) -> PipeResult<()> {
         self.give_back();
         let mut sink = Sink {
-            frames: Vec::new(),
+            frames: out,
             conv: &mut self.conv,
             released: &self.released,
         };
         // SAFETY: same as in decode.
         let r = unsafe { (self.h.flush)(self.handle, on_frame, (&raw mut sink).cast()) };
-        let frames = sink.frames;
         if r != 0 {
             return Err(self.last_error());
         }
-        Ok(frames)
+        Ok(())
     }
 
     fn reset(&mut self) {
@@ -392,6 +405,8 @@ impl Decoder for VaapiDecoder {
     fn idle(&mut self) {
         self.conv.idle();
         self.give_back();
+        // SAFETY: handle is alive; we are on the decoder thread.
+        unsafe { (self.h.idle)(self.handle) };
     }
 
     fn refuse_video_memory(&mut self) {
@@ -564,16 +579,16 @@ mod tests {
     /// The pixels on_frame makes of a frame in memory.
     fn through_on_frame(f: &NscVaFrame) -> crate::frame::CpuFrame {
         let (mut conv, released) = (Converter::default(), Released::default());
+        let mut frames = VecDeque::new();
         let mut sink = Sink {
-            frames: Vec::new(),
+            frames: &mut frames,
             conv: &mut conv,
             released: &released,
         };
         // SAFETY: the sink and the frame (with its planes) outlive the call.
         unsafe { on_frame((&raw mut sink).cast(), f) };
-        let mut frames = sink.frames;
         assert_eq!(frames.len(), 1, "on_frame made no frame");
-        let FrameData::Cpu(cpu) = frames.remove(0).data else {
+        let FrameData::Cpu(cpu) = frames.pop_front().unwrap().data else {
             panic!("a frame in memory came out in video memory");
         };
         cpu

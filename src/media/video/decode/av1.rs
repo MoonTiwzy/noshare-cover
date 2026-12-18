@@ -3,6 +3,7 @@
 //! Nothing is loaded from the system: the decoder is built into the plugin. Frames come out as
 //! YUV and are converted to BGRA via [`yuv`](super::super::yuv).
 
+use std::collections::VecDeque;
 use std::ptr::NonNull;
 use std::time::Duration;
 
@@ -36,14 +37,18 @@ unsafe impl Send for Av1Decoder {}
 
 impl Av1Decoder {
     pub fn new() -> PipeResult<Self> {
+        Self::with_threads(threads())
+    }
+
+    pub fn with_threads(n_threads: usize) -> PipeResult<Self> {
         let mut s = std::mem::MaybeUninit::<Dav1dSettings>::uninit();
         let mut ctx: Option<Dav1dContext> = None;
         // SAFETY: default_settings fully initializes the struct; open writes to ctx.
         let r = unsafe {
             dav1d_default_settings(NonNull::new_unchecked(s.as_mut_ptr()));
             let s = s.as_mut_ptr();
-            // The cover is a background image: a couple of threads is enough, the compositor needs the CPU more.
-            (*s).n_threads = threads();
+            // The cover is a background image: keep worker count low so the compositor keeps the CPU.
+            (*s).n_threads = n_threads.clamp(1, 4) as i32;
             (*s).max_frame_delay = 1;
             dav1d_open(Some(NonNull::from(&mut ctx)), NonNull::new(s))
         };
@@ -56,7 +61,7 @@ impl Av1Decoder {
         })
     }
 
-    fn drain(&mut self, out: &mut Vec<DecodedFrame>) -> PipeResult<()> {
+    fn drain(&mut self, mut push: impl FnMut(DecodedFrame)) -> PipeResult<()> {
         loop {
             let mut pic = Dav1dPicture::default();
             // SAFETY: ctx is open, pic is a valid empty struct.
@@ -71,9 +76,46 @@ impl Av1Decoder {
             // SAFETY: the picture came from get_picture; release it exactly once.
             unsafe { dav1d_picture_unref(Some(NonNull::from(&mut pic))) };
             if let Some(f) = frame {
-                out.push(f);
+                push(f);
             }
         }
+    }
+
+    fn decode_push(
+        &mut self,
+        packet: &Packet,
+        mut push: impl FnMut(DecodedFrame),
+    ) -> PipeResult<()> {
+        if packet.data.is_empty() {
+            return Ok(());
+        }
+        let mut data = Dav1dData::default();
+        // SAFETY: data_create allocates exactly len bytes; we copy the packet into it.
+        unsafe {
+            let buf = dav1d_data_create(Some(NonNull::from(&mut data)), packet.data.len());
+            if buf.is_null() {
+                return Err("dav1d_data_create: out of memory".into());
+            }
+            std::ptr::copy_nonoverlapping(packet.data.as_ptr(), buf, packet.data.len());
+        }
+        data.m.timestamp = i64::try_from(packet.pts.as_micros()).unwrap_or(i64::MAX);
+
+        let ctx = self.ctx;
+        let res = feed(
+            || {
+                // SAFETY: data was created above; send_data takes all of it (sz becomes 0),
+                // or none of it on EAGAIN or an error.
+                let r: Dav1dResult =
+                    unsafe { dav1d_send_data(ctx, Some(NonNull::from(&mut data))) };
+                (r.0, data.sz)
+            },
+            || self.drain(&mut push),
+        );
+        // SAFETY: if anything is left (on error), release it; unref ignores empty data.
+        if data.sz > 0 {
+            unsafe { dav1d_data_unref(Some(NonNull::from(&mut data))) };
+        }
+        res
     }
 }
 
@@ -105,8 +147,8 @@ fn feed(
     }
 }
 
-fn threads() -> i32 {
-    std::thread::available_parallelism().map_or(2, |n| n.get().clamp(1, 4) as i32)
+fn threads() -> usize {
+    std::thread::available_parallelism().map_or(2, |n| n.get().clamp(1, 4))
 }
 
 fn convert(conv: &mut Converter, pic: &Dav1dPicture) -> Option<DecodedFrame> {
@@ -194,42 +236,22 @@ impl Decoder for Av1Decoder {
 
     fn decode(&mut self, packet: &Packet) -> PipeResult<Vec<DecodedFrame>> {
         let mut out = Vec::new();
-        if packet.data.is_empty() {
-            return Ok(out);
-        }
-        let mut data = Dav1dData::default();
-        // SAFETY: data_create allocates exactly len bytes; we copy the packet into it.
-        unsafe {
-            let buf = dav1d_data_create(Some(NonNull::from(&mut data)), packet.data.len());
-            if buf.is_null() {
-                return Err("dav1d_data_create: out of memory".into());
-            }
-            std::ptr::copy_nonoverlapping(packet.data.as_ptr(), buf, packet.data.len());
-        }
-        data.m.timestamp = i64::try_from(packet.pts.as_micros()).unwrap_or(i64::MAX);
+        self.decode_push(packet, |f| out.push(f))?;
+        Ok(out)
+    }
 
-        let ctx = self.ctx;
-        let res = feed(
-            || {
-                // SAFETY: data was created above; send_data takes all of it (sz becomes 0),
-                // or none of it on EAGAIN or an error.
-                let r: Dav1dResult =
-                    unsafe { dav1d_send_data(ctx, Some(NonNull::from(&mut data))) };
-                (r.0, data.sz)
-            },
-            || self.drain(&mut out),
-        );
-        // SAFETY: if anything is left (on error), release it; unref ignores empty data.
-        if data.sz > 0 {
-            unsafe { dav1d_data_unref(Some(NonNull::from(&mut data))) };
-        }
-        res.map(|()| out)
+    fn decode_into(&mut self, packet: &Packet, out: &mut VecDeque<DecodedFrame>) -> PipeResult<()> {
+        self.decode_push(packet, |f| out.push_back(f))
     }
 
     fn flush(&mut self) -> PipeResult<Vec<DecodedFrame>> {
         let mut out = Vec::new();
-        self.drain(&mut out)?;
+        self.drain(|f| out.push(f))?;
         Ok(out)
+    }
+
+    fn flush_into(&mut self, out: &mut VecDeque<DecodedFrame>) -> PipeResult<()> {
+        self.drain(|f| out.push_back(f))
     }
 
     fn reset(&mut self) {

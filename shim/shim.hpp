@@ -75,6 +75,7 @@
 #include "desktop/rule/layerRule/LayerRule.hpp"
 #include "desktop/rule/windowRule/WindowRule.hpp"
 #include "desktop/state/FadingOutState.hpp"
+#include "desktop/state/FocusState.hpp"
 #include "desktop/state/LayerState.hpp"
 #include "desktop/view/LayerSurface.hpp"
 #include "desktop/view/Popup.hpp"
@@ -363,12 +364,16 @@ namespace nsc {
         CSceneSwap& operator=(const CSceneSwap&) = delete;
 
         bool        drawn() const {
-            return !!m_mirror;
+            return !!m_outFB;
         }
+        // Restores the mirror's real texture right after original() while keeping m_outFB
+        // pinned until paintCovers() finishes reading its texture via `image`.
+        void restoreMirror();
 
       private:
         SP<Render::IFramebuffer> m_mirror;
         SP<Render::ITexture>     m_real;
+        SP<Render::IFramebuffer> m_outFB;
     };
 
     // main.cpp
@@ -403,27 +408,32 @@ namespace nsc {
     void                installHooks();
     void                removeHooks();
     void                forgetCaptureClients(); // what was found out about the show_to / hide_from lists (config reload)
-    bool beingCaptured(const PHLMONITOR& mon);
-    bool capturedBy(const PHLMONITOR& mon, uintptr_t session); // by that session (its address, see SAnimBox::owner)
-    CBox zoomed(const PHLMONITOR& mon, const CBox& b);
-    double zoomScale(const PHLMONITOR& mon);
+    void                onMonitorRemoved(const PHLMONITOR& mon);
+    bool                anyBeingCaptured();
+    bool                beingCaptured(const PHLMONITOR& mon);
+    bool                capturedBy(const PHLMONITOR& mon, uintptr_t session); // by that session (its address, see SAnimBox::owner)
+    CBox                zoomed(const PHLMONITOR& mon, const CBox& b);
+    double              zoomScale(const PHLMONITOR& mon);
     std::optional<CBox> zoomBox(const PHLMONITOR& mon); // the zoomed monitor image, if zoomed
     std::vector<SSuppressed> suppressNoScreenShare(const std::unordered_set<uintptr_t>& keep = {});
-    void restoreNoScreenShare(const std::vector<SSuppressed>& suppressed);
+    void                     restoreNoScreenShare(const std::vector<SSuppressed>& suppressed);
 
     // scene.cpp
-    STransparentOn transparentOn(const PHLMONITOR& mon, const Vector2D& capturePos, const SCaptureClient& client);
-    void cursorOverCovers(Render::CRenderContext& ctx, const PHLMONITOR& mon, const Vector2D& capturePos, bool cursor);
-    void releaseScene();
+    STransparentOn transparentOn(const PHLMONITOR& mon, const Vector2D& capturePos, const Vector2D& captureSize, bool isRegion, const SCaptureClient& client);
+    void           cursorOverCovers(Render::CRenderContext& ctx, const PHLMONITOR& mon, const Vector2D& capturePos, bool cursor);
 
     // paint.cpp
     extern CRegion g_painted;
-    int windowStack(const PHLWINDOW& w);
+    int            windowStack(const PHLWINDOW& w);
     std::optional<SWinGeo> windowGeo(const PHLWINDOW& w, const PHLMONITOR& mon, const Vector2D& capturePos);
-    uint64_t paintCover(Render::CRenderContext& ctx, const SP<Render::ITexture>& image, const std::string& what, const SRuleValues& rules, const CBox& box, const Vector2D& capturePos,
+    uint64_t paintCover(Render::CRenderContext& ctx, const SP<Render::ITexture>& image, std::string_view what, const SRuleValues& rules, const CBox& box, const Vector2D& capturePos,
                         int round, float roundingPower, const CRegion& clip = {});
     void paintCovers(Render::CRenderContext& ctx, Screenshare::CScreenshareFrame* frame, const SCaptureClient& client, const std::unordered_set<uintptr_t>& revealed, bool left,
                      const SP<Render::ITexture>& image);
+    void pruneTexturesNow();
+    bool hasCachedPaintResources();
+    void onCaptureIdle();
+    void onMonitorRemovedPaint(MONITORID id);
     void releasePaint();
 
     // closing.cpp
@@ -437,20 +447,20 @@ namespace nsc {
     std::vector<SClosingCover> closingCovers(const PHLMONITOR& mon, const Vector2D& capturePos, std::chrono::steady_clock::time_point now, const SCaptureClient& client,
                                              bool left);
     // Keeps the pump going. soon: something new is up (a closing cover, a cover the pump hasn't
-    // asked about yet), so it ticks within PUMP_EVERY even when it sleeps longer (up to
-    // PUMP_LONGEST_MS while it only has stills to look at); otherwise it is only woken if idle.
-    void startPump(bool soon = true);
-    void onWindowClose(const PHLWINDOW& w);
-    void onLayerClose(const PHLLS& l);
-    void prewarmWindow(const PHLWINDOW& w);
-    void prewarmLayer(const PHLLS& l);
-    // Whether it is hidden now, from its rules (open, updateRules, plugin load)...
-    void trackHidden(const PHLWINDOW& w);
-    void trackHidden(const PHLLS& l);
-    // ...or as a capture frame finds it. Its entry, if it has one.
+    // asked about yet), so it ticks within PUMP_EVERY even when it sleeps longer; otherwise it
+    // is only woken if idle.
+    void     startPump(bool soon = true);
+    void     syncPumpAfterFrame(const PHLMONITOR& mon, bool fresh, bool holding);
+    void     armIdleGc(bool resetGrace = true);
+    void     onScreenshareState(bool started);
+    void     onWindowClose(const PHLWINDOW& w);
+    void     onLayerClose(const PHLLS& l);
+    void     onWindowEvent(const PHLWINDOW& w);
+    void     onLayerEvent(const PHLLS& l);
+    // As a capture frame finds a surface. Its entry, if it has one.
     SHidden* trackHidden(const PHLWINDOW& w, bool hidden, std::chrono::steady_clock::time_point now);
     SHidden* trackHidden(const PHLLS& l, bool hidden, std::chrono::steady_clock::time_point now);
-    void releaseClosing();
+    void     releaseClosing();
 
     // hyprctl.cpp
     void wrapHyprctl();

@@ -22,26 +22,51 @@ namespace nsc {
 
         std::vector<SWrapped> g_wrapped;
 
-        std::string withFields(std::string text, bool json) {
-            pushSettings(); // the default cover's file is the core's to name
-            const auto&                  windows = Desktop::windowState()->windows();
+        std::string withFields(std::string text, bool json, bool activeOnly) {
             std::vector<SRuleValues>     rules; // owns the paths the infos point to
             std::vector<nsc_window_info> infos;
-            rules.reserve(windows.size());
-            for (const auto& w : windows) {
+            bool                         anyHidden = false;
+            const auto                   addWindow = [&](const PHLWINDOW& w) {
                 if (!w)
-                    continue;
-                const bool  hidden = w->m_ruleApplicator && w->m_ruleApplicator->noScreenShare().valueOrDefault();
-                const auto& r      = rules.emplace_back(hidden ? ruleValuesFor(w) : SRuleValues{});
-                const auto  kind   = coverKind(r);
+                    return;
+                const bool hidden = w->m_ruleApplicator && w->m_ruleApplicator->noScreenShare().valueOrDefault();
+                if (!hidden) {
+                    infos.push_back({
+                        .address   = reinterpret_cast<uintptr_t>(w.get()),
+                        .rule_path = nullptr,
+                        .kind      = SCoverKind::MEDIA,
+                        .amount    = 0,
+                        .hidden    = false,
+                    });
+                    return;
+                }
+                anyHidden        = true;
+                const auto& r    = rules.emplace_back(ruleValuesFor(w));
+                const auto  kind = coverKind(r);
                 infos.push_back({
                     .address   = reinterpret_cast<uintptr_t>(w.get()),
                     .rule_path = r.path ? r.path->c_str() : nullptr,
                     .kind      = kind.kind,
                     .amount    = kind.amount,
-                    .hidden    = hidden,
+                    .hidden    = true,
                 });
+            };
+            if (activeOnly) {
+                const auto w = Desktop::focusState() ? Desktop::focusState()->window() : nullptr;
+                if (!w)
+                    return text;
+                rules.reserve(1);
+                infos.reserve(1);
+                addWindow(w);
+            } else {
+                const auto& windows = Desktop::windowState()->windows();
+                rules.reserve(windows.size());
+                infos.reserve(windows.size());
+                for (const auto& w : windows)
+                    addWindow(w);
             }
+            if (anyHidden)
+                pushSettings(); // the default cover's file is the core's to name
             std::string out(text.size() + infos.size() * 160, '\0');
             auto        n = nsc_annotate_clients(text.data(), text.size(), json, infos.data(), infos.size(), out.data(), out.size());
             if (n > out.size()) {
@@ -60,11 +85,12 @@ namespace nsc {
         // another plugin's wrapper around this one) still holds one.
         struct SWrapper {
             std::shared_ptr<const Handler> original;
+            bool                           activeOnly = false;
 
             IPC::Socket1::SResponse operator()(const IPC::Socket1::SRequest& request) const {
                 auto response = (*original)(request);
                 if (auto* text = std::get_if<std::string>(&response.result))
-                    *text = withFields(std::move(*text), request.format == IPC::Socket1::FORMAT_JSON);
+                    *text = withFields(std::move(*text), request.format == IPC::Socket1::FORMAT_JSON, activeOnly);
                 return response;
             }
         };
@@ -80,7 +106,7 @@ namespace nsc {
                 continue;
             auto original = std::make_shared<const Handler>(cmd->handler);
             g_wrapped.push_back({cmd, original});
-            cmd->handler = SWrapper{.original = std::move(original)};
+            cmd->handler = SWrapper{.original = std::move(original), .activeOnly = (cmd->name == "activewindow")};
         }
     }
 

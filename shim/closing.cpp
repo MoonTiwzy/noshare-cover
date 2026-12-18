@@ -8,11 +8,15 @@ namespace nsc {
     namespace {
 
         SP<CEventLoopTimer> g_pump;
+        SP<CEventLoopTimer> g_idleGc;
+        bool                g_idleForced = false;
         constexpr auto      PUMP_EVERY       = std::chrono::milliseconds(16);
-        // The longest the pump sleeps while a cover is on a captured monitor: asking the core
-        // about a video is what keeps it decoding, and it dozes off after 400 ms unasked.
-        constexpr int PUMP_LONGEST_MS = 250;
-        constexpr auto      FADE_BIND_WINDOW = std::chrono::milliseconds(150);
+        // Active video keepalive (250ms) is clamped inside the core's VideoSource::next_frame_in;
+        // stills return ~1000ms for file-replacement checks, so the pump wakes at 1 Hz, not 4 Hz.
+        constexpr int  PUMP_LONGEST_MS  = 2000;
+        constexpr auto IDLE_GC_GRACE    = std::chrono::seconds(2);
+        constexpr auto IDLE_GC_REAP     = std::chrono::milliseconds(50);
+        constexpr auto FADE_BIND_WINDOW = std::chrono::milliseconds(150);
 
         // Something last covered longer ago than this gets a closing cover only if its
         // fade-out is found (see trackClosed).
@@ -116,14 +120,12 @@ namespace nsc {
             startPump();
         }
 
-        // Covers are opened on a loader thread, so the first capture of a new cover
-        // would only get the black box: a screenshot has no later frame to catch up
-        // in. Start opening as soon as a hidden window or layer gets its rules.
+        // Warm up a cover asynchronously only while at least one monitor is being captured
+        // (avoids opening decoders/threads/VRAM at boot or idle; single-shot captures rely on
+        // the core's wait_first path on frame->m_isFirst).
         void prewarm(const SRuleValues& rules) {
-            if (coverKind(rules).kind != SCoverKind::MEDIA)
+            if (!anyBeingCaptured() || coverKind(rules).kind != SCoverKind::MEDIA)
                 return;
-            // settings normally arrive with the first capture frame; without them the
-            // warmed cover would be dropped as soon as they do (settings change = reset)
             pushSettings();
             const auto req = playRequest(rules);
             nsc_prewarm(&req);
@@ -153,13 +155,13 @@ namespace nsc {
         }
 
         template <class V>
-        SHidden* track(const V& v, bool hidden, std::chrono::steady_clock::time_point now) {
+        SHidden* track(const V& v, bool hidden, std::chrono::steady_clock::time_point now, const SRuleValues* precomputed = nullptr) {
             const auto key   = reinterpret_cast<uintptr_t>(v.get());
             auto*      entry = hiddenEntry(v);
             if (!entry)
                 g_hidden.erase(key); // whatever had this address before
             if (hidden) {
-                SHidden h{.rules = ruleValuesFor(v)};
+                SHidden h{.rules = precomputed ? *precomputed : ruleValuesFor(v)};
                 if constexpr (std::is_same_v<V, PHLWINDOW>)
                     h.win = v;
                 else
@@ -175,34 +177,111 @@ namespace nsc {
             return entry;
         }
 
+        void idleGcTick(SP<CEventLoopTimer> self, void*) {
+            forgetGone();
+            if (anyBeingCaptured()) {
+                g_idleForced       = false;
+                const bool pending = nsc_gc(false);
+                pruneTexturesNow();
+                if (pending || hasCachedPaintResources())
+                    self->updateTimeout(IDLE_GC_GRACE);
+                else
+                    self->updateTimeout(std::nullopt);
+                return;
+            }
+            bool pending = false;
+            if (!g_idleForced) {
+                // Nothing is capturing: clear all shim GPU caches and force-evict all core covers.
+                // Keep g_lastCovers intact (only drop expired refs) so single-shot closing
+                // fade-outs can still bind after >0.5s idle.
+                std::erase_if(g_lastCovers, [](const auto& kv) { return kv.second.isLayer ? kv.second.layer.expired() : kv.second.win.expired(); });
+                onCaptureIdle();
+                forgetCaptureClients();
+                pending      = nsc_gc(true);
+                g_idleForced = pending;
+            } else {
+                pending      = nsc_gc(false);
+                g_idleForced = pending;
+            }
+            if (pending) {
+                self->updateTimeout(IDLE_GC_REAP);
+                return;
+            }
+            NSC_TRACE("idle gc: all covers and GPU caches released\n");
+            self->updateTimeout(std::nullopt);
+        }
+
+        void stopIdleGc() {
+            g_idleForced = false;
+            if (!g_idleGc)
+                return;
+            g_idleGc->cancel();
+            if (g_pEventLoopManager)
+                g_pEventLoopManager->removeTimer(g_idleGc);
+            g_idleGc.reset();
+        }
+
         void pumpTick(SP<CEventLoopTimer> self, void*) {
             // ms until there is something to repaint again: 0 = there was now, -1 = never
             int        wait   = -1;
             const auto sooner = [&](int ms) { wait = wait < 0 ? ms : std::min(wait, ms); };
             const auto shared = [](const PHLMONITORREF& ref) { return beingCaptured(ref.lock()); };
             if (g_pHyprRenderer) {
+                struct SCapEntry {
+                    MONITORID mon;
+                    uintptr_t owner;
+                    bool      live;
+                };
+                std::vector<SCapEntry> capCache;
+                const auto             isCapturedBy = [&](const PHLMONITOR& m, uintptr_t owner) {
+                    if (!m)
+                        return false;
+                    for (const auto& e : capCache)
+                        if (e.mon == m->m_id && e.owner == owner)
+                            return e.live;
+                    const bool live = capturedBy(m, owner);
+                    capCache.push_back({m->m_id, owner, live});
+                    return live;
+                };
+                std::vector<std::pair<uint64_t, int>> coverMsCache;
+                const auto                            nextMs = [&](uint64_t id) {
+                    for (const auto& [cid, ms] : coverMsCache)
+                        if (cid == id)
+                            return ms;
+                    const int ms = nsc_next_frame_ms(id);
+                    coverMsCache.emplace_back(id, ms);
+                    return ms;
+                };
+
                 // A cover's area is repainted when the cover has a new frame, so a 24 fps video
                 // has the monitor render 24 times a second, and a still not at all (only when its
-                // file was replaced). The core is asked about every cover on a captured monitor,
-                // which also keeps a video decoding from one frame to the next and has the core
-                // look at the file of a still one. Only while the capture it was drawn for
-                // still runs (see SAnimBox): another one may see the surface as it is.
-                for (const auto& a : g_animBoxes) {
-                    if (!capturedBy(a.mon.lock(), a.owner))
+                // file was replaced). Deduped per (mon, owner) and per cover id for this tick.
+                for (auto it = g_animBoxes.begin(); it != g_animBoxes.end();) {
+                    const auto m = it->mon.lock();
+                    if (!isCapturedBy(m, it->owner)) {
+                        it = g_animBoxes.erase(it);
                         continue;
-                    const int ms = nsc_next_frame_ms(a.cover);
-                    if (ms < 0)
+                    }
+                    const int ms = nextMs(it->cover);
+                    if (ms < 0) {
+                        it = g_animBoxes.erase(it);
                         continue;
+                    }
                     if (ms == 0)
-                        g_pHyprRenderer->damageBox(a.box);
+                        g_pHyprRenderer->damageBox(it->box);
                     sooner(ms);
+                    ++it;
                 }
-                // Closing covers: keep repainting while they're up, and once more after
-                // they expire so the stream drops them.
+                // Closing covers: repaint while fading out (or animated media during hold),
+                // sleep until hold expiry for static effects/black, and damage once on expiry.
                 const auto now = std::chrono::steady_clock::now();
                 for (const auto& c : g_closing) {
                     if (!shared(c.mon))
                         continue;
+                    if (c.holdUntil && now < *c.holdUntil && coverKind(c.rules).kind != SCoverKind::MEDIA) {
+                        sooner(std::max(1, int(std::chrono::ceil<std::chrono::milliseconds>(*c.holdUntil - now).count())));
+                        continue;
+                    }
                     g_pHyprRenderer->damageBox(c.box);
                     sooner(0);
                 }
@@ -253,6 +332,8 @@ namespace nsc {
                 g_animBoxes.clear();
                 g_closing.clear();
                 self->updateTimeout(std::nullopt); // sharing stopped, go idle
+                if (!anyBeingCaptured())
+                    armIdleGc(false);
                 return;
             }
             // A frame stays ready until a capture takes it, and a client that asks for its next
@@ -350,14 +431,31 @@ namespace nsc {
                      w->presentation().roundingPower(), !hidden, windowStack(w));
     }
 
-    void prewarmWindow(const PHLWINDOW& w) {
-        if (w && w->m_ruleApplicator && w->m_ruleApplicator->noScreenShare().valueOrDefault())
-            prewarm(ruleValuesFor(w));
+    void onWindowEvent(const PHLWINDOW& w) {
+        forgetGone();
+        if (!w || !w->m_ruleApplicator)
+            return;
+        const bool                 hidden = w->m_ruleApplicator->noScreenShare().valueOrDefault();
+        std::optional<SRuleValues> rules;
+        if (hidden) {
+            rules = ruleValuesFor(w);
+            prewarm(*rules);
+        }
+        if (w->mapped())
+            track(w, hidden, std::chrono::steady_clock::now(), rules ? &*rules : nullptr);
     }
 
-    void prewarmLayer(const PHLLS& l) {
-        if (l && l->m_ruleApplicator && l->m_ruleApplicator->noScreenShare().valueOrDefault())
-            prewarm(ruleValuesFor(l));
+    void onLayerEvent(const PHLLS& l) {
+        forgetGone();
+        if (!l || !l->m_ruleApplicator)
+            return;
+        const bool                 hidden = l->m_ruleApplicator->noScreenShare().valueOrDefault();
+        std::optional<SRuleValues> rules;
+        if (hidden) {
+            rules = ruleValuesFor(l);
+            prewarm(*rules);
+        }
+        track(l, hidden, std::chrono::steady_clock::now(), rules ? &*rules : nullptr);
     }
 
     void onLayerClose(const PHLLS& l) {
@@ -379,18 +477,6 @@ namespace nsc {
 
     SHidden* trackHidden(const PHLLS& l, bool hidden, std::chrono::steady_clock::time_point now) {
         return l ? track(l, hidden, now) : nullptr;
-    }
-
-    void trackHidden(const PHLWINDOW& w) {
-        forgetGone();
-        if (w && w->m_ruleApplicator && w->mapped())
-            track(w, w->m_ruleApplicator->noScreenShare().valueOrDefault(), std::chrono::steady_clock::now());
-    }
-
-    void trackHidden(const PHLLS& l) {
-        forgetGone();
-        if (l && l->m_ruleApplicator)
-            track(l, l->m_ruleApplicator->noScreenShare().valueOrDefault(), std::chrono::steady_clock::now());
     }
 
     // The closing covers of mon to draw in this frame (paintCovers puts each where the surface
@@ -458,8 +544,64 @@ namespace nsc {
             g_pump->updateTimeout(PUMP_EVERY);
     }
 
+    void syncPumpAfterFrame(const PHLMONITOR& mon, bool fresh, bool holding) {
+        if (g_animBoxes.empty() && g_closing.empty() && !holding)
+            return;
+        if (fresh || !g_closing.empty() || holding || !g_pump || !g_pump->armed()) {
+            startPump(fresh);
+            return;
+        }
+        // The capture frame just consumed any ready cover frame on `mon`: reschedule the
+        // armed 16ms retry to the true next-frame delay so video covers don't wake twice
+        // per frame.
+        int                                   minMs = -1;
+        std::vector<std::pair<uint64_t, int>> seen;
+        for (const auto& a : g_animBoxes) {
+            if (a.mon.lock() != mon)
+                return; // another monitor may still have a due frame
+            int  ms    = -1;
+            bool found = false;
+            for (const auto& [cid, cached] : seen) {
+                if (cid == a.cover) {
+                    ms    = cached;
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) {
+                ms = nsc_next_frame_ms(a.cover);
+                seen.emplace_back(a.cover, ms);
+            }
+            if (ms >= 0)
+                minMs = minMs < 0 ? ms : std::min(minMs, ms);
+        }
+        if (minMs == 0)
+            startPump(true);
+        else if (minMs > 0)
+            g_pump->updateTimeout(std::chrono::milliseconds(std::min(minMs, PUMP_LONGEST_MS)));
+    }
+
+    void armIdleGc(bool resetGrace) {
+        if (!g_pEventLoopManager)
+            return;
+        if (resetGrace)
+            g_idleForced = false;
+        if (!g_idleGc) {
+            g_idleGc = makeShared<CEventLoopTimer>(IDLE_GC_GRACE, idleGcTick, nullptr);
+            g_pEventLoopManager->addTimer(g_idleGc);
+        } else if (resetGrace || !g_idleGc->armed())
+            g_idleGc->updateTimeout(IDLE_GC_GRACE);
+    }
+
+    void onScreenshareState(bool started) {
+        if (!started && !anyBeingCaptured())
+            armIdleGc(false);
+    }
+
     void releaseClosing() {
         stopPump();
+        stopIdleGc();
+        g_animBoxes.clear();
         g_lastCovers.clear();
         g_closing.clear();
         g_hidden.clear();

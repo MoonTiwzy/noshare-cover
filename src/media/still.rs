@@ -1,10 +1,11 @@
 //! PNG and JPEG: decoded once, the frame never changes after that.
 
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Instant;
 
 use super::{Kind, MediaError, Source};
-use crate::frame::{CpuFrame, Frame, FrameData};
+use crate::frame::{CpuFrame, Frame, FrameData, premul};
 
 pub struct StillSource {
     frame: Option<Frame>,
@@ -13,20 +14,35 @@ pub struct StillSource {
 impl StillSource {
     pub fn open(path: &Path) -> Result<Self, MediaError> {
         let bytes = std::fs::read(path).map_err(|e| open_err(path, e))?;
-        let (w, h, rgba) = decode(&bytes).map_err(|e| open_err(path, e))?;
-        if w == 0 || h == 0 {
-            return Err(open_err(path, "empty image"));
-        }
-        let frame = Frame {
-            generation: 1,
-            data: FrameData::Cpu(CpuFrame::from_rgba(w, h, &rgba)),
-        };
-        Ok(Self { frame: Some(frame) })
+        let cpu = decode_bgra(&bytes).map_err(|e| open_err(path, e))?;
+        drop(bytes);
+        Ok(Self {
+            frame: Some(Frame {
+                generation: 1,
+                data: FrameData::Cpu(cpu),
+            }),
+        })
     }
 }
 
-/// PNG or JPEG, told apart by the signature (not the extension) -> (width, height, RGBA8).
-fn decode(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
+/// Allocates a single `Arc<[u8]>` buffer of `w * h * 4` bytes and fills it via `fill`,
+/// avoiding intermediate `Vec<u8>` + `Arc::from(Vec)` copies.
+fn build_bgra(w: u32, h: u32, fill: impl FnOnce(&mut [[u8; 4]])) -> Result<CpuFrame, String> {
+    if w == 0 || h == 0 {
+        return Err("empty image".into());
+    }
+    let len = (w as usize)
+        .checked_mul(h as usize)
+        .and_then(|px| px.checked_mul(4))
+        .ok_or("image too large")?;
+    let mut pixels: Arc<[u8]> = std::iter::repeat_n(0u8, len).collect();
+    let dst = Arc::get_mut(&mut pixels).ok_or("buffer allocation failed")?;
+    fill(dst.as_chunks_mut::<4>().0);
+    Ok(CpuFrame::from_bgra(w, h, pixels))
+}
+
+/// PNG or JPEG, told apart by the signature (not the extension) -> premultiplied BGRA.
+fn decode_bgra(bytes: &[u8]) -> Result<CpuFrame, String> {
     if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
         decode_png(bytes)
     } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
@@ -36,7 +52,7 @@ fn decode(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
     }
 }
 
-fn decode_png(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
+fn decode_png(bytes: &[u8]) -> Result<CpuFrame, String> {
     // the png crate allows 64 MiB by default, too little for an 8K RGBA cover
     let mut dec = png::Decoder::new_with_limits(
         std::io::Cursor::new(bytes),
@@ -49,27 +65,37 @@ fn decode_png(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
     // an animated PNG shows its first frame
     let info = reader.next_frame(&mut buf).map_err(|e| e.to_string())?;
     buf.truncate(info.buffer_size());
-    let rgba = match info.color_type {
-        png::ColorType::Rgba => buf,
-        png::ColorType::Rgb => buf
-            .as_chunks::<3>()
-            .0
-            .iter()
-            .flat_map(|&[r, g, b]| [r, g, b, 255])
-            .collect(),
-        png::ColorType::GrayscaleAlpha => buf
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .flat_map(|&[l, a]| [l, l, l, a])
-            .collect(),
-        png::ColorType::Grayscale => buf.iter().flat_map(|&g| [g, g, g, 255]).collect(),
-        png::ColorType::Indexed => return Err("indexed PNG was not expanded".into()),
-    };
-    Ok((info.width, info.height, rgba))
+    let color = info.color_type;
+    if color == png::ColorType::Indexed {
+        return Err("indexed PNG was not expanded".into());
+    }
+    build_bgra(info.width, info.height, |dst| match color {
+        png::ColorType::Rgba => {
+            for (d, &[r, g, b, a]) in dst.iter_mut().zip(buf.as_chunks::<4>().0) {
+                *d = [premul(b, a), premul(g, a), premul(r, a), a];
+            }
+        }
+        png::ColorType::Rgb => {
+            for (d, &[r, g, b]) in dst.iter_mut().zip(buf.as_chunks::<3>().0) {
+                *d = [b, g, r, 255];
+            }
+        }
+        png::ColorType::GrayscaleAlpha => {
+            for (d, &[l, a]) in dst.iter_mut().zip(buf.as_chunks::<2>().0) {
+                let p = premul(l, a);
+                *d = [p, p, p, a];
+            }
+        }
+        png::ColorType::Grayscale => {
+            for (d, &g) in dst.iter_mut().zip(&buf) {
+                *d = [g, g, g, 255];
+            }
+        }
+        png::ColorType::Indexed => unreachable!(),
+    })
 }
 
-fn decode_jpeg(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
+fn decode_jpeg(bytes: &[u8]) -> Result<CpuFrame, String> {
     use zune_jpeg::zune_core::{
         bytestream::ZCursor, colorspace::ColorSpace, options::DecoderOptions,
     };
@@ -82,13 +108,11 @@ fn decode_jpeg(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
     let rgb = dec.decode().map_err(|e| e.to_string())?;
     let (w, h) = dec.dimensions().ok_or("JPEG without dimensions")?;
     let dim = |v: usize| u32::try_from(v).map_err(|_| "JPEG too large".to_string());
-    let rgba = rgb
-        .as_chunks::<3>()
-        .0
-        .iter()
-        .flat_map(|&[r, g, b]| [r, g, b, 255])
-        .collect();
-    Ok((dim(w)?, dim(h)?, rgba))
+    build_bgra(dim(w)?, dim(h)?, |dst| {
+        for (d, &[r, g, b]) in dst.iter_mut().zip(rgb.as_chunks::<3>().0) {
+            *d = [b, g, r, 255];
+        }
+    })
 }
 
 /// Writes RGBA8 pixels as a PNG (test fixtures, frame dumps).
@@ -159,14 +183,14 @@ mod tests {
     }
 
     #[test]
-    fn png_color_types_become_rgba() {
+    fn png_color_types_become_bgra() {
         use png::{BitDepth, ColorType};
         let cases: [(ColorType, BitDepth, &[u8], [u8; 4]); 4] = [
             (
                 ColorType::Rgb,
                 BitDepth::Eight,
                 &[10, 20, 30],
-                [10, 20, 30, 255],
+                [30, 20, 10, 255],
             ),
             (
                 ColorType::Grayscale,
@@ -178,20 +202,20 @@ mod tests {
                 ColorType::GrayscaleAlpha,
                 BitDepth::Eight,
                 &[77, 128],
-                [77, 77, 77, 128],
+                [premul(77, 128), premul(77, 128), premul(77, 128), 128],
             ),
             // 16-bit samples keep their high byte
             (
                 ColorType::Rgba,
                 BitDepth::Sixteen,
                 &[0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc, 0xff, 0xff],
-                [0x12, 0x56, 0x9a, 0xff],
+                [0x9a, 0x56, 0x12, 0xff],
             ),
         ];
         for (color, depth, pixel, want) in cases {
-            let (w, h, rgba) = decode(&encode_png(1, 1, color, depth, pixel)).unwrap();
+            let f = decode_bgra(&encode_png(1, 1, color, depth, pixel)).unwrap();
             assert_eq!(
-                (w, h, rgba.as_slice()),
+                (f.width, f.height, &*f.pixels),
                 (1, 1, want.as_slice()),
                 "{color:?} {depth:?}"
             );
@@ -199,26 +223,29 @@ mod tests {
     }
 
     #[test]
-    fn jpeg_decodes_to_rgba() {
+    fn jpeg_decodes_to_bgra() {
         // 16x16 #ff8000, YCbCr 4:2:0
-        let (w, h, rgba) = decode(include_bytes!("../../tests/data/orange.jpg")).unwrap();
-        assert_eq!((w, h, rgba.len()), (16, 16, 16 * 16 * 4));
-        let [r, g, b, a] = rgba[..4] else {
+        let f = decode_bgra(include_bytes!("../../tests/data/orange.jpg")).unwrap();
+        assert_eq!((f.width, f.height, f.pixels.len()), (16, 16, 16 * 16 * 4));
+        let [b, g, r, a] = f.pixels[..4] else {
             unreachable!()
         };
         assert!(
             r > 240 && (110..150).contains(&g) && b < 15 && a == 255,
             "{:?}",
-            &rgba[..4]
+            &f.pixels[..4]
         );
     }
 
     #[test]
     fn cmyk_jpeg_matches_rgb() {
         // the same magenta-to-cyan gradient saved as RGB and as CMYK
-        let (_, _, rgb) = decode(include_bytes!("../../tests/data/gradient.jpg")).unwrap();
-        let (w, h, cmyk) = decode(include_bytes!("../../tests/data/gradient-cmyk.jpg")).unwrap();
-        assert_eq!((w, h, cmyk.len()), (16, 64, rgb.len()));
+        let rgb = decode_bgra(include_bytes!("../../tests/data/gradient.jpg")).unwrap();
+        let cmyk = decode_bgra(include_bytes!("../../tests/data/gradient-cmyk.jpg")).unwrap();
+        assert_eq!(
+            (cmyk.width, cmyk.height, cmyk.pixels.len()),
+            (16, 64, rgb.pixels.len())
+        );
         for c in 0..4 {
             let mean = |px: &[u8]| {
                 px.iter()
@@ -226,9 +253,9 @@ mod tests {
                     .step_by(4)
                     .map(|&v| f64::from(v))
                     .sum::<f64>()
-                    / f64::from(w * h)
+                    / f64::from(cmyk.width * cmyk.height)
             };
-            let (a, b) = (mean(&rgb), mean(&cmyk));
+            let (a, b) = (mean(&rgb.pixels), mean(&cmyk.pixels));
             assert!((a - b).abs() < 8.0, "channel {c}: RGB {a:.0}, CMYK {b:.0}");
         }
     }

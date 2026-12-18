@@ -111,8 +111,8 @@ const PARALLEL_FROM_PIXELS_SIMD: usize = 16_000_000;
 /// No more threads than this: the compositor and decoder need CPU too.
 const MAX_THREADS: usize = 4;
 /// Output buffers a converter keeps for reuse: the frame on screen, the one waiting to be
-/// picked up, the ones a decoder returned in one go.
-const POOL_KEEP: usize = 6;
+/// picked up, and the one being converted.
+const POOL_KEEP: usize = 3;
 /// A frame is halved at most this many times.
 const MAX_HALVINGS: u32 = 6;
 

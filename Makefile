@@ -54,7 +54,7 @@ HELPER_SRC := vaapi-helper/Cargo.toml vendor/cros-libva/Cargo.toml vendor/cros-l
 
 # No ffmpeg/cairo/libjpeg/giflib: all media handling lives in the Rust core.
 PKGS     := hyprland pixman-1 libdrm wayland-server egl hyprutils hyprgraphics aquamarine hyprlang
-CXXFLAGS := -std=c++26 -shared -fPIC -fno-gnu-unique -O2 -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers
+CXXFLAGS := -std=c++26 -shared -fPIC -fno-gnu-unique -ffunction-sections -fdata-sections -O2 -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers
 # the version Hyprland shows in `hyprctl plugin list` comes from Cargo.toml, so it can't drift
 VERSION  := $(shell sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
 CXXFLAGS += -DNSC_VERSION='"$(VERSION)"'

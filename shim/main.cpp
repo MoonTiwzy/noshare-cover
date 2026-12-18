@@ -6,8 +6,8 @@ namespace nsc {
 
     namespace {
 
-        // push settings to the core right after every config reload, not on the first
-        // screencast frame: the default cover gets warmed up before capture starts
+        // push settings to the core right after every config reload so invalid config is
+        // notified immediately (the core no longer opens decoders until capture starts)
         CHyprSignalListener g_onReload;
         // window/layer close: start the closing cover right when Hyprland unmaps it
         CHyprSignalListener g_onWindowClose;
@@ -16,6 +16,8 @@ namespace nsc {
         CHyprSignalListener g_onWindowRules;
         CHyprSignalListener g_onLayerOpen;
         CHyprSignalListener g_onLayerRules;
+        CHyprSignalListener g_onScreenshareState;
+        CHyprSignalListener g_onMonitorRemoved;
 
         // Everything PLUGIN_EXIT undoes. Also run when PLUGIN_INIT throws: Hyprland then
         // unloads the plugin with eject=true and does NOT call PLUGIN_EXIT, so anything
@@ -29,10 +31,11 @@ namespace nsc {
             g_onWindowRules.reset();
             g_onLayerOpen.reset();
             g_onLayerRules.reset();
+            g_onScreenshareState.reset();
+            g_onMonitorRemoved.reset();
             removeHooks();
             unwrapHyprctl();
             releaseClosing();
-            releaseScene();
             // API clients (gloview) drop our pointers and may take over renderMonitor.
             nsc_api_notify_gone();
             releasePaint();
@@ -66,20 +69,21 @@ namespace nsc {
 
             g_onWindowClose = Event::bus()->m_events.window.close.listen([](PHLWINDOW w) { onWindowClose(w); });
             g_onLayerClose  = Event::bus()->m_events.layer.closed.listen([](PHLLS l) { onLayerClose(l); });
-            // rules (re)applied: warm up the cover, and note whether it is hidden (for the hold
-            // once it stops being hidden, see trackHidden)
-            const auto onWindow = [](PHLWINDOW w) {
-                prewarmWindow(w);
-                trackHidden(w);
-            };
-            const auto onLayer = [](PHLLS l) {
-                prewarmLayer(l);
-                trackHidden(l);
-            };
-            g_onWindowOpen  = Event::bus()->m_events.window.open.listen(onWindow);
-            g_onWindowRules = Event::bus()->m_events.window.updateRules.listen(onWindow);
-            g_onLayerOpen   = Event::bus()->m_events.layer.opened.listen(onLayer);
-            g_onLayerRules  = Event::bus()->m_events.layer.updateRules.listen(onLayer);
+            // rules (re)applied: note whether hidden (for hold on unhide), and prewarm only
+            // while capturing (see closing.cpp)
+            const auto onWindow = [](PHLWINDOW w) { onWindowEvent(w); };
+            const auto onLayer  = [](PHLLS l) { onLayerEvent(l); };
+            g_onWindowOpen       = Event::bus()->m_events.window.open.listen(onWindow);
+            g_onWindowRules      = Event::bus()->m_events.window.updateRules.listen(onWindow);
+            g_onLayerOpen        = Event::bus()->m_events.layer.opened.listen(onLayer);
+            g_onLayerRules       = Event::bus()->m_events.layer.updateRules.listen(onLayer);
+            g_onScreenshareState = Event::bus()->m_events.screenshare.state.listen([](bool started, uint8_t, const std::string&) { onScreenshareState(started); });
+            g_onMonitorRemoved   = Event::bus()->m_events.monitor.removed.listen([](PHLMONITOR mon) {
+                if (mon) {
+                    onMonitorRemoved(mon);
+                    onMonitorRemovedPaint(mon->m_id);
+                }
+            });
             // windows already open when the plugin loads (hyprpm reload, config reload)
             for (const auto& w : Desktop::windowState()->windows())
                 onWindow(w);

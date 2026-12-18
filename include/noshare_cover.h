@@ -111,6 +111,9 @@ void     nsc_shutdown(void);
 void     nsc_set_settings(const nsc_settings* settings);
 uint64_t nsc_epoch(void);
 void     nsc_begin_frame(void);
+/* Allow nsc_resolve in this frame to wait briefly for a cold cover's first frame
+ * (first frame of a capture / single-shot screenshot). Cleared on nsc_end_frame. */
+void     nsc_set_wait_first(bool wait);
 /* false: nothing to draw. out->cover_id is set even then when the cover exists and only
  * has no frame yet. */
 bool     nsc_resolve(const nsc_play_request* request, nsc_frame* out);
@@ -122,10 +125,15 @@ bool     nsc_resolve(const nsc_play_request* request, nsc_frame* out);
 int32_t  nsc_next_frame_ms(uint64_t cover_id);
 void     nsc_prewarm(const nsc_play_request* request);
 void     nsc_end_frame(void);
+/* Evict unused covers (or all covers when force is true) and reap retired workers.
+ * Returns true if any covers or background load/close workers still remain. */
+bool     nsc_gc(bool force);
 /* A NSC_FRAME_DMABUF frame of this cover couldn't be imported: it sends pixels from now on. */
 void     nsc_refuse_video_memory(uint64_t cover_id);
 bool     nsc_cover_alive(uint64_t cover_id);
 size_t   nsc_take_notification(char* buf, size_t cap);
+/* Fast lock-free check: whether any plugin currently holds extra rects on any monitor. */
+bool     nsc_has_extra_rects(void);
 size_t   nsc_extra_rects(int64_t monitor_id, nsc_extra_rect* out, size_t cap);
 /* The answer of `hyprctl clients` or `activewindow` (text, len bytes) with noScreenShare and
  * noScreenShareCover for every window in it that windows has. Returns the length of the

@@ -18,7 +18,7 @@
 use std::ffi::{c_char, c_void};
 
 /// ABI version between the helper and the plugin.
-pub const ABI: u32 = 3;
+pub const ABI: u32 = 4;
 
 /// A decoded frame, in one of two forms.
 /// In memory (`y` is not NULL): NV12 planes, valid during the callback.
@@ -107,7 +107,7 @@ mod imp {
     use std::io::Cursor;
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     use std::rc::Rc;
-    use std::sync::Arc;
+    use std::sync::{Arc, OnceLock};
 
     use cros_codecs::codec::av1::parser::{self as av1p, ObuAction, ObuType, ParsedObu};
     use cros_codecs::codec::h264::parser as h264p;
@@ -258,7 +258,7 @@ mod imp {
                         .collect(),
                 },
             )?;
-            Nv12Frame::new(dma, sync, offsets)
+            Ok(Nv12Frame::new(dma, sync, offsets))
         }
     }
 
@@ -269,7 +269,30 @@ mod imp {
         }
     }
 
-    /// A decode target, mapped for reading once. Its memory is uncached for the CPU: it is
+    struct Mapped {
+        mem: *const u8,
+        len: usize,
+    }
+
+    // The mapping is read-only and lives as long as the frame.
+    unsafe impl Send for Mapped {}
+    unsafe impl Sync for Mapped {}
+
+    impl std::fmt::Debug for Mapped {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("Mapped").field("len", &self.len).finish()
+        }
+    }
+
+    impl Drop for Mapped {
+        fn drop(&mut self) {
+            // SAFETY: mapped in ensure_mapped, unmapped once.
+            unsafe { libc::munmap(self.mem.cast_mut().cast(), self.len) };
+        }
+    }
+
+    /// A decode target, mapped lazily on the first CPU read (so zero-copy VPP frames never
+    /// create CPU VMAs for decode targets). Its memory is uncached for the CPU: it is
     /// read only with one sequential copy per plane (see Dec::drain). cros-codecs' own
     /// mapping maps it for every frame and flushes every byte from the cache on unmap (an
     /// Intel workaround), 30 ms per 640x360 frame.
@@ -277,40 +300,51 @@ mod imp {
     pub struct Nv12Frame {
         dma: GenericDmaVideoFrame,
         sync: File, // the same dma-buf
-        mem: *const u8,
-        len: usize,
+        mapped: OnceLock<Result<Mapped, String>>,
         offsets: [usize; 2],
     }
 
-    // The mapping is read only and lives as long as the frame.
-    unsafe impl Send for Nv12Frame {}
-    unsafe impl Sync for Nv12Frame {}
-
     impl Nv12Frame {
-        fn new(dma: GenericDmaVideoFrame, sync: File, offsets: [usize; 2]) -> Result<Self, String> {
-            let len = usize::try_from(sync.metadata().map_err(|e| format!("dma-buf: {e}"))?.len())
-                .map_err(|e| e.to_string())?;
-            // SAFETY: a read-only shared mapping of the whole dma-buf, unmapped on drop.
-            let mem = unsafe {
-                libc::mmap(
-                    std::ptr::null_mut(),
-                    len,
-                    libc::PROT_READ,
-                    libc::MAP_SHARED,
-                    sync.as_raw_fd(),
-                    0,
-                )
-            };
-            if mem == libc::MAP_FAILED {
-                return Err(format!("dma-buf mmap: {}", std::io::Error::last_os_error()));
-            }
-            Ok(Self {
+        fn new(dma: GenericDmaVideoFrame, sync: File, offsets: [usize; 2]) -> Self {
+            Self {
                 dma,
                 sync,
-                mem: mem.cast(),
-                len,
+                mapped: OnceLock::new(),
                 offsets,
-            })
+            }
+        }
+
+        fn ensure_mapped(&self) -> Result<&Mapped, String> {
+            self.mapped
+                .get_or_init(|| {
+                    let len = usize::try_from(
+                        self.sync
+                            .metadata()
+                            .map_err(|e| format!("dma-buf: {e}"))?
+                            .len(),
+                    )
+                    .map_err(|e| e.to_string())?;
+                    // SAFETY: a read-only shared mapping of the whole dma-buf, unmapped on drop.
+                    let mem = unsafe {
+                        libc::mmap(
+                            std::ptr::null_mut(),
+                            len,
+                            libc::PROT_READ,
+                            libc::MAP_SHARED,
+                            self.sync.as_raw_fd(),
+                            0,
+                        )
+                    };
+                    if mem == libc::MAP_FAILED {
+                        return Err(format!("dma-buf mmap: {}", std::io::Error::last_os_error()));
+                    }
+                    Ok(Mapped {
+                        mem: mem.cast(),
+                        len,
+                    })
+                })
+                .as_ref()
+                .map_err(Clone::clone)
         }
 
         fn sync(&self, flags: u64) {
@@ -331,35 +365,32 @@ mod imp {
         }
     }
 
-    impl Drop for Nv12Frame {
-        fn drop(&mut self) {
-            // SAFETY: mapped in new, unmapped once.
-            unsafe { libc::munmap(self.mem.cast_mut().cast(), self.len) };
-        }
-    }
-
     const DMA_BUF_SYNC_READ: u64 = 1;
     const DMA_BUF_SYNC_END: u64 = 4;
 
     /// The planes of an Nv12Frame, between the dma-buf's begin and end of a CPU read.
-    struct Nv12Read<'a>(&'a Nv12Frame);
+    struct Nv12Read<'a> {
+        frame: &'a Nv12Frame,
+        mapped: &'a Mapped,
+    }
 
     impl<'a> ReadMapping<'a> for Nv12Read<'a> {
         fn get(&self) -> Vec<&[u8]> {
-            let f = self.0;
+            let f = self.frame;
+            let len = self.mapped.len;
             // SAFETY: the mapping is len bytes and lives as long as the frame.
-            let mem = unsafe { std::slice::from_raw_parts(f.mem, f.len) };
+            let mem = unsafe { std::slice::from_raw_parts(self.mapped.mem, len) };
             f.offsets
                 .iter()
                 .zip(f.get_plane_size())
-                .map(|(&start, size)| &mem[start.min(f.len)..(start + size).min(f.len)])
+                .map(|(&start, size)| &mem[start.min(len)..(start + size).min(len)])
                 .collect()
         }
     }
 
     impl Drop for Nv12Read<'_> {
         fn drop(&mut self) {
-            self.0.sync(DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ);
+            self.frame.sync(DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ);
         }
     }
 
@@ -384,8 +415,12 @@ mod imp {
         }
 
         fn map<'a>(&'a self) -> Result<Box<dyn ReadMapping<'a> + 'a>, String> {
+            let mapped = self.ensure_mapped()?;
             self.sync(DMA_BUF_SYNC_READ); // START is 0
-            Ok(Box::new(Nv12Read(self)))
+            Ok(Box::new(Nv12Read {
+                frame: self,
+                mapped,
+            }))
         }
 
         fn map_mut<'a>(&'a mut self) -> Result<Box<dyn WriteMapping<'a> + 'a>, String> {
@@ -817,6 +852,9 @@ mod imp {
     /// At most this many pictures at a time: the one on screen, the one waiting to be
     /// picked up, and what a decoder returns in one go at the end of a stream.
     const MAX_OUT: usize = 12;
+    /// Free RGB surfaces kept warm between frames (excess from a flush burst is dropped
+    /// instead of hoarding up to MAX_OUT surfaces in VRAM).
+    const FREE_KEEP: usize = 4;
     /// The video processor isn't asked for anything smaller.
     const MIN_OUT: u32 = 16;
 
@@ -1117,9 +1155,16 @@ mod imp {
         fn release(&mut self, token: u64) {
             if let Some(out) = self.held.remove(&token)
                 && out.size == self.size
+                && self.free.len() < FREE_KEEP
             {
                 self.free.push(out);
             }
+        }
+
+        /// Nobody is watching: drop idle RGB surfaces and the VPP context to free VRAM.
+        fn idle(&mut self) {
+            self.free.clear();
+            self.drop_context();
         }
     }
 
@@ -1347,6 +1392,15 @@ mod imp {
             if let Some(v) = &mut self.vpp {
                 v.release(token);
             }
+        }
+
+        /// Nobody is watching: release idle VPP surfaces/context and CPU copy buffers.
+        pub fn idle(&mut self) {
+            if let Some(v) = &mut self.vpp {
+                v.idle();
+            }
+            self.y = Vec::new();
+            self.uv = Vec::new();
         }
 
         /// Whether frames come in video memory right now, and if not, why.
@@ -1780,6 +1834,21 @@ pub unsafe extern "C" fn nsc_vaapi_release(h: *mut c_void, token: u64) {
     });
     #[cfg(not(target_os = "linux"))]
     let _ = (h, token);
+}
+
+/// Nobody is watching: release idle VPP surfaces/context and CPU copy buffers.
+///
+/// # Safety
+/// `h` comes from `nsc_vaapi_open`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nsc_vaapi_idle(h: *mut c_void) {
+    #[cfg(target_os = "linux")]
+    imp::with_dec(h, |d| {
+        d.idle();
+        Ok(())
+    });
+    #[cfg(not(target_os = "linux"))]
+    let _ = h;
 }
 
 /// Copies the pixels of a picture that is still out (by its `buffer` number) into `out`:

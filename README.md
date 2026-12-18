@@ -72,10 +72,13 @@ Everything else (per-window covers, effects, decoder choice) is in [Config](#con
 | CPU | H.264 | system `openh264`, dlopen |
 | CPU | VP8, VP9 | system `libvpx`, dlopen |
 
-`backend = "auto"` tries the GPU of `gpu_device` (without it: the GPU the compositor draws
-with, or the first render node when that isn't known) and falls back to the CPU; `"gpu"` never
-falls back; `"cpu"` never touches the GPU. A missing library is not an error for the plugin: it
-tells you once which package to install and uses what is there.
+`backend = "auto"` tries VA-API on non-NVIDIA GPUs first (zero-copy when it is the GPU the
+compositor draws with), then the CPU decoders, and only falls back to NVDEC for codecs
+without a CPU decoder (HEVC) unless `gpu_device` pins a node explicitly - loading CUDA into
+the compositor keeps a persistent CUDA context in VRAM while still copying frames back to
+CPU. `"gpu"` tries the GPU of `gpu_device` (or the compositor's GPU first, including NVDEC)
+and never falls back; `"cpu"` never touches the GPU. A missing library is not an error for
+the plugin: it tells you once which package to install and uses what is there.
 
 A video decoded with VA-API on the GPU the compositor draws with stays in video memory:
 the GPU's video processor turns each frame into an RGB picture of the size it is shown at, and

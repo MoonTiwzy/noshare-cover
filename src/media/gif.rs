@@ -16,24 +16,43 @@ use super::{Kind, MediaError, Source};
 use crate::clock::PlaybackClock;
 use crate::frame::{CpuFrame, Frame, FrameData};
 
+type Palette = [[u8; 4]; 256];
+
+fn palette_to_bgra(rgb: &[u8]) -> Palette {
+    let mut out = [[0u8; 4]; 256];
+    for (dst, &[r, g, b]) in out.iter_mut().zip(rgb.as_chunks::<3>().0) {
+        *dst = [b, g, r, 255];
+    }
+    out
+}
+
 struct GifFrame {
-    delay: Duration,
     dispose: DisposalMethod,
     left: u32,
     top: u32,
     width: u32,
     height: u32,
-    /// Frame RGBA; transparent pixels have alpha = 0.
-    rgba: Vec<u8>,
+    transparent: Option<u8>,
+    /// Local palette (pre-swizzled BGRA), if different from the global palette.
+    palette: Option<Box<Palette>>,
+    /// Indexed pixels (1 byte per pixel).
+    indices: Vec<u8>,
 }
 
 pub struct GifSource {
     width: u32,
     height: u32,
+    global_palette: Palette,
     frames: Vec<GifFrame>,
+    /// Cumulative end time of each frame (parallel to `frames`).
+    ends: Vec<Duration>,
     total: Duration,
     canvas: Vec<u8>,
-    backup: Option<Vec<u8>>,
+    /// Reused across `DisposalMethod::Previous` frames; allocated lazily if used.
+    backup: Vec<u8>,
+    has_backup: bool,
+    /// Two-slot output buffer pool: avoids allocating a new `Arc<[u8]>` on every frame.
+    pool: Vec<Arc<[u8]>>,
     /// Index of the last composited frame; `None` means a clean canvas.
     shown: Option<usize>,
     clock: PlaybackClock,
@@ -41,8 +60,10 @@ pub struct GifSource {
     sent: Option<usize>,
 }
 
-/// The most a canvas may take (as for a PNG); all the frames together, twice that.
+/// The most a canvas may take (as for a PNG); indexed frames (1 Bpp) cap at half that
+/// (same total pixel budget as before, at 4x lower RAM).
 const MAX_BYTES: u64 = 512 << 20;
+const MAX_INDEXED_BYTES: u64 = MAX_BYTES / 2;
 
 impl GifSource {
     pub fn open(path: &Path, speed: f64, looped: bool) -> Result<Self, MediaError> {
@@ -53,7 +74,7 @@ impl GifSource {
 
         let file = std::fs::File::open(path).map_err(|e| err(&e))?;
         let mut opts = DecodeOptions::new();
-        opts.set_color_output(ColorOutput::RGBA);
+        opts.set_color_output(ColorOutput::Indexed);
         let mut dec = opts
             .read_info(std::io::BufReader::new(file))
             .map_err(|e| err(&e))?;
@@ -67,65 +88,70 @@ impl GifSource {
         if u64::from(width) * u64::from(height) * 4 > MAX_BYTES {
             return Err(err(&format_args!("{width}x{height} is too large")));
         }
+        let global_palette = dec
+            .global_palette()
+            .map(palette_to_bgra)
+            .unwrap_or([[0; 4]; 256]);
 
         let mut frames = Vec::new();
+        let mut ends = Vec::new();
+        let mut total = Duration::ZERO;
         let mut held = 0u64;
         while let Some(f) = dec.read_next_frame().map_err(|e| err(&e))? {
             held += f.buffer.len() as u64;
-            if held > MAX_BYTES * 2 {
+            if held > MAX_INDEXED_BYTES {
                 return Err(err(&"too many large frames"));
             }
             // Delay is in centiseconds; browsers and the original plugin treat 0 and 1 as 10.
             let cs = if f.delay <= 1 { 10 } else { u64::from(f.delay) };
+            let delay = super::ms(cs * 10);
+            total += delay;
+            ends.push(total);
             frames.push(GifFrame {
-                delay: super::ms(cs * 10),
                 dispose: f.dispose,
                 left: u32::from(f.left),
                 top: u32::from(f.top),
                 width: u32::from(f.width),
                 height: u32::from(f.height),
-                rgba: f.buffer.to_vec(),
+                transparent: f.transparent,
+                palette: f.palette.as_deref().map(|p| Box::new(palette_to_bgra(p))),
+                indices: f.buffer.to_vec(),
             });
         }
         if frames.is_empty() {
             return Err(err(&"GIF has no frames"));
         }
-        let total = frames.iter().map(|f| f.delay).sum();
 
-        let mut s = Self {
+        let px = width as usize * height as usize;
+        Ok(Self {
             width,
             height,
-            canvas: Vec::new(),
+            global_palette,
             frames,
+            ends,
             total,
-            backup: None,
+            canvas: vec![0; px * 4],
+            backup: Vec::new(),
+            has_backup: false,
+            pool: Vec::with_capacity(2),
             shown: None,
             clock: PlaybackClock::new(speed, looped),
             generation: 0,
             sent: None,
-        };
-        s.clear_canvas();
-        Ok(s)
+        })
     }
 
     fn clear_canvas(&mut self) {
-        let px = self.width as usize * self.height as usize;
-        self.canvas.clear();
-        self.canvas.resize(px * 4, 0);
+        self.canvas.fill(0);
         self.shown = None;
-        self.backup = None;
+        self.has_backup = false;
     }
 
     /// Which frame is visible at position `pos`.
     fn frame_at(&self, pos: Duration) -> usize {
-        let mut acc = Duration::ZERO;
-        for (i, f) in self.frames.iter().enumerate() {
-            acc += f.delay;
-            if pos < acc {
-                return i;
-            }
-        }
-        self.frames.len() - 1
+        self.ends
+            .partition_point(|&end| end <= pos)
+            .min(self.frames.len() - 1)
     }
 
     /// Makes a rectangle of the canvas transparent.
@@ -141,24 +167,30 @@ impl GifSource {
 
     fn blit(&mut self, index: usize) {
         let f = &self.frames[index];
+        let pal = f.palette.as_deref().unwrap_or(&self.global_palette);
         let (left, top, fw) = (f.left, f.top, f.width);
-        for y in 0..f.height {
-            let dy = top + y;
-            if dy >= self.height {
+        let trans = f.transparent;
+        let max_y = f.height.min(self.height.saturating_sub(top));
+        let max_x = fw.min(self.width.saturating_sub(left));
+        if max_x == 0 || max_y == 0 {
+            return;
+        }
+        for y in 0..max_y {
+            let s_row = (y * fw) as usize;
+            let d_row = ((top + y) * self.width + left) as usize * 4;
+            let Some(src) = f.indices.get(s_row..s_row + max_x as usize) else {
                 break;
-            }
-            for x in 0..fw {
-                let dx = left + x;
-                if dx >= self.width {
-                    break;
-                }
-                let s = ((y * fw + x) * 4) as usize;
-                let src = &f.rgba[s..s + 4];
-                if src[3] == 0 {
+            };
+            let dst = &mut self.canvas[d_row..d_row + max_x as usize * 4];
+            for (d, &idx) in dst.as_chunks_mut::<4>().0.iter_mut().zip(src) {
+                if Some(idx) == trans {
                     continue; // transparent frame pixel: the canvas shows through
                 }
-                let d = ((dy * self.width + dx) * 4) as usize;
-                self.canvas[d..d + 4].copy_from_slice(&[src[2], src[1], src[0], 255]);
+                let px = pal[usize::from(idx)];
+                if px[3] == 0 {
+                    continue;
+                }
+                *d = px;
             }
         }
     }
@@ -177,15 +209,18 @@ impl GifSource {
                     self.clear_rect(l, t, w, h);
                 }
                 DisposalMethod::Previous => {
-                    if let Some(b) = self.backup.take() {
-                        self.canvas = b;
+                    if self.has_backup {
+                        std::mem::swap(&mut self.canvas, &mut self.backup);
+                        self.has_backup = false;
                     }
                 }
                 DisposalMethod::Keep | DisposalMethod::Any => {}
             }
         }
         if self.frames[next].dispose == DisposalMethod::Previous {
-            self.backup = Some(self.canvas.clone());
+            self.backup.resize(self.canvas.len(), 0);
+            self.backup.copy_from_slice(&self.canvas);
+            self.has_backup = true;
         }
         self.blit(next);
         self.shown = Some(next);
@@ -232,7 +267,18 @@ impl Source for GifSource {
         }
         self.sent = Some(target);
         self.generation += 1;
-        let pixels: Arc<[u8]> = self.canvas.as_slice().into();
+        let pixels = if let Some(slot) = self.pool.iter_mut().find(|b| Arc::strong_count(b) == 1) {
+            if let Some(dst) = Arc::get_mut(slot) {
+                dst.copy_from_slice(&self.canvas);
+            }
+            Arc::clone(slot)
+        } else {
+            let buf: Arc<[u8]> = self.canvas.as_slice().into();
+            if self.pool.len() < 2 {
+                self.pool.push(Arc::clone(&buf));
+            }
+            buf
+        };
         Ok(Some(Frame {
             generation: self.generation,
             data: FrameData::Cpu(CpuFrame::from_bgra(self.width, self.height, pixels)),
@@ -250,7 +296,7 @@ impl Source for GifSource {
             return None; // one picture, or played out
         }
         // where this frame ends on the clip's timeline
-        let end: Duration = self.frames[..=target].iter().map(|f| f.delay).sum();
+        let end = self.ends[target];
         let left = end.saturating_sub(pos).div_f64(self.clock.speed());
         Some(left.max(Duration::from_millis(1)))
     }
@@ -440,6 +486,32 @@ mod tests {
         g.poll(t0).unwrap();
         g.poll(t0 + ms(10_000)).unwrap();
         assert_eq!(g.shown, Some(1));
+        std::fs::remove_dir_all(p.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn previous_disposal_and_output_buffer_reuse() {
+        let p = tmp("prev-pool");
+        write_gif(&p, DisposalMethod::Previous);
+        let mut g = GifSource::open(&p, 1.0, true).unwrap();
+        let t0 = Instant::now();
+        let f0 = g.poll(t0).unwrap().unwrap();
+        let FrameData::Cpu(c0) = f0.data else {
+            panic!("cpu frame");
+        };
+        let p0 = c0.pixels.as_ptr();
+        let f1 = g.poll(t0 + ms(150)).unwrap().unwrap();
+        // frame 0 disposed with Previous -> restored blank canvas before frame 1
+        assert_eq!(g.pixel(0, 0), [0, 0, 0, 0]);
+        assert_eq!(g.pixel(1, 0), [255, 0, 0, 255]);
+        drop(c0);
+        // looping back to frame 0 reuses c0's Arc buffer from the 2-slot pool
+        let f2 = g.poll(t0 + ms(310)).unwrap().unwrap();
+        let FrameData::Cpu(c2) = f2.data else {
+            panic!("cpu frame");
+        };
+        assert_eq!(c2.pixels.as_ptr(), p0);
+        drop(f1);
         std::fs::remove_dir_all(p.parent().unwrap()).unwrap();
     }
 

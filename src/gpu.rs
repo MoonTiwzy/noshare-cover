@@ -23,6 +23,14 @@ pub fn device_of_node(node: &Path) -> Option<PathBuf> {
     device_of_dev(std::fs::metadata(node).ok()?.rdev())
 }
 
+/// Whether the render node (or a link to it) belongs to an NVIDIA device (vendor 0x10de).
+/// Only reads sysfs, never opens the device node.
+pub fn node_is_nvidia(node: &Path) -> bool {
+    device_of_node(node)
+        .and_then(|dev| std::fs::read_to_string(dev.join("vendor")).ok())
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("0x10de"))
+}
+
 /// The render nodes to decode on, in the order to try them: only `explicit` if it is
 /// set, otherwise the compositor's GPU (`compositor`, see [`device_of_dev`]) and then
 /// the others. Never empty.

@@ -1,25 +1,26 @@
 //! Picks the demuxer and decoder for a file and settings.
 //!
 //! Order: `backend = gpu`: GPU only, error if unavailable; `cpu`: software only;
-//! `auto`: a GPU if one is present and supports the codec, otherwise software. The
-//! GPUs are tried in the order of `gpu::render_node_order`: the compositor's own
-//! first. Every rejection comes with a reason that is shown to the user instead of
-//! being silently dropped.
+//! `auto`: non-CUDA GPU (VA-API on AMD/Intel, zero-copy when on the compositor's GPU),
+//! then software, and NVIDIA NVDEC only as a last resort for codecs without a CPU decoder
+//! (HEVC) unless `gpu_device` pins an NVIDIA node explicitly. Loading libcuda/libnvcuvid
+//! inside the compositor permanently retains a CUDA context and VRAM while still copying
+//! frames back to CPU, so `auto` prefers CPU decode whenever a software decoder exists.
 //!
 //! Demuxers live in demux.rs (mp4/mov, webm/mkv), decoders in decode/: VA-API
 //! (vaapi-helper), NVDEC, and the CPU fallbacks rav1d (AV1), openh264 (H.264)
 //! and libvpx (VP8/VP9). The clock, decode thread and lifecycle are in
 //! pipeline.rs and mod.rs.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use super::pipeline::{Codec, Decoder, Demuxer, Pipeline};
+use super::pipeline::{Codec, Decoder, Demuxer, Pipeline, VideoInfo};
 use crate::config::{Backend, Settings};
 use crate::gpu;
 
 pub fn open_pipeline(path: &Path, looped: bool, settings: &Settings) -> Result<Pipeline, String> {
     let demux = open_demuxer(path)?;
-    let (decoder, on_gpu) = open_decoder(&demux.info().codec, settings)?;
+    let (decoder, on_gpu) = open_decoder(demux.info(), settings)?;
     let pipe = Pipeline::new(demux, decoder, looped);
     Ok(if on_gpu && settings.backend == Backend::Auto {
         pipe.with_spare(open_sw)
@@ -32,18 +33,48 @@ fn open_demuxer(path: &Path) -> Result<Box<dyn Demuxer>, String> {
     super::demux::open(path)
 }
 
+/// Software decoder thread count scaled by frame area so small covers don't
+/// spawn 4 idle worker threads each.
+#[cfg_attr(
+    not(any(feature = "cpu-av1", feature = "cpu-vpx", test)),
+    allow(dead_code)
+)]
+fn sw_threads(width: u32, height: u32) -> usize {
+    let pixels = u64::from(width) * u64::from(height);
+    let max = if pixels == 0 {
+        2
+    } else if pixels <= 1280 * 720 {
+        1
+    } else if pixels <= 2560 * 1440 {
+        2
+    } else {
+        4
+    };
+    std::thread::available_parallelism().map_or(max.min(2), |n| n.get().clamp(1, max))
+}
+
 /// The decoder, and whether it is a GPU one.
-fn open_decoder(codec: &Codec, settings: &Settings) -> Result<(Box<dyn Decoder>, bool), String> {
+fn open_decoder(info: &VideoInfo, settings: &Settings) -> Result<(Box<dyn Decoder>, bool), String> {
+    let codec = &info.codec;
     let mut reasons = Vec::new();
+    let mut skipped_nvidia: Vec<(PathBuf, bool)> = Vec::new();
 
     if matches!(settings.backend, Backend::Auto | Backend::Gpu) {
         let compositor = settings.compositor.as_deref();
+        let skip_nvidia = settings.backend == Backend::Auto && settings.gpu_device.is_none();
         match gpu::render_node_order(settings.gpu_device.as_deref(), compositor) {
             Ok(nodes) => {
                 for node in nodes {
                     // decoded on the compositor's own GPU, a frame can stay in video memory
                     let shared =
                         compositor.is_some() && gpu::device_of_node(&node).as_deref() == compositor;
+                    // In `auto` without an explicit gpu_device, skip NVIDIA nodes completely
+                    // (both NVDEC and nvidia-vaapi-driver): both pull libcuda into the
+                    // compositor permanently without offering zero-copy dmabuf.
+                    if skip_nvidia && gpu::node_is_nvidia(&node) {
+                        skipped_nvidia.push((node, shared));
+                        continue;
+                    }
                     match open_hw(codec, &node, shared) {
                         Ok(d) => return Ok((d, true)),
                         Err(e) => reasons.push(format!("GPU {}: {e}", node.display())),
@@ -57,10 +88,23 @@ fn open_decoder(codec: &Codec, settings: &Settings) -> Result<(Box<dyn Decoder>,
         }
     }
 
-    match open_sw(codec) {
+    match open_sw(info) {
         Ok(d) => Ok((d, false)),
         Err(e) => {
             reasons.push(format!("CPU: {e}"));
+            // Last-resort fallback to skipped NVIDIA nodes only for codecs with no CPU decoder.
+            if matches!(codec, Codec::Hevc) {
+                for (node, shared) in skipped_nvidia {
+                    match open_hw(codec, &node, shared) {
+                        Ok(d) => return Ok((d, true)),
+                        Err(hw_err) => reasons.push(format!("GPU {}: {hw_err}", node.display())),
+                    }
+                }
+            } else if !skipped_nvidia.is_empty() {
+                reasons.push(
+                    "NVIDIA GPU skipped in auto mode (set backend = \"gpu\" for NVDEC)".into(),
+                );
+            }
             Err(reasons.join("; "))
         }
     }
@@ -99,16 +143,22 @@ fn open_hw(codec: &Codec, node: &Path, shared: bool) -> Result<Box<dyn Decoder>,
     Err(reasons.join("; "))
 }
 
-fn open_sw(codec: &Codec) -> Result<Box<dyn Decoder>, String> {
+fn open_sw(info: &VideoInfo) -> Result<Box<dyn Decoder>, String> {
     // YUV frames -> premultiplied BGRA in a single pass (yuv.rs).
-    match codec {
+    let threads = sw_threads(info.width, info.height);
+    match &info.codec {
         #[cfg(feature = "cpu-av1")]
-        Codec::Av1 => Ok(Box::new(super::decode::av1::Av1Decoder::new()?)),
+        Codec::Av1 => Ok(Box::new(super::decode::av1::Av1Decoder::with_threads(
+            threads,
+        )?)),
         #[cfg(feature = "cpu-h264")]
         Codec::H264 => Ok(Box::new(super::decode::h264::H264Decoder::new()?)),
         #[cfg(feature = "cpu-vpx")]
-        Codec::Vp8 | Codec::Vp9 => Ok(Box::new(super::decode::vpx::VpxDecoder::new(codec)?)),
-        _ => Err(format!(
+        Codec::Vp8 | Codec::Vp9 => Ok(Box::new(super::decode::vpx::VpxDecoder::with_threads(
+            &info.codec,
+            threads,
+        )?)),
+        codec => Err(format!(
             "software decoder for {codec:?} is not wired up yet"
         )),
     }
@@ -118,6 +168,15 @@ fn open_sw(codec: &Codec) -> Result<Box<dyn Decoder>, String> {
 mod tests {
     use super::*;
 
+    fn info(codec: Codec) -> VideoInfo {
+        VideoInfo {
+            width: 1280,
+            height: 720,
+            duration: None,
+            codec,
+        }
+    }
+
     #[test]
     fn gpu_only_reports_why() {
         let s = Settings {
@@ -125,7 +184,7 @@ mod tests {
             gpu_device: Some("/nonexistent/renderD999".into()),
             ..Settings::default()
         };
-        let err = open_decoder(&Codec::Av1, &s).err().unwrap();
+        let err = open_decoder(&info(Codec::Av1), &s).err().unwrap();
         assert!(err.contains("GPU"), "{err}");
         assert!(!err.contains("CPU"), "gpu-only must not fall back: {err}");
     }
@@ -137,10 +196,20 @@ mod tests {
             gpu_device: Some("/nonexistent/renderD999".into()),
             ..Settings::default()
         };
-        let err = open_decoder(&Codec::Other("V_TEST".into()), &s)
+        let err = open_decoder(&info(Codec::Other("V_TEST".into())), &s)
             .err()
             .unwrap();
         assert!(err.contains("GPU") && err.contains("CPU"), "{err}");
+    }
+
+    #[test]
+    fn sw_threads_scales_with_resolution() {
+        assert_eq!(sw_threads(720, 540), 1);
+        assert_eq!(sw_threads(1280, 720), 1);
+        assert!(sw_threads(1920, 1080) <= 2);
+        assert!(sw_threads(2560, 1440) <= 2);
+        assert!(sw_threads(3840, 2160) <= 4);
+        assert!((1..=2).contains(&sw_threads(0, 0)));
     }
 }
 

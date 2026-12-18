@@ -50,6 +50,20 @@ namespace nsc {
                 recordZoom(mon, monbox);
         }
 
+        // Cached capture client identity keyed by (wl_client*, pid): wl_client_get_credentials
+        // is an in-memory libwayland read (0 syscalls), avoiding 60-240 readlink("/proc/pid/exe")
+        // syscalls per second during a stream when show_to / hide_from is set.
+        struct SCachedClient {
+            wl_client*                            client = nullptr;
+            pid_t                                 pid    = 0;
+            SClientId                             id;
+            std::chrono::steady_clock::time_point seen;
+        };
+
+        std::vector<SCachedClient> g_clientCache;
+        constexpr size_t           MAX_CLIENT_CACHE = 32;
+        constexpr auto             CLIENT_CACHE_TTL = std::chrono::seconds(5);
+
         // Capture client behind this frame: the portal for PipeWire streams (browsers,
         // Discord), or wf-recorder, grim, obs (wlrobs)... when they capture directly.
         // Empty name if it can't be found out.
@@ -67,13 +81,23 @@ namespace nsc {
             wl_client_get_credentials(session->m_client, &pid, &uid, &gid);
             if (pid <= 0)
                 return {};
+
+            const auto now = std::chrono::steady_clock::now();
+            for (auto& e : g_clientCache) {
+                if (e.client == session->m_client && e.pid == pid) {
+                    e.seen = now;
+                    return e.id;
+                }
+            }
+
+            SClientId  id;
             char       buf[4096];
             const auto n = readlink(std::format("/proc/{}/exe", pid).c_str(), buf, sizeof(buf) - 1);
             if (n <= 0) {
                 // exe needs ptrace read access, which some setups deny; comm is always
                 // readable (first 15 chars of the executable name)
                 NSC_TRACE("capture client pid %d: /proc/pid/exe: %s, falling back to comm\n", (int)pid, std::strerror(errno));
-                SClientId id{.fromComm = true};
+                id.fromComm = true;
                 if (FILE* f = std::fopen(std::format("/proc/{}/comm", pid).c_str(), "r")) {
                     if (std::fgets(buf, sizeof(buf), f))
                         id.name = buf;
@@ -81,13 +105,18 @@ namespace nsc {
                 }
                 while (!id.name.empty() && (id.name.back() == '\n' || id.name.back() == '\r'))
                     id.name.pop_back();
-                return id;
+            } else {
+                id.path = std::string(buf, n);
+                if (id.path.ends_with(" (deleted)")) // the binary was updated while running
+                    id.path.resize(id.path.size() - 10);
+                const auto slash = id.path.rfind('/');
+                id.name          = slash == std::string::npos ? id.path : id.path.substr(slash + 1);
             }
-            SClientId id{.path = std::string(buf, n)};
-            if (id.path.ends_with(" (deleted)")) // the binary was updated while running
-                id.path.resize(id.path.size() - 10);
-            const auto slash = id.path.rfind('/');
-            id.name          = slash == std::string::npos ? id.path : id.path.substr(slash + 1);
+
+            std::erase_if(g_clientCache, [&](const SCachedClient& e) { return now - e.seen >= CLIENT_CACHE_TTL; });
+            if (g_clientCache.size() >= MAX_CLIENT_CACHE)
+                g_clientCache.clear();
+            g_clientCache.push_back({session->m_client, pid, id, now});
             return id;
         }
 
@@ -96,49 +125,62 @@ namespace nsc {
         // Resolved again after a second, not on every frame: a NixOS switch or a package
         // update moves the target while the config stays the same.
         struct SResolvedPath {
+            std::string                           key;
             std::string                           path;
             std::chrono::steady_clock::time_point at;
         };
 
         // Emptied on every config reload (forgetCaptureClients); between reloads the lists can
-        // still change (hyprctl eval), hence the limit.
-        std::unordered_map<std::string, SResolvedPath> g_resolvedPaths;
-        constexpr size_t                               MAX_RESOLVED_PATHS = 64;
+        // still change (hyprctl eval), hence the limit. Small vector avoids std::string
+        // allocation on lookup.
+        std::vector<SResolvedPath> g_resolvedPaths;
+        constexpr size_t           MAX_RESOLVED_PATHS = 64;
 
         const std::string& resolvedPath(std::string_view entry) {
             const auto now = std::chrono::steady_clock::now();
-            if (g_resolvedPaths.size() >= MAX_RESOLVED_PATHS && !g_resolvedPaths.contains(std::string(entry)))
-                g_resolvedPaths.clear();
-            auto [it, inserted] = g_resolvedPaths.try_emplace(std::string(entry));
-            if (inserted || now - it->second.at >= std::chrono::seconds(1)) {
+            SResolvedPath* found = nullptr;
+            for (auto& e : g_resolvedPaths) {
+                if (e.key == entry) {
+                    found = &e;
+                    break;
+                }
+            }
+            if (!found) {
+                if (g_resolvedPaths.size() >= MAX_RESOLVED_PATHS)
+                    g_resolvedPaths.clear();
+                found = &g_resolvedPaths.emplace_back(SResolvedPath{.key = std::string(entry)});
+            }
+            if (found->path.empty() || now - found->at >= std::chrono::seconds(1)) {
                 std::string raw(entry);
                 if (raw.starts_with("~/"))
                     if (const char* home = std::getenv("HOME"))
                         raw = home + raw.substr(1);
                 std::error_code ec;
                 const auto      canon = std::filesystem::weakly_canonical(raw, ec);
-                it->second            = {ec ? raw : canon.string(), now};
+                found->path           = ec ? raw : canon.string();
+                found->at             = now;
             }
-            return it->second.path;
+            return found->path;
         }
 
         // "grim, /usr/bin/obs  wf-recorder" -> contains(id). An entry with a slash is a full
         // path and matches only that executable, so a copy elsewhere doesn't pass.
-        bool listHas(const std::string& list, const SClientId& id) {
+        bool listHas(std::string_view list, const SClientId& id) {
             if (id.name.empty())
                 return false;
             size_t i = 0;
             while (i < list.size()) {
                 const auto start = list.find_first_not_of(", \t", i);
-                if (start == std::string::npos)
+                if (start == std::string_view::npos)
                     break;
                 const auto end   = list.find_first_of(", \t", start);
-                const auto entry = std::string_view(list).substr(start, end == std::string::npos ? std::string::npos : end - start);
+                const auto entry = list.substr(start, end == std::string_view::npos ? std::string_view::npos : end - start);
                 if (id.fromComm) {
                     // show_to never lets a comm name through (see sees), so for hide_from a
                     // match only hides more: compare with the entry's file name, cut to 15
                     // chars like comm (xdg-desktop-portal-hyprland -> xdg-desktop-por)
-                    const auto file = entry.substr(entry.rfind('/') + 1);
+                    const auto slash = entry.rfind('/');
+                    const auto file  = slash == std::string_view::npos ? entry : entry.substr(slash + 1);
                     if (file == id.name || (id.name.size() == 15 && file.size() > 15 && file.starts_with(id.name)))
                         return true;
                 } else if (entry.contains('/') ? resolvedPath(entry) == id.path : entry == id.name)
@@ -148,8 +190,8 @@ namespace nsc {
             return false;
         }
 
-        bool hasEntries(const std::string& list) {
-            return list.find_first_not_of(", \t") != std::string::npos;
+        bool hasEntries(std::string_view list) {
+            return list.find_first_not_of(", \t") != std::string_view::npos;
         }
 
         // comm names already told about (see sees); told again after a config reload
@@ -205,6 +247,8 @@ namespace nsc {
                 if (revealed.contains(key))
                     return; // hidden, and this client sees it as it is
                 const bool hidden = var.valueOrDefault();
+                if (!hidden && g_hidden.empty())
+                    return;
                 const auto h      = trackHidden(view, hidden, now);
                 if (hidden || !h || !h->since || now - *h->since >= holdFor(h->rules))
                     return;
@@ -238,14 +282,15 @@ namespace nsc {
         void renderMonitorWithCovers(Screenshare::CScreenshareFrame* self, Render::CRenderContext& ctx, const F& original, const SCaptureClient& client,
                                      const std::unordered_set<uintptr_t>& revealedKeys) {
             g_painted = CRegion{};
-            bool                 left   = false;
-            bool                 cursor = self && self->m_overlayCursor; // the scene has the software cursor
-            SP<Render::ITexture> image; // what Hyprland draws the frame from, for blur and pixelate
+            bool                      left   = false;
+            bool                      cursor = self && self->m_overlayCursor; // the scene has the software cursor
+            SP<Render::ITexture>      image; // what Hyprland draws the frame from, for blur and pixelate
+            std::optional<CSceneSwap> scene;
             {
-                std::optional<CSceneSwap> scene;
-                const auto                mon = ctx.m_data.pMonitor.lock();
+                const auto mon = ctx.m_data.pMonitor.lock();
                 if (mon && self && self->m_session) {
-                    const auto gone = transparentOn(mon, self->m_session->m_captureBox.pos(), client);
+                    const bool isRegion = self->m_session->m_type == Screenshare::SHARE_REGION;
+                    const auto gone     = transparentOn(mon, self->m_session->m_captureBox.pos(), self->bufferSize(), isRegion, client);
                     if (!gone.keys.empty() || gone.closing) {
                         // Hyprland's picture of the monitor has a software cursor whatever the
                         // capture asked for, and the scene stands in for that picture: without the
@@ -264,8 +309,12 @@ namespace nsc {
                 const auto                          suppressed = suppressNoScreenShare();
                 const Hyprutils::Utils::CScopeGuard unsuppress{[&] { restoreNoScreenShare(suppressed); }};
                 original();
+                if (scene)
+                    scene->restoreMirror();
             }
             paintCovers(ctx, self, client, revealedKeys, left, image);
+            // `scene` stays alive until here so its work buffer cannot be reused by
+            // CWorkBufferPool while `image` still references its texture during paintCovers().
             if (const auto mon = ctx.m_data.pMonitor.lock(); mon && self && self->m_session)
                 // the monitor's own picture has a software cursor whatever the capture asked
                 // for; the scene drawn in its place has it as decided above
@@ -275,52 +324,101 @@ namespace nsc {
         // A capture into a client's dmabuf (portal streams: Discord, OBS) renders straight into a
         // GL renderbuffer, which has no texture. Blur reads the render target, so under a
         // translucent window over a cover Hyprland fell back to its cached blur of the wallpaper.
-        // With blur on, such a frame is drawn into a framebuffer of our own and copied over at
+        // With blur on, such a frame is drawn into a pooled work buffer and copied over at
         // the end, the way Hyprland draws a stored frame (m_tempFB).
         //
         // The copy is a whole frame more to draw, and the only thing that blurs what is under it
-        // is a translucent window redrawn over a cover (redrawWindow). So the detour is taken
-        // only for a frame that can have one: with a hidden or closing window on the monitor and
-        // a translucent one that isn't hidden. Any other frame goes straight into the client's
-        // buffer.
-        SP<Render::IFramebuffer> g_offscreen;
-
-        bool mayBlurOverCover(const PHLMONITOR& mon, const Vector2D& capturePos) {
-            const auto now    = std::chrono::steady_clock::now();
-            bool       hidden = std::ranges::any_of(g_closing, [&](const SClosing& c) { return !c.isLayer && c.mon.lock() == mon && (!c.holdUntil || now < *c.holdUntil); });
-            bool       translucent = false;
+        // is a translucent blurring window redrawn over a cover (redrawWindow). So the detour is
+        // taken only when a non-hidden translucent window (without noBlur) is stacked above AND
+        // overlaps a hidden or closing window on the monitor.
+        bool mayBlurOverCover(const PHLMONITOR& mon, const Vector2D& capturePos, const SCaptureClient& client) {
+            struct SBoxStack {
+                CBox   area;
+                int    layer   = 0;
+                size_t order   = 0;
+                bool   closing = false;
+            };
+            const auto res = mon->resources();
+            const bool canSwapScene =
+                !res.expired() && res->hasMirrorFB() && !mon->isMirror() && !(g_pSessionLockManager && g_pSessionLockManager->isSessionLocked());
+            const auto             now = std::chrono::steady_clock::now();
+            std::vector<SBoxStack> hidden;
+            for (const auto& c : g_closing) {
+                if (c.isLayer || c.mon.lock() != mon || (c.holdUntil && now >= *c.holdUntil))
+                    continue;
+                if (client.sees(c.rules) || (canSwapScene && transparentCover(c.rules)))
+                    continue;
+                const auto box =
+                    zoomed(mon, CBox{c.box.x, c.box.y, std::max(c.box.w, 5.0), std::max(c.box.h, 5.0)}.translate(-mon->m_position).scale(mon->m_scale)).translate(-capturePos);
+                if (box.w >= 1 && box.h >= 1)
+                    hidden.push_back({box, c.stack, 0, true});
+            }
+            std::vector<SBoxStack> translucent;
+            size_t                 order = 0;
             for (const auto& w : Desktop::windowState()->windows()) {
                 if (!w || !w->m_ruleApplicator)
                     continue;
                 const auto geo = windowGeo(w, mon, capturePos);
                 if (!geo)
                     continue;
-                if (w->m_ruleApplicator->noScreenShare().valueOrDefault())
-                    hidden = true;
-                else if (!geo->opaque)
-                    translucent = true;
-                if (hidden && translucent)
-                    return true;
+                const size_t idx = order++;
+                if (w->m_ruleApplicator->noScreenShare().valueOrDefault()) {
+                    if (!canSwapScene || !transparentCover(ruleValuesFor(w)))
+                        hidden.push_back({geo->area, geo->layer, idx, false});
+                } else if (!geo->opaque && !w->m_ruleApplicator->noBlur().valueOrDefault()) {
+                    translucent.push_back({geo->area, geo->layer, idx, false});
+                }
+            }
+            if (hidden.empty() || translucent.empty())
+                return false;
+            for (const auto& t : translucent) {
+                for (const auto& h : hidden) {
+                    const bool above = h.closing ? (t.layer >= h.layer) : (t.layer > h.layer || (t.layer == h.layer && t.order > h.order));
+                    if (above && t.area.overlaps(h.area))
+                        return true;
+                }
             }
             return false;
         }
 
-        SP<Render::IFramebuffer> offscreenFor(const SP<Render::IFramebuffer>& target, const PHLMONITOR& mon, const Vector2D& capturePos) {
+        SP<Render::IFramebuffer> offscreenFor(const SP<Render::IFramebuffer>& target, const PHLMONITOR& mon, const Vector2D& capturePos, const SCaptureClient& client) {
             static auto PBLUR = CConfigValue<Config::INTEGER>("decoration:blur:enabled");
-            if (!*PBLUR || !target || target->getTexture() || target->m_size.x < 1 || target->m_size.y < 1 || !mon || !mayBlurOverCover(mon, capturePos))
+            if (!*PBLUR || !target || target->getTexture() || target->m_size.x < 1 || target->m_size.y < 1 || !mon || mon->resources().expired() ||
+                !mayBlurOverCover(mon, capturePos, client))
                 return nullptr;
-            if (!g_offscreen)
-                g_offscreen = g_pHyprRenderer->createFB("noshare-cover capture");
             const auto format = target->m_drmFormat != DRM_FORMAT_INVALID ? target->m_drmFormat : DRM_FORMAT_ARGB8888;
-            if (!g_offscreen || !g_offscreen->alloc(int(target->m_size.x), int(target->m_size.y), format))
+            const auto res    = mon->resources();
+            auto       desc   = target->imageDescription();
+            if (desc.expired())
+                desc = mon->m_imageDescription;
+            const bool full = target->m_size == mon->m_transformedSize;
+            auto       fb   = full ? res->getUnusedWorkBuffer(format, desc) : res->getUnusedWorkBuffer(format, desc, target->m_size);
+            if (!fb || fb->m_size != target->m_size)
                 return nullptr; // not drawable in this format: render as before
-            g_offscreen->setImageDescription(target->imageDescription());
-            return g_offscreen;
+            return fb;
+        }
+
+        // Fast O(W+L) skip check when nothing is hidden, held, closing, tracked, or covered
+        // by another plugin: bypasses rule cache, geometry scans, and paintCovers completely.
+        bool hasAnyCoverWork() {
+            if (!g_hidden.empty() || !g_closing.empty() || !g_lastCovers.empty() || !g_animBoxes.empty() || nsc_has_extra_rects())
+                return true;
+            for (const auto& w : Desktop::windowState()->windows())
+                if (w && w->m_ruleApplicator && w->m_ruleApplicator->noScreenShare().valueOrDefault())
+                    return true;
+            for (const auto& l : Desktop::layerState()->layers())
+                if (l && l->m_ruleApplicator && l->m_ruleApplicator->noScreenShare().valueOrDefault())
+                    return true;
+            return false;
         }
 
         void hkRenderMonitor(Screenshare::CScreenshareFrame* self, Render::CRenderContext& ctx) {
             using Fn            = void (*)(Screenshare::CScreenshareFrame*, Render::CRenderContext&);
             const auto original = [&] { reinterpret_cast<Fn>(g_hook->m_original)(self, ctx); };
+            if (!hasAnyCoverWork()) {
+                original();
+                return;
+            }
             NSC_TRACE("hook: renderMonitor\n");
             const CRuleCache              rules; // every lookup below is for this one frame
             std::unordered_set<uintptr_t> revealedKeys;
@@ -336,7 +434,7 @@ namespace nsc {
 
             // what is hidden and what is translucent is settled above (revealed, held)
             const auto target = ctx.m_data.currentFB;
-            const auto off    = self && self->m_session ? offscreenFor(target, ctx.m_data.pMonitor.lock(), self->m_session->m_captureBox.pos()) : nullptr;
+            const auto off    = self && self->m_session ? offscreenFor(target, ctx.m_data.pMonitor.lock(), self->m_session->m_captureBox.pos(), client) : nullptr;
             if (!off) {
                 renderMonitorWithCovers(self, ctx, original, client, revealedKeys);
                 return;
@@ -443,6 +541,17 @@ namespace nsc {
     // wf-recorder) is kept until the monitor goes away, even after its client has gone: after
     // the first portal stream it stayed true until logout, and animated covers on screen got
     // the monitor repainted 60 times a second with nothing capturing it.
+    bool anyBeingCaptured() {
+        const auto& mgr = Screenshare::mgr();
+        if (!mgr)
+            return false;
+        const auto active = [](const Screenshare::CScreenshareSession* s) {
+            return s && !s->m_stopped && (s->m_type == Screenshare::SHARE_MONITOR || s->m_type == Screenshare::SHARE_REGION);
+        };
+        return std::ranges::any_of(mgr->m_sessions, [&](const auto& s) { return !s.expired() && s->m_sharing && active(s.get()); }) ||
+            std::ranges::any_of(mgr->m_pendingFrames, [&](const auto& f) { return !f.expired() && !f->done() && !f->m_session.expired() && active(f->m_session.get()); });
+    }
+
     bool beingCaptured(const PHLMONITOR& mon) {
         return captured(mon, [](const Screenshare::CScreenshareSession*) { return true; });
     }
@@ -461,9 +570,9 @@ namespace nsc {
     // A name from comm is set by the process itself, so it never passes show_to (that
     // client counts as unknown); for hide_from it's enough to hide from it.
     bool SCaptureClient::sees(const SRuleValues& rules) const {
-        const bool        ruleLists = rules.showTo || rules.hideFrom;
-        const std::string show      = ruleLists ? rules.showTo.value_or("") : globalShow;
-        const std::string hide      = ruleLists ? rules.hideFrom.value_or("") : globalHide;
+        const bool             ruleLists = rules.showTo || rules.hideFrom;
+        const std::string_view show      = ruleLists ? (rules.showTo ? std::string_view{*rules.showTo} : std::string_view{}) : std::string_view{globalShow};
+        const std::string_view hide      = ruleLists ? (rules.hideFrom ? std::string_view{*rules.hideFrom} : std::string_view{}) : std::string_view{globalHide};
         if (!hasEntries(show) && !hasEntries(hide))
             return false;
         if (!id) {
@@ -541,13 +650,18 @@ namespace nsc {
             g_zoomHook = nullptr;
         }
         g_zoom.clear();
-        g_offscreen.reset();
         forgetCaptureClients();
     }
 
     void forgetCaptureClients() {
+        g_clientCache.clear();
         g_resolvedPaths.clear();
         g_commWarned.clear();
+    }
+
+    void onMonitorRemoved(const PHLMONITOR& mon) {
+        if (mon)
+            g_zoom.erase(mon->m_id);
     }
 
     std::optional<CBox> zoomBox(const PHLMONITOR& mon) {

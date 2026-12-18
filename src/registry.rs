@@ -29,7 +29,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, TryRecvError};
 use std::time::{Duration, Instant};
 
 use crate::config::{ConfigError, PlayParams, Settings};
@@ -43,13 +43,16 @@ pub type Opener = fn(&PlayParams, &Settings) -> Result<Box<dyn Source>, MediaErr
 
 /// How often the file of a shown cover is looked at (see `Registry::look`).
 const LOOK_EVERY: Duration = Duration::from_secs(1);
-const EVICT_AFTER: Duration = Duration::from_secs(30);
+const EVICT_AFTER: Duration = Duration::from_secs(5);
 /// How long the loader keeps polling a freshly opened source for its first
 /// frame before handing it over anyway (the render path then just polls it).
 const FIRST_FRAME_WAIT: Duration = Duration::from_secs(2);
 const FIRST_FRAME_STEP: Duration = Duration::from_millis(4);
 /// How soon to look again at a cover that is still being opened.
 const OPENING_STEP: Duration = Duration::from_millis(8);
+/// Per-frame budget that the first capture frame (`wait_first`) may spend waiting
+/// for a cold cover so single-shot screenshots don't see a black box.
+const COLD_OPEN_WAIT: Duration = Duration::from_millis(120);
 
 /// What tells one version of a file from the next: its modification time and length.
 type Stamp = (std::time::SystemTime, u64);
@@ -203,6 +206,10 @@ impl Retired {
         }
         self.closing.retain(|w| !w.is_finished());
     }
+
+    fn is_empty(&self) -> bool {
+        self.loaders.is_empty() && self.closing.is_empty()
+    }
 }
 
 /// How large a cover is drawn: the largest size asked for in this stretch of time and
@@ -318,10 +325,14 @@ pub struct CoverView<'a> {
 
 pub struct Registry {
     settings: Option<Settings>,
+    /// Cached default `PlayParams` so `resolve_rule` avoids cloning `PathBuf` on every frame.
+    default_play: PlayParams,
     epoch: u64,
     covers: HashMap<PlayParams, Cover>,
     next_id: u64,
     frame_no: u64,
+    wait_first: bool,
+    wait_deadline: Option<Instant>,
     notifier: Notifier,
     opener: Opener,
     retired: Retired,
@@ -337,10 +348,13 @@ impl Registry {
     pub fn with_opener(opener: Opener) -> Self {
         Self {
             settings: None,
+            default_play: Settings::default().default_play(),
             epoch: 0,
             covers: HashMap::new(),
             next_id: 1,
             frame_no: 0,
+            wait_first: false,
+            wait_deadline: None,
             notifier: Notifier::default(),
             opener,
             retired: Retired::default(),
@@ -357,17 +371,15 @@ impl Registry {
 
     /// The default cover's parameters (no window rules applied).
     pub fn default_play(&self) -> PlayParams {
-        match &self.settings {
-            Some(s) => s.default_play(),
-            None => Settings::default().default_play(),
-        }
+        self.default_play.clone()
     }
 
     pub fn notifier(&mut self) -> &mut Notifier {
         &mut self.notifier
     }
 
-    /// New global settings. If they changed, reset everything.
+    /// New global settings. If they changed, reset everything without opening any files:
+    /// covers are opened lazily on the first capture frame.
     pub fn set_settings(&mut self, settings: Settings, error: Option<ConfigError>) {
         if self.settings.as_ref() == Some(&settings) {
             return;
@@ -376,29 +388,49 @@ impl Registry {
         for (_, cover) in std::mem::take(&mut self.covers) {
             self.retired.state(cover.state);
         }
+        self.default_play = settings.default_play();
         self.settings = Some(settings);
         self.epoch += 1;
         self.notifier.reset();
         if let Some(e) = error {
             self.notifier.push(e.to_string());
         }
-        self.prewarm(Instant::now());
-    }
-
-    /// Open the default cover up front so the first screen capture already has
-    /// a frame ready. The video then sleeps (nobody is watching) but keeps its
-    /// last frame; eviction never touches it.
-    fn prewarm(&mut self, now: Instant) {
-        let play = self.default_play();
-        if play.path.as_os_str().is_empty() {
-            return;
-        }
-        self.warm(&play, now);
     }
 
     pub fn begin_frame(&mut self) {
         self.frame_no += 1;
         self.retired.reap();
+    }
+
+    /// Allow `resolve` in this frame to wait briefly for a cold cover's first frame
+    /// (first frame of a capture / single-shot screenshot). Cleared by `end_frame`.
+    pub fn set_wait_first(&mut self, wait: bool) {
+        self.wait_first = wait;
+        if !wait {
+            self.wait_deadline = None;
+        }
+    }
+
+    /// Resolve a window's cover directly from optional rule overrides, borrowing
+    /// `default_play` without cloning `PathBuf` when no overrides are set.
+    /// Returns `Ok(view)` when a frame is ready, or `Err(cover_id)` otherwise.
+    pub fn resolve_rule(
+        &mut self,
+        rule_path: Option<&str>,
+        rule_speed: Option<&str>,
+        rule_loop: Option<&str>,
+        size: (u32, u32),
+        now: Instant,
+    ) -> Result<CoverView<'_>, u64> {
+        let has_override = |v: Option<&str>| v.map(str::trim).is_some_and(|s| !s.is_empty());
+        if !has_override(rule_path) && !has_override(rule_speed) && !has_override(rule_loop) {
+            return self.resolve_default(size, now);
+        }
+        let play = self
+            .default_play
+            .clone()
+            .with_rule(rule_path, rule_speed, rule_loop);
+        self.resolve_entry(&play, size, now)
     }
 
     /// Cover for a window. `None` means nothing to draw (no file, error, no frame yet).
@@ -409,115 +441,65 @@ impl Registry {
         size: (u32, u32),
         now: Instant,
     ) -> Option<CoverView<'_>> {
+        self.resolve_entry(play, size, now).ok()
+    }
+
+    fn resolve_default(&mut self, size: (u32, u32), now: Instant) -> Result<CoverView<'_>, u64> {
+        if self.default_play.path.as_os_str().is_empty() {
+            return Err(0);
+        }
+        if !self.covers.contains_key(&self.default_play) {
+            let play = self.default_play.clone();
+            self.start(&play, now);
+        }
+        if self
+            .covers
+            .get(&self.default_play)
+            .is_some_and(|c| c.look_due(now))
+        {
+            let play = self.default_play.clone();
+            self.look(&play, now);
+        }
+        finish_resolve(
+            &mut self.covers,
+            &mut self.retired,
+            &mut self.notifier,
+            &mut self.next_id,
+            self.frame_no,
+            self.wait_first,
+            &mut self.wait_deadline,
+            &self.default_play,
+            size,
+            now,
+        )
+    }
+
+    fn resolve_entry(
+        &mut self,
+        play: &PlayParams,
+        size: (u32, u32),
+        now: Instant,
+    ) -> Result<CoverView<'_>, u64> {
         // no default cover and no rule for this window: nothing to draw, not an error
         if play.path.as_os_str().is_empty() {
-            return None;
+            return Err(0);
         }
-        let frame_no = self.frame_no;
-
         if !self.covers.contains_key(play) {
             self.start(play, now);
         }
         self.look(play, now);
-
-        let cover = self.covers.get_mut(play)?;
-        cover.last_used = now;
-        cover.want.add(size, now);
-
-        if let State::Opening { loader, retry } = &cover.state {
-            let retry = *retry;
-            let next = match loader.rx.try_recv() {
-                Err(TryRecvError::Empty) => None,
-                Ok(Ok((mut src, frame))) => {
-                    // first time on screen: restart its timeline and poll it
-                    // right below, so the clock starts with this frame
-                    src.shown();
-                    // The shim keeps textures by id and frame generation, and a new source
-                    // counts its generations (and its video memory buffers) from the start:
-                    // after an earlier one it gets a new id. The id changes only here, with
-                    // the picture: the shim asks about the cover by the id it last drew.
-                    if cover.had_source {
-                        cover.id = self.next_id;
-                        self.next_id += 1;
-                        // the earlier picture, until the first frame is there, under a
-                        // generation no source hands out
-                        if let Some(f) = &mut cover.current {
-                            f.generation = 0;
-                        }
-                    }
-                    cover.had_source = true;
-                    if let Some(f) = frame {
-                        cover.current = Some(f);
-                    }
-                    Some(State::Ready(src))
-                }
-                Ok(Err(MediaError::Missing(p))) => {
-                    if !retry {
-                        self.notifier
-                            .push(format!("noshare-cover: file not found: {p}"));
-                    }
-                    cover.look_at = now + LOOK_EVERY;
-                    cover.changed = None; // see `look`
-                    Some(State::Missing)
-                }
-                // Opened while it was still being written: a cover is opened at once when
-                // it is first asked for (the default file the moment it is there, one a
-                // window rule names), and a file may change again while it is opened.
-                Ok(Err(_)) if cover.written_over(&play.path) => {
-                    cover.wait_for_the_file(now);
-                    Some(State::Failed)
-                }
-                Ok(Err(e)) => {
-                    self.notifier.push(format!("noshare-cover: {e}"));
-                    cover.current = None; // of the file's earlier version
-                    Some(State::Failed)
-                }
-                Err(TryRecvError::Disconnected) => {
-                    self.notifier.push(String::from(
-                        "noshare-cover: failed to start the cover loader",
-                    ));
-                    cover.current = None;
-                    Some(State::Failed)
-                }
-            };
-            if let Some(state) = next {
-                cover.state = state; // drops the loader, its thread has finished
-            }
-        }
-
-        if let State::Ready(src) = &mut cover.state {
-            let target = cover.want.target();
-            if target != cover.target {
-                cover.target = target;
-                src.set_target(target.0, target.1);
-            }
-            // a cover shown in several windows is polled once per frame
-            if cover.polled_in != frame_no {
-                cover.polled_in = frame_no;
-                match src.poll(now) {
-                    Ok(Some(f)) => cover.current = Some(f),
-                    Ok(None) => {}
-                    Err(e) => {
-                        let old = std::mem::replace(&mut cover.state, State::Failed);
-                        self.retired.state(old);
-                        // a video reads its file as it plays: one written over in place
-                        // breaks it, and that is no error of the new file's
-                        if cover.written_over(&play.path) {
-                            cover.wait_for_the_file(now);
-                        } else {
-                            self.notifier.push(format!("noshare-cover: {e}"));
-                            cover.current = None;
-                        }
-                    }
-                }
-            }
-        }
-
-        let cover = self.covers.get(play)?;
-        cover.current.as_ref().map(|frame| CoverView {
-            id: cover.id,
-            frame,
-        })
+        finish_resolve(
+            &mut self.covers,
+            &mut self.retired,
+            &mut self.notifier,
+            &mut self.next_id,
+            self.frame_no,
+            self.wait_first,
+            &mut self.wait_deadline,
+            play,
+            size,
+            now,
+        )
     }
 
     /// Looks at the file of a shown cover, at most once per `LOOK_EVERY`: from a capture
@@ -670,17 +652,22 @@ impl Registry {
         })
     }
 
-    /// End of frame: close covers nobody has shown for a while.
+    /// End of frame: reset first-frame wait and close covers nobody has shown for a while.
     pub fn end_frame(&mut self, now: Instant) {
+        self.wait_first = false;
+        self.wait_deadline = None;
+        self.evict_stale(now);
+    }
+
+    fn evict_stale(&mut self, now: Instant) {
         let old = |c: &Cover| now.saturating_duration_since(c.last_used) >= EVICT_AFTER;
         if !self.covers.values().any(old) {
             return;
         }
-        let default = self.default_play();
         let stale: Vec<PlayParams> = self
             .covers
             .iter()
-            .filter(|(play, c)| **play != default && old(c))
+            .filter(|(_, c)| old(c))
             .map(|(play, _)| play.clone())
             .collect();
         for play in stale {
@@ -688,6 +675,24 @@ impl Registry {
                 self.retired.state(cover.state);
             }
         }
+    }
+
+    /// Reap finished background workers and evict stale covers (or all covers when `force`
+    /// is true, e.g. once screen capture has ended). Returns `true` while any covers or
+    /// background load/close workers still remain.
+    pub fn gc(&mut self, force: bool, now: Instant) -> bool {
+        if force {
+            if !self.covers.is_empty() {
+                for (_, cover) in std::mem::take(&mut self.covers) {
+                    self.retired.state(cover.state);
+                }
+                self.epoch += 1;
+            }
+        } else {
+            self.evict_stale(now);
+        }
+        self.retired.reap();
+        !self.covers.is_empty() || !self.retired.is_empty()
     }
 
     /// Live cover ids (the shim frees textures for ids not listed here).
@@ -701,6 +706,141 @@ impl Registry {
 
     pub fn is_empty(&self) -> bool {
         self.covers.is_empty()
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_resolve<'a>(
+    covers: &'a mut HashMap<PlayParams, Cover>,
+    retired: &mut Retired,
+    notifier: &mut Notifier,
+    next_id: &mut u64,
+    frame_no: u64,
+    wait_first: bool,
+    wait_deadline: &mut Option<Instant>,
+    play: &PlayParams,
+    size: (u32, u32),
+    now: Instant,
+) -> Result<CoverView<'a>, u64> {
+    let Some(cover) = covers.get_mut(play) else {
+        return Err(0);
+    };
+    cover.last_used = now;
+    cover.want.add(size, now);
+
+    if let State::Opening { loader, retry } = &cover.state {
+        let retry = *retry;
+        let received = if wait_first {
+            let deadline = *wait_deadline.get_or_insert_with(|| Instant::now() + COLD_OPEN_WAIT);
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                loader.rx.try_recv().map_err(|e| match e {
+                    TryRecvError::Empty => RecvTimeoutError::Timeout,
+                    TryRecvError::Disconnected => RecvTimeoutError::Disconnected,
+                })
+            } else {
+                loader.rx.recv_timeout(left)
+            }
+        } else {
+            loader.rx.try_recv().map_err(|e| match e {
+                TryRecvError::Empty => RecvTimeoutError::Timeout,
+                TryRecvError::Disconnected => RecvTimeoutError::Disconnected,
+            })
+        };
+        let next = match received {
+            Err(RecvTimeoutError::Timeout) => None,
+            Ok(Ok((mut src, frame))) => {
+                // first time on screen: restart its timeline and poll it
+                // right below, so the clock starts with this frame
+                src.shown();
+                // The shim keeps textures by id and frame generation, and a new source
+                // counts its generations (and its video memory buffers) from the start:
+                // after an earlier one it gets a new id. The id changes only here, with
+                // the picture: the shim asks about the cover by the id it last drew.
+                if cover.had_source {
+                    cover.id = *next_id;
+                    *next_id += 1;
+                    // the earlier picture, until the first frame is there, under a
+                    // generation no source hands out
+                    if let Some(f) = &mut cover.current {
+                        f.generation = 0;
+                    }
+                }
+                cover.had_source = true;
+                if let Some(f) = frame {
+                    cover.current = Some(f);
+                }
+                Some(State::Ready(src))
+            }
+            Ok(Err(MediaError::Missing(p))) => {
+                if !retry {
+                    notifier.push(format!("noshare-cover: file not found: {p}"));
+                }
+                cover.look_at = now + LOOK_EVERY;
+                cover.changed = None; // see `look`
+                Some(State::Missing)
+            }
+            // Opened while it was still being written: a cover is opened at once when
+            // it is first asked for, and a file may change again while it is opened.
+            Ok(Err(_)) if cover.written_over(&play.path) => {
+                cover.wait_for_the_file(now);
+                Some(State::Failed)
+            }
+            Ok(Err(e)) => {
+                notifier.push(format!("noshare-cover: {e}"));
+                cover.current = None; // of the file's earlier version
+                Some(State::Failed)
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                notifier.push(String::from(
+                    "noshare-cover: failed to start the cover loader",
+                ));
+                cover.current = None;
+                Some(State::Failed)
+            }
+        };
+        if let Some(state) = next {
+            cover.state = state; // drops the loader, its thread has finished
+        }
+    }
+
+    if let State::Ready(src) = &mut cover.state {
+        let target = cover.want.target();
+        if target != cover.target {
+            cover.target = target;
+            src.set_target(target.0, target.1);
+        }
+        // a cover shown in several windows is polled once per frame
+        if cover.polled_in != frame_no {
+            cover.polled_in = frame_no;
+            match src.poll(now) {
+                Ok(Some(f)) => cover.current = Some(f),
+                Ok(None) => {}
+                Err(e) => {
+                    let old = std::mem::replace(&mut cover.state, State::Failed);
+                    retired.state(old);
+                    // a video reads its file as it plays: one written over in place
+                    // breaks it, and that is no error of the new file's
+                    if cover.written_over(&play.path) {
+                        cover.wait_for_the_file(now);
+                    } else {
+                        notifier.push(format!("noshare-cover: {e}"));
+                        cover.current = None;
+                    }
+                }
+            }
+        }
+    }
+
+    let Some(cover) = covers.get(play) else {
+        return Err(0);
+    };
+    match &cover.current {
+        Some(frame) => Ok(CoverView {
+            id: cover.id,
+            frame,
+        }),
+        None => Err(cover.id),
     }
 }
 
@@ -868,6 +1008,22 @@ mod tests {
         }
     }
 
+    /// Like `Sticky`, with its own counter so tests run in parallel without sharing `CLOSED`.
+    struct SlowClose;
+    impl Source for SlowClose {
+        fn kind(&self) -> Kind {
+            Kind::Video
+        }
+        fn poll(&mut self, _: Instant) -> Result<Option<Frame>, MediaError> {
+            Ok(Some(pixel(1, 0)))
+        }
+    }
+    impl Drop for SlowClose {
+        fn drop(&mut self) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
     fn opener(p: &PlayParams, _: &Settings) -> Result<Box<dyn Source>, MediaError> {
         let path = p.path.to_str().unwrap();
         OPENS.lock().unwrap().push(path.to_string());
@@ -875,6 +1031,7 @@ mod tests {
             "/missing" | "/missing-backoff" => Err(MediaError::Missing(path.into())),
             "/bad" => Err(MediaError::UnknownFormat(".xyz".into())),
             "/sized" => Ok(Box::new(Sized)),
+            "/slow-close" => Ok(Box::new(SlowClose)),
             "/sticky" | "/sticky-again" => Ok(Box::new(Sticky {
                 fails: false,
                 polls: 0,
@@ -985,7 +1142,7 @@ mod tests {
         }
     }
 
-    /// Registry with settings; the default cover (/default) is already prewarmed.
+    /// Registry with settings; no cover is opened until capture starts.
     fn reg() -> Registry {
         let mut r = Registry::with_opener(opener);
         r.set_settings(defaults(), None);
@@ -1031,7 +1188,7 @@ mod tests {
         assert_eq!(frame(&mut r, t + LOOK_EVERY * 4), Some(b't'));
         assert_eq!(opens(path), 2);
         assert_ne!(r.id_of(&p), Some(id));
-        assert_eq!(r.len(), 2, "the default cover and this one");
+        assert_eq!(r.len(), 1);
 
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -1506,7 +1663,7 @@ mod tests {
         settle(&mut r, &play("/sticky-again")).expect("loaded");
         assert!(quick(|| r.end_frame(Instant::now() + EVICT_AFTER * 2)));
         r.begin_frame(); // reaps, without waiting either
-        assert_eq!(r.len(), 1, "only the default cover is left");
+        assert_eq!(r.len(), 0, "unused covers are all evicted");
 
         // unload: everything is closed by the time the registry is gone (the failed one,
         // the clip before and after, /sticky and /sticky-again)
@@ -1584,26 +1741,68 @@ mod tests {
         assert!(r.resolve(&slow, (0, 0), Instant::now()).is_none());
         let opening = r.id_of(&slow).expect("it exists already");
         assert_eq!(r.next_frame_in(opening, Instant::now()), Some(OPENING_STEP));
-        // the default cover is a still: nothing new until its file is looked at again
-        let still = r.id_of(&play("/default")).unwrap();
-        assert!(loaded(&r, &play("/default")));
+        // a still cover: nothing new until its file is looked at again
+        let def = play("/default");
+        settle(&mut r, &def).expect("default loaded");
+        let still = r.id_of(&def).unwrap();
         r.begin_frame();
         let now = Instant::now();
-        r.resolve(&play("/default"), (0, 0), now);
+        r.resolve(&def, (0, 0), now);
         let wait = r.next_frame_in(still, now).unwrap();
         assert!(wait > Duration::ZERO && wait <= LOOK_EVERY, "{wait:?}");
     }
 
     #[test]
-    fn default_cover_is_prewarmed_and_kept() {
-        let r = reg();
-        assert_eq!(r.len(), 1, "default cover is opened right away");
-        let mut r = r;
-        r.end_frame(Instant::now() + EVICT_AFTER * 3);
-        assert_eq!(
-            r.len(),
-            1,
-            "and never evicted, even if unused for a long time"
+    fn default_cover_is_lazy_and_evicted_when_idle() {
+        let mut r = reg();
+        assert_eq!(r.len(), 0, "settings alone must not open any cover");
+        let def = play("/default");
+        settle(&mut r, &def).expect("opened lazily on first resolve");
+        assert_eq!(r.len(), 1);
+        r.end_frame(Instant::now() + EVICT_AFTER * 2);
+        assert_eq!(r.len(), 0, "default cover is evicted like any other cover");
+    }
+
+    #[test]
+    fn gc_force_evicts_all_and_reaps_workers() {
+        let mut r = reg();
+        settle(&mut r, &play("/slow-close")).expect("video loaded");
+        let epoch = r.epoch();
+        // force eviction drops all covers, bumps epoch, and retires video off-thread
+        assert!(
+            r.gc(true, Instant::now()),
+            "closing worker is still running"
+        );
+        assert_eq!(r.len(), 0);
+        assert_eq!(r.epoch(), epoch + 1);
+        // follow-up gc(false) reaps the worker once finished
+        let end = Instant::now() + Duration::from_secs(5);
+        while r.gc(false, Instant::now()) && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!r.gc(false, Instant::now()), "nothing left pending");
+    }
+
+    #[test]
+    fn wait_first_waits_briefly_for_cold_cover() {
+        let mut r = reg();
+        // Fast cold cover on frame 0 with wait_first: returns a frame immediately
+        r.set_wait_first(true);
+        r.begin_frame();
+        assert!(
+            r.resolve(&play("/default"), (0, 0), Instant::now())
+                .is_some(),
+            "cold cover ready on first frame"
+        );
+        r.end_frame(Instant::now());
+        // end_frame clears wait_first: next frame is strictly non-blocking
+        r.begin_frame();
+        let t = Instant::now();
+        assert!(r.resolve(&play("/slow"), (0, 0), Instant::now()).is_none());
+        assert!(
+            t.elapsed() < Duration::from_millis(50),
+            "subsequent frame did not wait: {:?}",
+            t.elapsed()
         );
     }
 
@@ -1626,7 +1825,7 @@ mod tests {
                 .generation,
             g1 + 1
         );
-        assert_eq!(r.len(), 2, "/default + /a");
+        assert_eq!(r.len(), 1, "only /a");
     }
 
     #[test]
@@ -1687,10 +1886,6 @@ mod tests {
     #[test]
     fn dropping_an_opening_cover_does_not_block() {
         let mut r = reg();
-        assert!(
-            loaded(&r, &play("/default")),
-            "default cover out of the way"
-        );
         r.begin_frame();
         assert!(r.resolve(&play("/slow"), (0, 0), Instant::now()).is_none());
         // a settings change drops every cover, including the one being opened
@@ -1731,10 +1926,6 @@ mod tests {
     #[test]
     fn unload_joins_parked_loaders() {
         let mut r = reg();
-        assert!(
-            loaded(&r, &play("/default")),
-            "default cover out of the way"
-        );
         r.begin_frame();
         assert!(r.resolve(&play("/slow"), (0, 0), Instant::now()).is_none());
         r.set_settings(
@@ -1791,11 +1982,7 @@ mod tests {
             None,
         );
         assert_eq!(r.epoch(), epoch + 1);
-        assert_eq!(
-            r.len(),
-            1,
-            "everything reset, only the default cover is prewarmed again"
-        );
+        assert_eq!(r.len(), 0, "everything reset, nothing opened eagerly");
         settle(&mut r, &play("/a")).expect("cover loaded");
         assert_ne!(
             r.resolve(&play("/a"), (0, 0), now).unwrap().id,
@@ -1819,13 +2006,13 @@ mod tests {
         r.begin_frame();
         r.resolve(&play("/a"), (0, 0), now);
         r.resolve(&play("/b"), (0, 0), now);
-        r.end_frame(now + Duration::from_secs(5));
-        assert_eq!(r.len(), 3);
+        r.end_frame(now + Duration::from_secs(2));
+        assert_eq!(r.len(), 2);
         // /b is on a captured monitor that doesn't repaint: the shim keeps asking about it
         let b = r.id_of(&play("/b")).unwrap();
         r.next_frame_in(b, now + EVICT_AFTER);
         r.end_frame(now + EVICT_AFTER + Duration::from_secs(1));
-        assert_eq!(r.len(), 2, "/a evicted, /b and /default kept");
+        assert_eq!(r.len(), 1, "/a evicted, /b kept");
         assert!(r.id_of(&play("/b")).is_some());
     }
 

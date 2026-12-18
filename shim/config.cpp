@@ -78,9 +78,29 @@ namespace nsc {
             return 0;
         }
 
-        // The last matching rule wins, as in Hyprland itself.
+        void assignField(SRuleValues& out, eField field, const std::string& raw) {
+            switch (field) {
+                case FIELD_PATH: out.path = raw; break;
+                case FIELD_SPEED: out.speed = raw; break;
+                case FIELD_LOOP: out.loop = raw; break;
+                case FIELD_HOLD: out.hold = raw; break;
+                case FIELD_SHOW_TO: out.showTo = raw; break;
+                case FIELD_HIDE_FROM: out.hideFrom = raw; break;
+            }
+        }
+
+        template <size_t N>
+        bool hasAnyEffect(const std::unordered_set<EffectId>& set, const std::array<SEffect, N>& ids) {
+            for (const auto& fx : ids)
+                if (fx.id && set.contains(fx.id))
+                    return true;
+            return false;
+        }
+
+        // Slow fallback when both a modern key and its legacy colon alias are set on the
+        // same surface: evaluates matching rules in order so the last matching rule wins.
         template <class RuleT, class TargetT, size_t N>
-        SRuleValues collectRuleValues(const TargetT& target, Desktop::Rule::eRuleType type, const std::array<SEffect, N>& ids) {
+        SRuleValues collectRuleValuesSlow(const TargetT& target, Desktop::Rule::eRuleType type, const std::array<SEffect, N>& ids) {
             SRuleValues out;
             const auto& engine = Desktop::Rule::ruleEngine();
             if (!engine)
@@ -89,7 +109,8 @@ namespace nsc {
                 if (!rule || rule->type() != type)
                     continue;
                 const auto typed = dynamicPointerCast<RuleT>(rule);
-                if (!typed || !typed->matches(target))
+                // Filter by effect IDs before running regex matches on unrelated rules.
+                if (!typed || !hasAnyEffect(typed->effectsSet(), ids) || !typed->matches(target))
                     continue;
                 for (const auto& effect : typed->effects()) {
                     if (effect.raw.empty())
@@ -97,20 +118,55 @@ namespace nsc {
                     for (const auto& fx : ids) {
                         if (!fx.id || effect.key != fx.id)
                             continue;
-                        switch (fx.field) {
-                            case FIELD_PATH: out.path = effect.raw; break;
-                            case FIELD_SPEED: out.speed = effect.raw; break;
-                            case FIELD_LOOP: out.loop = effect.raw; break;
-                            case FIELD_HOLD: out.hold = effect.raw; break;
-                            case FIELD_SHOW_TO: out.showTo = effect.raw; break;
-                            case FIELD_HIDE_FROM: out.hideFrom = effect.raw; break;
-                        }
+                        assignField(out, fx.field, effect.raw);
                     }
                 }
             }
             if (out.path)
                 out.kind = coverKind(std::string_view{*out.path});
             return out;
+        }
+
+        // Fast O(1) lookup from Hyprland's own m_ruleApplicator->m_otherProps.props.
+        // Falls back to collectRuleValuesSlow only if both modern and legacy alias keys
+        // for the same field are simultaneously present on the surface.
+        template <class RuleT, class TargetT, size_t N>
+        SRuleValues collectRuleValues(const TargetT& target, Desktop::Rule::eRuleType type, const std::array<SEffect, N>& ids) {
+            SRuleValues out;
+            if (!target || !target->m_ruleApplicator)
+                return out;
+            const auto& props = target->m_ruleApplicator->m_otherProps.props;
+            if (props.empty())
+                return out;
+            uint8_t seenFields = 0;
+            for (const auto& fx : ids) {
+                if (!fx.id)
+                    continue;
+                const auto it = props.find(fx.id);
+                if (it == props.end() || !it->second || it->second->effect.empty())
+                    continue;
+                const uint8_t bit = static_cast<uint8_t>(1U << fx.field);
+                if (seenFields & bit)
+                    return collectRuleValuesSlow<RuleT>(target, type, ids);
+                seenFields |= bit;
+                assignField(out, fx.field, it->second->effect);
+            }
+            if (out.path)
+                out.kind = coverKind(std::string_view{*out.path});
+            return out;
+        }
+
+        bool iequalsLowerAscii(std::string_view value, std::string_view lowerWord) {
+            if (value.size() != lowerWord.size())
+                return false;
+            for (size_t i = 0; i < value.size(); ++i) {
+                unsigned char c = static_cast<unsigned char>(value[i]);
+                if (c >= 'A' && c <= 'Z')
+                    c = static_cast<unsigned char>(c + ('a' - 'A'));
+                if (c != static_cast<unsigned char>(lowerWord[i]))
+                    return false;
+            }
+            return true;
         }
 
         // A surface's rules: the ones it is held with, the ones already collected for this
@@ -156,8 +212,7 @@ namespace nsc {
         value                 = trim(value);
         const auto       end  = std::min(value.find_first_of(" \t"), value.size());
         const auto       rest = trim(value.substr(end));
-        std::string word{value.substr(0, end)};
-        std::ranges::transform(word, word.begin(), [](unsigned char c) { return std::tolower(c); });
+        const auto       word = value.substr(0, end);
 
         constexpr std::array<std::tuple<std::string_view, SCoverKind::eKind, int>, 3> WORDS = {{
             {"transparent", SCoverKind::TRANSPARENT, 0},
@@ -165,7 +220,7 @@ namespace nsc {
             {"pixelate", SCoverKind::PIXELATE, 20},
         }};
         for (const auto& [name, kind, def] : WORDS) {
-            if (word != name)
+            if (!iequalsLowerAscii(word, name))
                 continue;
             if (rest.empty())
                 return {kind, def};
@@ -194,11 +249,12 @@ namespace nsc {
         if (now.noFile)
             now.path.clear();
 
-        // This runs for every capture frame, and nearly always nothing changed: then the core
-        // isn't asked at all. Once a second it is, though: without path_cover it looks for the
-        // default file in ~/.config/hypr, which can appear at any time.
-        const auto at = std::chrono::steady_clock::now();
-        if (g_pushed && *g_pushed == now && at - g_pushedAt < std::chrono::seconds(1))
+        // This runs on capture frames, and nearly always nothing changed: skip the FFI call.
+        // Only when path_cover is unset (and not an effect keyword) do we re-push at 1 Hz so
+        // the core can notice a default cover file appearing in ~/.config/hypr.
+        const auto at              = std::chrono::steady_clock::now();
+        const bool watchDefaultDir = now.path.empty() && !now.noFile;
+        if (g_pushed && *g_pushed == now && (!watchDefaultDir || at - g_pushedAt < std::chrono::seconds(1)))
             return;
 
         const nsc_settings s{

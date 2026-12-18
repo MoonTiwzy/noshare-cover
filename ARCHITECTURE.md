@@ -40,9 +40,12 @@ only: without libva there is no VA-API, but the plugin still loads and uses the 
 
 1. Hyprland renders a screencopy frame → our hook → the original → `paintCovers`.
 2. The layer hands the current config to the core (`nsc_set_settings`, also on every config
-   reload) when a value changed, and once a second anyway (the default file may appear). If
-   it changed, the core closes all sources and bumps the epoch; the layer then drops its
-   textures. The default cover is opened right away so the first capture already has a frame.
+   reload) when a value changed, and once a second when `path_cover` is empty (the default
+   file may appear). If it changed, the core closes all sources and bumps the epoch; the
+   layer then drops its textures. Covers are opened lazily on the first capture frame (never
+   at compositor boot/idle); on the first frame of a capture (`nsc_set_wait_first`), the
+   core may wait up to 120 ms for a cold cover so single-shot screenshots don't get a black
+   box.
 3. For every window and layer with `no_screen_share`: geometry as Hyprland computes it,
    rule overrides → `nsc_resolve` → frame. A surface's rules are collected once per frame
    (`CRuleCache`), however often the frame asks for them. Covers with the same (file, speed,
@@ -56,12 +59,13 @@ only: without libva there is no VA-API, but the plugin still loads and uses the 
    `generation` changes. A dmabuf Hyprland can't import is refused
    (`nsc_refuse_video_memory`): the cover sends pixels from then on.
 5. Rectangles from other plugins (gloview's overview tiles) get black or the window's cover.
-6. `nsc_end_frame`: covers nobody showed for 30 s are closed (for video that stops the
-   thread); one on a captured monitor that doesn't repaint counts as shown while the pump
-   asks about it (see 7). Every 120 frames the layer drops textures of dead covers. A video
-   or GIF source is never closed on the render thread: a video joins its decode thread,
-   which can be in the middle of a frame, so it is closed on a thread of its own (joined on
-   unload).
+6. `nsc_end_frame`: covers nobody showed for 5 s (including the default cover) are closed
+   (for video that stops the thread); one on a captured monitor that doesn't repaint counts
+   as shown while the pump asks about it (see 7). Once capture stops, `nsc_gc(true)` evicts
+   all remaining covers off the render thread and follow-up `nsc_gc(false)` calls reap the
+   finished background workers so idle memory and GPU usage drop to zero. A video or GIF
+   source is never closed on the render thread: a video joins its decode thread, which can
+   be in the middle of a frame, so it is closed on a thread of its own (joined on unload).
 7. While a monitor is being shared and shows a media cover, a timer (the pump) asks the core
    when each cover on it has its next frame (`nsc_next_frame_ms`), damages the cover's box
    when the frame is there and sleeps until the next one is due: the monitor repaints at the
@@ -101,11 +105,14 @@ duration the file no longer reaches (a file cut short) or that may be another tr
 longer track (a picture with a song under it) is read again only once per the file's
 duration, as nothing changes on screen in between.
 
-Backend (`backend` in the config): `auto` tries the GPU (NVDEC on NVIDIA render nodes, then
-VA-API) and falls back to the CPU; `gpu` never falls back; `cpu` is software only.
-`gpu_device` pins a render node; otherwise it is the GPU the compositor draws with (the layer
-passes its DRM device number), or the first `/dev/dri/renderD*` if that isn't known. Every
-refusal is explained in a message the user sees.
+Backend (`backend` in the config): `auto` tries non-CUDA GPUs first (VA-API on AMD/Intel,
+zero-copy on the compositor's GPU), then software decoders (rav1d, openh264, libvpx), and
+only falls back to NVIDIA NVDEC for codecs without a CPU decoder (HEVC) unless `gpu_device`
+pins a render node explicitly; loading `libcuda`/`libnvcuvid` inside the compositor retains
+a persistent CUDA context and VRAM without zero-copy dmabuf export. `gpu` tries all GPUs
+including NVDEC and never falls back to CPU; `cpu` is software only. `gpu_device` pins a
+render node; otherwise the compositor's GPU comes first (via its DRM device number), then
+the other `/dev/dri/renderD*` nodes. Every refusal is explained in a message the user sees.
 
 A frame reaches the layer one of two ways.
 

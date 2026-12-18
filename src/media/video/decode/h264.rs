@@ -7,6 +7,7 @@
 //! Timestamps go through openh264 itself (uiInBsTimeStamp → uiOutYuvTimeStamp):
 //! with B-frames it outputs pictures in display order, and pts travels with the frame.
 
+use std::collections::VecDeque;
 use std::ffi::{c_char, c_int, c_long, c_uchar, c_uint, c_ulonglong, c_void};
 use std::ptr::null_mut;
 use std::time::Duration;
@@ -285,16 +286,54 @@ impl H264Decoder {
     }
 
     /// The pictures openh264 still holds.
-    fn buffered(&mut self) -> Vec<DecodedFrame> {
-        let mut out = Vec::new();
+    fn buffered_push(&mut self, mut push: impl FnMut(DecodedFrame)) -> bool {
+        let mut any = false;
         for _ in 0..self.remaining() {
             let mut dst = [null_mut::<u8>(); 3];
             let mut info = SBufferInfo::new(0);
             // SAFETY: same as in decode.
             unsafe { (self.flush_frame)(self.dec, dst.as_mut_ptr(), &raw mut info) };
-            out.extend(convert(&mut self.conv, &dst, &info));
+            if let Some(f) = convert(&mut self.conv, &dst, &info) {
+                any = true;
+                push(f);
+            }
         }
-        out
+        any
+    }
+
+    fn decode_one(&mut self, packet: &Packet) -> PipeResult<Option<DecodedFrame>> {
+        // Only keyframes carry SPS; copy just those when their level needs clamping.
+        let patched = if packet.keyframe {
+            clamp_sps_level(&packet.data)
+        } else {
+            None
+        };
+        let data: &[u8] = patched.as_deref().unwrap_or(&packet.data);
+        let Ok(len) = i32::try_from(data.len()) else {
+            return Ok(None);
+        };
+        let mut dst = [null_mut::<u8>(); 3];
+        let mut info = SBufferInfo::new(u64::try_from(packet.pts.as_micros()).unwrap_or(u64::MAX));
+        // SAFETY: the packet outlives the call; dst/info are our output buffers.
+        // The return code is ignored: a broken frame just yields no picture, and
+        // the next keyframe fixes everything.
+        unsafe {
+            self.last_state = (self.decode_no_delay)(
+                self.dec,
+                data.as_ptr(),
+                len,
+                dst.as_mut_ptr(),
+                &raw mut info,
+            );
+        }
+        let frame = convert(&mut self.conv, &dst, &info);
+        let refused = frame.is_none() && self.last_state != 0;
+        self.refusals
+            .note(refused, packet.keyframe, frame.is_some());
+        if self.refusals.run() >= MAX_REFUSED {
+            return Err(refusal_text(self.last_state));
+        }
+        Ok(frame)
     }
 }
 
@@ -393,51 +432,34 @@ impl Decoder for H264Decoder {
     }
 
     fn decode(&mut self, packet: &Packet) -> PipeResult<Vec<DecodedFrame>> {
-        // Only keyframes carry SPS; copy just those when their level needs clamping.
-        let patched = if packet.keyframe {
-            clamp_sps_level(&packet.data)
-        } else {
-            None
-        };
-        let data: &[u8] = patched.as_deref().unwrap_or(&packet.data);
-        let Ok(len) = i32::try_from(data.len()) else {
-            return Ok(Vec::new());
-        };
-        let mut dst = [null_mut::<u8>(); 3];
-        let mut info = SBufferInfo::new(u64::try_from(packet.pts.as_micros()).unwrap_or(u64::MAX));
-        // SAFETY: the packet outlives the call; dst/info are our output buffers.
-        // The return code is ignored: a broken frame just yields no picture, and
-        // the next keyframe fixes everything.
-        unsafe {
-            self.last_state = (self.decode_no_delay)(
-                self.dec,
-                data.as_ptr(),
-                len,
-                dst.as_mut_ptr(),
-                &raw mut info,
-            );
+        Ok(self.decode_one(packet)?.into_iter().collect())
+    }
+
+    fn decode_into(&mut self, packet: &Packet, out: &mut VecDeque<DecodedFrame>) -> PipeResult<()> {
+        if let Some(f) = self.decode_one(packet)? {
+            out.push_back(f);
         }
-        let frames: Vec<DecodedFrame> = convert(&mut self.conv, &dst, &info).into_iter().collect();
-        let refused = frames.is_empty() && self.last_state != 0;
-        self.refusals
-            .note(refused, packet.keyframe, !frames.is_empty());
-        if self.refusals.run() >= MAX_REFUSED {
-            return Err(refusal_text(self.last_state));
-        }
-        Ok(frames)
+        Ok(())
     }
 
     fn flush(&mut self) -> PipeResult<Vec<DecodedFrame>> {
-        let out = self.buffered();
-        self.refusals.flushed(!out.is_empty());
+        let mut out = Vec::new();
+        let any = self.buffered_push(|f| out.push(f));
+        self.refusals.flushed(any);
         Ok(out)
+    }
+
+    fn flush_into(&mut self, out: &mut VecDeque<DecodedFrame>) -> PipeResult<()> {
+        let any = self.buffered_push(|f| out.push_back(f));
+        self.refusals.flushed(any);
+        Ok(())
     }
 
     fn reset(&mut self) {
         // After a loop the demuxer starts at a keyframe with SPS/PPS, and the decoder
         // reconfigures itself; the tail of the previous pass is simply dropped, and so are
         // its refusals if the pass showed anything.
-        let _ = self.buffered();
+        self.buffered_push(|_| {});
         self.refusals.reset();
     }
 

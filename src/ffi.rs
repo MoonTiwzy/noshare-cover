@@ -186,6 +186,15 @@ pub extern "C" fn nsc_begin_frame() {
     })
 }
 
+#[unsafe(no_mangle)]
+pub extern "C" fn nsc_set_wait_first(wait: bool) {
+    guard((), || {
+        if let Some(reg) = state().as_mut() {
+            reg.set_wait_first(wait);
+        }
+    })
+}
+
 /// Start opening the cover for a window ahead of the first capture (the shim
 /// calls this when a window or layer gets its no_screen_share rules).
 ///
@@ -229,14 +238,18 @@ pub unsafe extern "C" fn nsc_resolve(req: *const NscPlayRequest, out: *mut NscFr
         let Some(reg) = guard.as_mut() else {
             return false;
         };
-        let play = reg.default_play().with_rule(
+        let view = match reg.resolve_rule(
             unsafe { opt_str(req.rule_path) },
             unsafe { opt_str(req.rule_speed) },
             unsafe { opt_str(req.rule_loop) },
-        );
-        let Some(view) = reg.resolve(&play, (req.width, req.height), Instant::now()) else {
-            out.cover_id = reg.id_of(&play).unwrap_or(0);
-            return false;
+            (req.width, req.height),
+            Instant::now(),
+        ) {
+            Ok(view) => view,
+            Err(id) => {
+                out.cover_id = id;
+                return false;
+            }
         };
 
         out.cover_id = view.id;
@@ -282,6 +295,17 @@ pub extern "C" fn nsc_end_frame() {
         if let Some(reg) = state().as_mut() {
             reg.end_frame(Instant::now());
         }
+    })
+}
+
+/// Evict unused covers (or all covers when `force` is true) and reap retired workers.
+/// Returns `true` while any covers or background workers still remain.
+#[unsafe(no_mangle)]
+pub extern "C" fn nsc_gc(force: bool) -> bool {
+    guard(false, || {
+        state()
+            .as_mut()
+            .is_some_and(|reg| reg.gc(force, Instant::now()))
     })
 }
 
@@ -354,6 +378,12 @@ pub unsafe extern "C" fn nsc_take_notification(buf: *mut c_char, cap: usize) -> 
     })
 }
 
+/// Fast lock-free check: whether any plugin currently holds extra rects on any monitor.
+#[unsafe(no_mangle)]
+pub extern "C" fn nsc_has_extra_rects() -> bool {
+    guard(false, extra::has_any)
+}
+
 /// Extra rects for one monitor. Returns the total count (may exceed `cap`).
 ///
 /// # Safety
@@ -365,9 +395,8 @@ pub unsafe extern "C" fn nsc_extra_rects(
     cap: usize,
 ) -> usize {
     guard(0, || {
-        let rects = extra::for_monitor(monitor);
-        if !out.is_null() {
-            for (i, r) in rects.iter().take(cap).enumerate() {
+        extra::visit_monitor(monitor, |i, r| {
+            if !out.is_null() && i < cap {
                 unsafe {
                     *out.add(i) = NscExtraRect {
                         x: r.x,
@@ -380,8 +409,7 @@ pub unsafe extern "C" fn nsc_extra_rects(
                     }
                 };
             }
-        }
-        rects.len()
+        })
     })
 }
 
@@ -526,6 +554,22 @@ mod tests {
         let n = notified(&req3, &mut out, &mut small);
         assert!(n > 0 && n < 8);
         assert!(unsafe { CStr::from_ptr(small.as_ptr()) }.to_str().is_ok());
+
+        // nsc_gc(true) evicts all covers and bumps epoch; nsc_set_wait_first loads cold cover
+        let before_gc = nsc_epoch();
+        assert!(
+            !nsc_gc(true),
+            "stills and failed entries need no close worker"
+        );
+        assert_eq!(nsc_epoch(), before_gc + 1);
+        assert!(!nsc_has_extra_rects());
+        nsc_set_wait_first(true);
+        nsc_begin_frame();
+        assert!(
+            unsafe { nsc_resolve(&req, &mut out) },
+            "cold PNG resolves on first frame with wait_first"
+        );
+        nsc_end_frame();
 
         nsc_shutdown();
         assert_eq!(nsc_epoch(), 0);

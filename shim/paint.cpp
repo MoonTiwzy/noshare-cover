@@ -20,13 +20,14 @@ namespace nsc {
         };
 
         // more than a decoder ever has at a time: beyond it the ids are of buffers long gone
-        constexpr size_t MAX_BUFFER_TEXTURES = 32;
+        constexpr size_t MAX_BUFFER_TEXTURES = 12;
 
         std::unordered_map<uint64_t, SCachedTexture> g_textures;
 
-        uint64_t                                     g_epoch      = 0;
+        uint64_t                                     g_epoch = 0;
 
-        uint64_t                                     g_frameCount = 0;
+        constexpr auto                               PRUNE_EVERY = std::chrono::seconds(2);
+        std::chrono::steady_clock::time_point        g_lastPrune{};
 
         // Core frame -> Hyprland texture. A new texture only when the frame changed.
         SP<Render::ITexture> textureFor(const nsc_frame& f) {
@@ -101,12 +102,12 @@ namespace nsc {
         }
 
         // drawEffect's intermediate buffers by size, per monitor, dropped after a while unused
-        // (fxBuffer, pruneTextures)
+        // (fxBuffer, pruneTexturesNow) or immediately when capture stops (onCaptureIdle).
         struct SFxBuffer {
-            SP<Render::IFramebuffer> fb;
-            uint64_t                 used        = 0; // g_frameCount then
-            uintptr_t                stream      = 0; // the capture stream that used it last
-            uint64_t                 streamFrame = 0; // that stream's frame then
+            SP<Render::IFramebuffer>              fb;
+            std::chrono::steady_clock::time_point usedAt{};
+            uintptr_t                             stream      = 0; // the capture stream that used it last
+            uint64_t                              streamFrame = 0; // that stream's frame then
         };
 
         // Capture streams (a client's session on a monitor) take turns, at their own rates
@@ -114,8 +115,8 @@ namespace nsc {
         // sizes the others may not: a buffer ages only by the frames of the stream that used
         // it last, never by another monitor's or another client's.
         struct SFxStream {
-            uint64_t frames = 0; // its capture frames so far
-            uint64_t seen   = 0; // g_frameCount at its last one
+            uint64_t                              frames = 0; // its capture frames so far
+            std::chrono::steady_clock::time_point seenAt{};
         };
 
         struct SMonitorFx {
@@ -125,13 +126,14 @@ namespace nsc {
 
         std::unordered_map<MONITORID, SMonitorFx> g_fx;
         uintptr_t                                 g_fxStream = 0; // the stream being drawn
+        constexpr size_t                          MAX_FX_BUFFERS = 12;
 
         SP<Render::IFramebuffer> fxBuffer(const PHLMONITOR& mon, const Vector2D& size, const SP<Render::ITexture>& like) {
             auto& fx = g_fx[mon ? mon->m_id : MONITOR_INVALID];
             // a box that changes size every frame (an animation, a resize) asks for new sizes
             // every frame: don't keep those the stream that used them last has drawn a frame
             // without since
-            if (fx.buffers.size() > 32)
+            if (fx.buffers.size() > MAX_FX_BUFFERS)
                 std::erase_if(fx.buffers, [&](const auto& kv) {
                     const auto s = fx.streams.find(kv.second.stream);
                     return s == fx.streams.end() || kv.second.streamFrame + 1 < s->second.frames;
@@ -142,7 +144,7 @@ namespace nsc {
             if (!b.fb || !b.fb->alloc(int(size.x), int(size.y)))
                 return nullptr;
             b.fb->setImageDescription(like->m_imageDescription);
-            b.used        = g_frameCount;
+            b.usedAt      = std::chrono::steady_clock::now();
             b.stream      = g_fxStream;
             b.streamFrame = fx.streams[g_fxStream].frames;
             return b.fb;
@@ -170,12 +172,13 @@ namespace nsc {
             // the same for the sizes it is halved from
             while (k > 0 && (target.x * (1 << k) > image->m_size.x || target.y * (1 << k) > image->m_size.y))
                 --k;
-            std::vector<Vector2D> steps;
+            std::array<Vector2D, 25> steps;
+            size_t                   stepCount = 0;
             for (int i = k; i >= 0; --i)
-                steps.push_back(target * double(1 << i));
+                steps[stepCount++] = target * double(1 << i);
             if (kind.kind == SCoverKind::BLUR)
                 for (int i = 1; i <= k; ++i)
-                    steps.push_back(target * double(1 << i));
+                    steps[stepCount++] = target * double(1 << i);
 
             SP<Render::ITexture> tex  = image;
             CBox                 from = src; // the part of tex that is wanted
@@ -186,8 +189,9 @@ namespace nsc {
                 const auto                          state = ctx.saveDrawState();
                 ctx.m_data.renderModif.enabled            = false;
                 ctx.m_data.useNearestNeighbor             = false;
-                for (const auto& size : steps) {
-                    const auto fb = fxBuffer(mon, size, image);
+                for (size_t si = 0; si < stepCount; ++si) {
+                    const auto& size = steps[si];
+                    const auto  fb   = fxBuffer(mon, size, image);
                     if (!fb)
                         return false;
                     const auto    bound = g_pHyprRenderer->bindTempFB(ctx, fb);
@@ -211,8 +215,8 @@ namespace nsc {
         // Popups (menus, tooltips) of a hidden window or layer: blurred or pixelated like it,
         // otherwise black like Hyprland does.
         template <class V>
-        void paintPopupBoxes(Render::CRenderContext& ctx, const V& view, const Vector2D& baseOffset, const PHLMONITOR& mon, const Vector2D& capturePos, const SP<Render::ITexture>& image,
-                             const SCoverKind& kind) {
+        void paintPopupBoxes(Render::CRenderContext& ctx, const V& view, const Vector2D& baseOffset, const PHLMONITOR& mon, const Vector2D& capturePos, const CBox& captureRect,
+                             const SP<Render::ITexture>& image, const SCoverKind& kind) {
             const auto head = view->popupHead();
             if (!head)
                 return;
@@ -225,7 +229,7 @@ namespace nsc {
                     popup->wlSurface()->resource()->breadthfirst(
                         [&](SP<CWLSurfaceResource> surf, const Vector2D& local, void*) {
                             const auto box = zoomed(mon, CBox{baseOffset + rel + local, surf->m_current.size}.translate(-mon->m_position).scale(mon->m_scale)).translate(-capturePos);
-                            if (box.w < 1 || box.h < 1)
+                            if (box.w < 1 || box.h < 1 || (!captureRect.empty() && !box.overlaps(captureRect)))
                                 return;
                             if (effect && drawEffect(ctx, image, kind, box, capturePos, 0, 2.F, CRegion{box}))
                                 g_painted.add(box);
@@ -322,36 +326,35 @@ namespace nsc {
 
         // Every couple of seconds, drop textures of covers the core has already closed, and
         // effect buffers that weren't used in that time.
-        void pruneTextures() {
-            if (++g_frameCount % 120 != 0)
+        void pruneTextures(std::chrono::steady_clock::time_point now) {
+            if (g_lastPrune != std::chrono::steady_clock::time_point{} && now - g_lastPrune < PRUNE_EVERY)
                 return;
-            std::erase_if(g_textures, [](const auto& kv) { return !nsc_cover_alive(kv.first); });
-            for (auto& [id, fx] : g_fx) {
-                std::erase_if(fx.buffers, [](const auto& kv) { return kv.second.used + 120 < g_frameCount; });
-                std::erase_if(fx.streams, [](const auto& kv) { return kv.second.seen + 120 < g_frameCount; });
-            }
-            std::erase_if(g_fx, [](const auto& kv) { return kv.second.buffers.empty() && kv.second.streams.empty(); });
+            pruneTexturesNow();
         }
 
         // Rects from other plugins (noshare_cover_api.h): an overview's tiles of hidden windows.
         // revealed: hidden windows this client sees as they are (see revealFor), tiles too.
-        void paintExtraRects(Render::CRenderContext& ctx, const PHLMONITOR& mon, const Vector2D& capturePos, const std::unordered_set<uintptr_t>& revealed) {
-            // Usually a few dozen overlay tiles; if there are more, take as many as reported.
-            std::vector<nsc_extra_rect> rects(64);
-            size_t                      n = nsc_extra_rects(mon->m_id, rects.data(), rects.size());
-            if (n > rects.size()) {
-                rects.resize(n);
-                n = std::min(nsc_extra_rects(mon->m_id, rects.data(), rects.size()), rects.size());
+        void paintExtraRects(Render::CRenderContext& ctx, const PHLMONITOR& mon, const Vector2D& capturePos, const CBox& captureRect, const std::unordered_set<uintptr_t>& revealed) {
+            if (!nsc_has_extra_rects())
+                return;
+            std::array<nsc_extra_rect, 16> stackRects;
+            std::vector<nsc_extra_rect>    heapRects;
+            nsc_extra_rect*                data = stackRects.data();
+            size_t                         n    = nsc_extra_rects(mon->m_id, data, stackRects.size());
+            if (n > stackRects.size()) {
+                heapRects.resize(n);
+                data = heapRects.data();
+                n    = std::min(nsc_extra_rects(mon->m_id, data, heapRects.size()), heapRects.size());
             }
 
             for (size_t i = 0; i < n; ++i) {
-                const auto& r = rects[i];
+                const auto& r = data[i];
                 if (r.window && revealed.contains(uintptr_t(r.window)))
                     continue;
                 const CBox global{r.x, r.y, std::max(r.w, 1.0), std::max(r.h, 1.0)};
                 const auto box   = zoomed(mon, global.copy().translate(-mon->m_position).scale(mon->m_scale)).translate(-capturePos);
                 const int  round = int(std::lround(r.rounding * mon->m_scale * zoomScale(mon)));
-                if (box.w < 1 || box.h < 1)
+                if (box.w < 1 || box.h < 1 || (!captureRect.empty() && !box.overlaps(captureRect)))
                     continue;
 
                 if (r.fill == 1) {
@@ -493,26 +496,27 @@ namespace nsc {
         // paint(canvas): draws it for the window standing still, into a buffer that starts
         // at the monitor pixel canvas.pos(). The result is drawn only within clip.
         // false: nothing was drawn (it doesn't bend after all, or there is no buffer).
-        SP<Render::IFramebuffer> g_bentSource;
-
         template <class F>
         bool drawBent(Render::CRenderContext& ctx, const PHLWINDOW& w, const PHLMONITOR& mon, const Vector2D& capturePos, const CRegion& clip, const F& paint) {
             const auto& fx = w->effects();
             if (!fx.transformers())
                 return false;
+            const auto res = mon->resources();
+            if (res.expired())
+                return false;
             // the box Hyprland bends: the window with its decorations, as renderWindow has it
-            const auto  where   = w->presentation().renderPresentation();
-            const CBox  current = w->getFullWindowBoundingBox().translate(where.workspaceOffset + where.floatingOffset - mon->m_position);
-            const auto  plan    = fx.transformers()->plan(current, fx.transformedExtents(current));
-            const CBox  canvas  = Render::pixelBoxForLogical(plan.sourceBox.copy().expand(1.0 / mon->m_scale), mon->m_scale);
+            const auto where   = w->presentation().renderPresentation();
+            const CBox current = w->getFullWindowBoundingBox().translate(where.workspaceOffset + where.floatingOffset - mon->m_position);
+            const auto plan    = fx.transformers()->plan(current, fx.transformedExtents(current));
+            const CBox canvas  = Render::pixelBoxForLogical(plan.sourceBox.copy().expand(1.0 / mon->m_scale), mon->m_scale);
             if (plan.stages.empty() || canvas.empty() || canvas.w > 16384 || canvas.h > 16384)
                 return false;
-            if (!g_bentSource)
-                g_bentSource = g_pHyprRenderer->createFB("noshare-cover bent");
-            if (!g_bentSource || !g_bentSource->alloc(int(canvas.w), int(canvas.h)))
+            auto targetDesc = ctx.m_data.currentFB ? ctx.m_data.currentFB->imageDescription() : NColorManagement::PImageDescription{};
+            if (targetDesc.expired())
+                targetDesc = mon->m_imageDescription;
+            auto bentSource = res->getUnusedWorkBuffer(DRM_FORMAT_ARGB8888, targetDesc, canvas.size());
+            if (!bentSource || bentSource->m_size != canvas.size())
                 return false;
-            if (const auto target = ctx.m_data.currentFB)
-                g_bentSource->setImageDescription(target->imageDescription());
 
             Render::SWindowTransformBuffer bent;
             {
@@ -521,7 +525,7 @@ namespace nsc {
                 // what paint adds is in the buffer's pixels, not the capture's
                 const Hyprutils::Utils::CScopeGuard restorePainted{[&, painted = g_painted] { g_painted = painted; }};
                 const auto                          state = ctx.saveDrawState();
-                const auto                          bound = g_pHyprRenderer->bindTempFB(ctx, g_bentSource);
+                const auto                          bound = g_pHyprRenderer->bindTempFB(ctx, bentSource);
                 const CRegion                       all{CBox{{}, canvas.size()}};
                 ctx.m_data.renderModif        = {};
                 ctx.m_data.useNearestNeighbor = false;
@@ -531,7 +535,7 @@ namespace nsc {
                 g_pHyprRenderer->setViewport(0, 0, canvas.w, canvas.h);
                 g_pHyprRenderer->draw(ctx, CClearPassElement::SClearData{{0.F, 0.F, 0.F, 0.F}}, all);
                 paint(canvas);
-                bent = fx.transformers()->transform(ctx, {.framebuffer = g_bentSource, .box = canvas}, plan,
+                bent = fx.transformers()->transform(ctx, {.framebuffer = bentSource, .box = canvas}, plan,
                                                     Render::SWindowTransformContext{
                                                         .currentBox = current,
                                                         .inputBox   = plan.sourceBox,
@@ -547,6 +551,26 @@ namespace nsc {
             return true;
         }
 
+        // Capture pixel extents -> global logical box clamped to full, so pumpTick damages only
+        // the visible portion of a partially occluded or region-clipped cover.
+        CBox visibleDamageBox(const PHLMONITOR& mon, const Vector2D& capturePos, const CRegion& clip, const CBox& full) {
+            CRegion tmp = clip;
+            CBox    ext = tmp.getExtents();
+            if (ext.empty())
+                return {};
+            ext.translate(capturePos);
+            if (const auto z = zoomBox(mon); z && z->w > 0 && z->h > 0 && mon->m_transformedSize.x > 0 && mon->m_transformedSize.y > 0) {
+                const double ix = mon->m_transformedSize.x / z->w;
+                const double iy = mon->m_transformedSize.y / z->h;
+                ext             = CBox{(ext.x - z->x) * ix, (ext.y - z->y) * iy, ext.w * ix, ext.h * iy};
+            }
+            if (mon->m_scale > 0)
+                ext.scale(1.0 / mon->m_scale);
+            ext.translate(mon->m_position);
+            ext.expand(1.0);
+            return full.intersection(ext);
+        }
+
     } // namespace
 
     // Everything drawn over Hyprland's image in this capture frame (capture pixels): covers,
@@ -557,7 +581,7 @@ namespace nsc {
     // box): its media, its own picture blurred or pixelated, or black when there is nothing
     // to show. what: the surface, for the trace.
     // Returns the core's id of the media it shows or waits for (0: none), for the pump.
-    uint64_t paintCover(Render::CRenderContext& ctx, const SP<Render::ITexture>& image, const std::string& what, const SRuleValues& rules, const CBox& box, const Vector2D& capturePos,
+    uint64_t paintCover(Render::CRenderContext& ctx, const SP<Render::ITexture>& image, std::string_view what, const SRuleValues& rules, const CBox& box, const Vector2D& capturePos,
                         int round, float roundingPower, const CRegion& clip) {
         const auto    kind  = coverKind(rules);
         const CRegion area  = clip.empty() ? CRegion{box} : clip;
@@ -569,19 +593,20 @@ namespace nsc {
                 const bool ready = nsc_resolve(&req, &f);
                 cover            = f.cover_id; // also while it is still being opened
                 if (const auto tex = ready ? textureFor(f) : nullptr) {
-                    NSC_TRACE("%s: cover %ux%u at %.0f,%.0f %.0fx%.0f\n", what.c_str(), f.width, f.height, box.x, box.y, box.w, box.h);
+                    NSC_TRACE("%.*s: cover %ux%u at %.0f,%.0f %.0fx%.0f\n", int(what.size()), what.data(), f.width, f.height, box.x, box.y, box.w, box.h);
                     // black first: a picture with transparent pixels would show the window through them
                     drawBlack(ctx, box, round, roundingPower, area);
                     g_pHyprRenderer->draw(ctx, CTexPassElement::SRenderData{.tex = tex, .box = box, .round = round, .roundingPower = roundingPower}, area);
                     return cover;
                 }
-                NSC_TRACE("%s: no cover frame yet\n", what.c_str());
+                NSC_TRACE("%.*s: no cover frame yet\n", int(what.size()), what.data());
                 break;
             }
             case SCoverKind::BLUR:
             case SCoverKind::PIXELATE:
                 if (drawEffect(ctx, image, kind, box, capturePos, round, roundingPower, area)) {
-                    NSC_TRACE("%s: %s %d at %.0f,%.0f %.0fx%.0f\n", what.c_str(), kind.kind == SCoverKind::BLUR ? "blur" : "pixelate", kind.amount, box.x, box.y, box.w, box.h);
+                    NSC_TRACE("%.*s: %s %d at %.0f,%.0f %.0fx%.0f\n", int(what.size()), what.data(), kind.kind == SCoverKind::BLUR ? "blur" : "pixelate", kind.amount, box.x, box.y,
+                              box.w, box.h);
                     g_painted.add(area);
                     return 0;
                 }
@@ -668,14 +693,20 @@ namespace nsc {
             return;
         }
 
+        const auto capturePos  = frame->m_session->m_captureBox.pos();
+        const auto captureSize = ctx.m_data.currentFB ? ctx.m_data.currentFB->m_size : ctx.m_data.fbSize;
+        const CBox captureRect = captureSize.x >= 1 && captureSize.y >= 1 ? CBox{{}, captureSize} : CBox{};
+        const auto now         = std::chrono::steady_clock::now();
+
         pushSettings();
         nsc_begin_frame();
+        nsc_set_wait_first(frame->m_isFirst);
         // the session is owned by the manager: its weak pointer is only read (see captureClient)
         g_fxStream = reinterpret_cast<uintptr_t>(frame->m_session.get());
         {
             auto& s = g_fx[mon->m_id].streams[g_fxStream];
             ++s.frames;
-            s.seen = g_frameCount;
+            s.seenAt = now;
         }
         // Rebuild this session's covers on this monitor (see SAnimBox), drop those of sessions
         // that don't capture it any more, leave the rest alone: a screenshot from a show_to
@@ -686,9 +717,6 @@ namespace nsc {
                 asked.insert(a.cover);
         std::erase_if(g_animBoxes, [&](const SAnimBox& a) { return a.mon.expired() || (a.mon.lock() == mon && (a.owner == g_fxStream || !capturedBy(mon, a.owner))); });
         NSC_TRACE("frame: monitor %s\n", mon->m_name.c_str());
-
-        const auto capturePos = frame->m_session->m_captureBox.pos();
-        const auto now        = std::chrono::steady_clock::now();
 
         // What is covered here, for the closing covers (trackClosed) and the hold. Kept for
         // left out surfaces too: their fade-out on close and the hold.
@@ -745,7 +773,7 @@ namespace nsc {
         };
         std::unordered_map<uintptr_t, SLayerCover> layerCovers;
         for (const auto& l : Desktop::layerState()->layers()) {
-            if (!l || !l->m_ruleApplicator || !l->m_ruleApplicator->noScreenShare().valueOrDefault() || !viewVisible(l) || l->m_monitor.lock() != mon)
+            if (!l || !l->m_ruleApplicator || !l->m_ruleApplicator->noScreenShare().valueOrDefault() || !viewVisible(l) || l->m_monitor.lock() != mon || l->isHiddenByFullscreen(mon))
                 continue;
             const auto pos  = l->position(Desktop::View::IGeometric::GEOMETRIC_CURRENT);
             const auto size = l->size(Desktop::View::IGeometric::GEOMETRIC_CURRENT);
@@ -793,6 +821,10 @@ namespace nsc {
         };
         const auto visibleRegion = [&](size_t i) {
             CRegion region{visible[i].geo.area};
+            if (!captureRect.empty())
+                region.intersect(0.0, 0.0, captureSize.x, captureSize.y);
+            if (region.empty())
+                return region;
             // Only opaque windows hide what is below them. Under a translucent one the
             // hidden window would show through, so the cover goes there too and the
             // translucent window is drawn again on top of it (see below).
@@ -830,14 +862,14 @@ namespace nsc {
 
             const CRegion clip = visibleRegion(i);
             if (clip.empty()) {
-                NSC_TRACE("window %s: fully under other windows\n", windowClass(w).c_str());
+                NSC_TRACE("window %s: fully under other windows or off capture\n", windowClass(w).c_str());
             }
             if (!w->backend().isX11())
-                paintPopupBoxes(ctx, w, pos - windowClientGeometryPos(w), mon, capturePos, image, coverKind(rules));
+                paintPopupBoxes(ctx, w, pos - windowClientGeometryPos(w), mon, capturePos, captureRect, image, coverKind(rules));
             if (clip.empty())
                 continue;
-            const auto what  = "window " + windowClass(w);
-            uint64_t   cover = 0;
+            const std::string what  = g_trace ? "window " + windowClass(w) : std::string{};
+            uint64_t          cover = 0;
             // A cover bends with its window: it is painted in a buffer where the window stands
             // and takes the window's way from there. Blur and pixelate are made of the image,
             // which has the window bent already: they go straight over where it is.
@@ -851,9 +883,14 @@ namespace nsc {
                 cover = paintCover(ctx, image, what, rules, geo.area, capturePos, 0, 2.F, clip);
             else if (!bent)
                 cover = paintCover(ctx, image, what, rules, box, capturePos, round, roundingPower, clip);
-            // media has the monitor repainted for its new frames (see pumpTick)
-            if (cover)
-                g_animBoxes.push_back({mon, CBox{pos.x, pos.y, size.x, size.y}, cover, g_fxStream});
+            // media has the monitor repainted for its new frames (see pumpTick), only over its
+            // visible portion so opaque windows on top aren't needlessly re-composited
+            if (cover) {
+                const CBox full{pos.x, pos.y, size.x, size.y};
+                const CBox dmg = geo.bent ? full : visibleDamageBox(mon, capturePos, clip, full);
+                if (!dmg.empty())
+                    g_animBoxes.push_back({mon, dmg, cover, g_fxStream});
+            }
             drawn.emplace_back(i, clip);
         }
 
@@ -913,20 +950,23 @@ namespace nsc {
         for (const auto& [i, clip] : drawn)
             coverArea.add(clip);
         std::vector<PHLLS> popupsOf;
-        const auto         coverLayer = [&](SLayerCover& c) {
+        const auto coverLayer = [&](SLayerCover& c) {
             c.done = true;
             if (left && transparentCover(c.rules))
                 return;
             popupsOf.push_back(c.l);
-            const auto pos = c.l->position(Desktop::View::IGeometric::GEOMETRIC_CURRENT);
-            if (const auto cover = paintCover(ctx, image, "layer " + c.l->m_namespace, c.rules, c.box, capturePos, 0, 2.F))
+            if (!captureRect.empty() && !c.box.overlaps(captureRect))
+                return;
+            const auto        pos  = c.l->position(Desktop::View::IGeometric::GEOMETRIC_CURRENT);
+            const std::string what = g_trace ? "layer " + c.l->m_namespace : std::string{};
+            if (const auto cover = paintCover(ctx, image, what, c.rules, c.box, capturePos, 0, 2.F))
                 g_animBoxes.push_back({mon, CBox{pos, c.l->size(Desktop::View::IGeometric::GEOMETRIC_CURRENT)}, cover, g_fxStream});
             coverArea.add(c.box);
         };
         for (uint32_t level = 0; level < mon->m_layerSurfaceLayers.size(); ++level) {
             for (const auto& ref : mon->m_layerSurfaceLayers[level]) {
                 const auto l = ref.lock();
-                if (!l || !l->m_ruleApplicator || !viewVisible(l) || l->m_monitor.lock() != mon)
+                if (!l || !l->m_ruleApplicator || !viewVisible(l) || l->m_monitor.lock() != mon || l->isHiddenByFullscreen(mon))
                     continue;
                 const auto pos = l->position(Desktop::View::IGeometric::GEOMETRIC_CURRENT);
                 if (const auto it = layerCovers.find(reinterpret_cast<uintptr_t>(l.get())); it != layerCovers.end()) {
@@ -946,6 +986,8 @@ namespace nsc {
             for (const auto& c : closing) {
                 if (!c.isLayer || c.stack != int(level))
                     continue;
+                if (!captureRect.empty() && !c.box.overlaps(captureRect))
+                    continue;
                 paintCover(ctx, image, "closing layer", c.rules, c.box, capturePos, c.round, c.roundingPower);
                 coverArea.add(c.box);
             }
@@ -955,25 +997,50 @@ namespace nsc {
             if (!c.done)
                 coverLayer(c);
         for (const auto& l : popupsOf)
-            paintPopupBoxes(ctx, l, l->position(Desktop::View::IGeometric::GEOMETRIC_CURRENT) - l->m_geometry.pos(), mon, capturePos, image,
+            paintPopupBoxes(ctx, l, l->position(Desktop::View::IGeometric::GEOMETRIC_CURRENT) - l->m_geometry.pos(), mon, capturePos, captureRect, image,
                             coverKind(layerCovers.at(reinterpret_cast<uintptr_t>(l.get())).rules));
 
-        paintExtraRects(ctx, mon, capturePos, revealed);
+        paintExtraRects(ctx, mon, capturePos, captureRect, revealed);
         nsc_end_frame();
         // a cover the pump hasn't asked about yet: soon, it may be a video still loading
         const bool fresh = std::ranges::any_of(g_animBoxes, [&](const SAnimBox& a) { return !asked.contains(a.cover) && a.mon.lock() == mon; });
         // a hold to end (see holdUnhidden), which may have started with nothing captured
         const bool holding = std::ranges::any_of(g_hidden, [](const auto& kv) { return kv.second.since.has_value(); });
-        if (!g_animBoxes.empty() || !g_closing.empty() || holding)
-            startPump(fresh);
-        pruneTextures();
+        syncPumpAfterFrame(mon, fresh, holding);
+        armIdleGc(true);
+        pruneTextures(now);
         drainNotifications();
     }
 
-    void releasePaint() {
-        g_bentSource.reset();
+    void pruneTexturesNow() {
+        const auto now = std::chrono::steady_clock::now();
+        g_lastPrune    = now;
+        std::erase_if(g_textures, [](const auto& kv) { return !nsc_cover_alive(kv.first); });
+        for (auto& [id, fx] : g_fx) {
+            std::erase_if(fx.buffers, [&](const auto& kv) { return now - kv.second.usedAt >= PRUNE_EVERY; });
+            std::erase_if(fx.streams, [&](const auto& kv) { return now - kv.second.seenAt >= PRUNE_EVERY; });
+        }
+        std::erase_if(g_fx, [](const auto& kv) { return kv.second.buffers.empty() && kv.second.streams.empty(); });
+    }
+
+    bool hasCachedPaintResources() {
+        return !g_textures.empty() || !g_fx.empty();
+    }
+
+    void onCaptureIdle() {
         g_fx.clear();
         g_textures.clear();
+        g_lastPrune = {};
+    }
+
+    void onMonitorRemovedPaint(MONITORID id) {
+        g_fx.erase(id);
+    }
+
+    void releasePaint() {
+        g_fx.clear();
+        g_textures.clear();
+        g_lastPrune = {};
     }
 
 } // namespace nsc

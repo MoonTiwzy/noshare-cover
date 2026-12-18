@@ -13,6 +13,7 @@
 //! the loop is waited for, up to just short of the pipeline's own guard, and the reason
 //! goes to the NOSHARE_COVER_DEBUG trace.
 
+use std::collections::VecDeque;
 use std::ffi::{CStr, c_char, c_int, c_long, c_uint, c_void};
 use std::io::Write;
 use std::path::PathBuf;
@@ -27,6 +28,7 @@ use crate::media::video::pipeline::{Codec, DecodedFrame, Decoder, Packet, PipeRe
 use crate::media::video::yuv::{Chroma, ChromaPlanes, Converter, Matrix, Plane, YuvImage};
 
 const CANDIDATES: &[&str] = &[
+    "libvpx.so.12",
     "libvpx.so.11",
     "libvpx.so.10",
     "libvpx.so.9",
@@ -185,6 +187,11 @@ fn open_lib() -> Result<Library, String> {
 
 impl VpxDecoder {
     pub fn new(codec: &Codec) -> PipeResult<Self> {
+        let threads = std::thread::available_parallelism().map_or(2, |n| n.get().clamp(1, 4));
+        Self::with_threads(codec, threads)
+    }
+
+    pub fn with_threads(codec: &Codec, threads: usize) -> PipeResult<Self> {
         let vp9 = match codec {
             Codec::Vp8 => false,
             Codec::Vp9 => true,
@@ -241,8 +248,7 @@ impl VpxDecoder {
             priv_: null_mut(),
         });
         let cfg = VpxDecCfg {
-            threads: std::thread::available_parallelism()
-                .map_or(2, |n| n.get().clamp(1, 4) as c_uint),
+            threads: threads.clamp(1, 4) as c_uint,
             w: 0,
             h: 0,
         };
@@ -301,14 +307,10 @@ impl VpxDecoder {
     }
 
     /// Whatever libvpx still holds (NULL data = end of stream).
-    fn drain_end(&mut self) -> Vec<DecodedFrame> {
-        let mut out = Vec::new();
+    fn drain_end_push(&mut self, push: impl FnMut(DecodedFrame)) -> bool {
         // SAFETY: this is how vpx_decoder.h documents flush.
         let r = unsafe { (self.api.decode)(&raw mut *self.ctx, null(), 0, null_mut(), 0) };
-        if r == 0 {
-            self.drain(&mut out);
-        }
-        out
+        if r == 0 { self.drain_push(push) } else { false }
     }
 
     /// Whether a refused packet was a keyframe. The container says so, unless libvpx reads
@@ -345,16 +347,61 @@ impl VpxDecoder {
         format!("{what} ({detail})")
     }
 
-    fn drain(&mut self, out: &mut Vec<DecodedFrame>) {
+    fn drain_push(&mut self, mut push: impl FnMut(DecodedFrame)) -> bool {
         let mut iter: *const c_void = null();
+        let mut any = false;
         loop {
             // SAFETY: the context is initialized; the image lives until the next decode.
             let img = unsafe { (self.api.get_frame)(&raw mut *self.ctx, &raw mut iter) };
             let Some(img) = (unsafe { img.as_ref() }) else {
                 break;
             };
-            out.extend(convert(&mut self.conv, img));
+            if let Some(f) = convert(&mut self.conv, img) {
+                any = true;
+                push(f);
+            }
         }
+        any
+    }
+
+    fn decode_push(&mut self, packet: &Packet, push: impl FnMut(DecodedFrame)) -> PipeResult<()> {
+        // libvpx takes an empty buffer for a broken call, and there is nothing to decode
+        if packet.data.is_empty() {
+            return Ok(());
+        }
+        let Ok(len) = c_uint::try_from(packet.data.len()) else {
+            return Ok(());
+        };
+        // pts in microseconds stored in the pointer itself: libvpx never dereferences it
+        let tag = usize::try_from(packet.pts.as_micros()).unwrap_or(usize::MAX) as *mut c_void;
+        // SAFETY: the packet outlives the call; deadline 0 = best quality.
+        let r = unsafe { (self.api.decode)(&raw mut *self.ctx, packet.data.as_ptr(), len, tag, 0) };
+        if r == 0 {
+            let any = self.drain_push(push);
+            self.refusals.note(false, false, any);
+            return Ok(());
+        }
+        // skip a broken frame: the next keyframe fixes everything
+        let why = self.error(r);
+        let keyframe = self.keyframe(packet, len);
+        if keyframe || self.refusals.run() == 0 {
+            self.why = why;
+        }
+        self.refusals.note(true, keyframe, false);
+        // once the pass has shown pictures the video decodes: a later keyframe or the loop
+        // picks it up again, unless the run reaches the pipeline's own guard
+        let undecodable = if self.refusals.shown() {
+            if self.refusals.run() == 1 {
+                self.trace_refusal();
+            }
+            self.refusals.run() >= MAX_REFUSED_PLAYED
+        } else {
+            self.refusals.keyframes() >= MAX_REFUSED_KEYFRAMES || self.refusals.run() >= MAX_REFUSED
+        };
+        if undecodable {
+            return Err(format!("libvpx can't decode this video: {}", self.why));
+        }
+        Ok(())
     }
 }
 
@@ -433,48 +480,18 @@ impl Decoder for VpxDecoder {
 
     fn decode(&mut self, packet: &Packet) -> PipeResult<Vec<DecodedFrame>> {
         let mut out = Vec::new();
-        // libvpx takes an empty buffer for a broken call, and there is nothing to decode
-        if packet.data.is_empty() {
-            return Ok(out);
-        }
-        let Ok(len) = c_uint::try_from(packet.data.len()) else {
-            return Ok(out);
-        };
-        // pts in microseconds stored in the pointer itself: libvpx never dereferences it
-        let tag = usize::try_from(packet.pts.as_micros()).unwrap_or(usize::MAX) as *mut c_void;
-        // SAFETY: the packet outlives the call; deadline 0 = best quality.
-        let r = unsafe { (self.api.decode)(&raw mut *self.ctx, packet.data.as_ptr(), len, tag, 0) };
-        if r == 0 {
-            self.drain(&mut out);
-            self.refusals.note(false, false, !out.is_empty());
-            return Ok(out);
-        }
-        // skip a broken frame: the next keyframe fixes everything
-        let why = self.error(r);
-        let keyframe = self.keyframe(packet, len);
-        if keyframe || self.refusals.run() == 0 {
-            self.why = why;
-        }
-        self.refusals.note(true, keyframe, false);
-        // once the pass has shown pictures the video decodes: a later keyframe or the loop
-        // picks it up again, unless the run reaches the pipeline's own guard
-        let undecodable = if self.refusals.shown() {
-            if self.refusals.run() == 1 {
-                self.trace_refusal();
-            }
-            self.refusals.run() >= MAX_REFUSED_PLAYED
-        } else {
-            self.refusals.keyframes() >= MAX_REFUSED_KEYFRAMES || self.refusals.run() >= MAX_REFUSED
-        };
-        if undecodable {
-            return Err(format!("libvpx can't decode this video: {}", self.why));
-        }
+        self.decode_push(packet, |f| out.push(f))?;
         Ok(out)
     }
 
+    fn decode_into(&mut self, packet: &Packet, out: &mut VecDeque<DecodedFrame>) -> PipeResult<()> {
+        self.decode_push(packet, |f| out.push_back(f))
+    }
+
     fn flush(&mut self) -> PipeResult<Vec<DecodedFrame>> {
-        let out = self.drain_end();
-        self.refusals.flushed(!out.is_empty());
+        let mut out = Vec::new();
+        let any = self.drain_end_push(|f| out.push(f));
+        self.refusals.flushed(any);
         // without a loop no other keyframe comes, and a loop would refuse it all again
         if self.refusals.blank_pass() {
             return Err(format!("libvpx can't decode this video: {}", self.why));
@@ -482,9 +499,18 @@ impl Decoder for VpxDecoder {
         Ok(out)
     }
 
+    fn flush_into(&mut self, out: &mut VecDeque<DecodedFrame>) -> PipeResult<()> {
+        let any = self.drain_end_push(|f| out.push_back(f));
+        self.refusals.flushed(any);
+        if self.refusals.blank_pass() {
+            return Err(format!("libvpx can't decode this video: {}", self.why));
+        }
+        Ok(())
+    }
+
     fn reset(&mut self) {
         // VP8/VP9 start with a keyframe, which resets all references.
-        let _ = self.drain_end();
+        self.drain_end_push(|_| {});
         self.refusals.reset();
     }
 

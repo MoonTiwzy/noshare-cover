@@ -10,6 +10,7 @@
 //! Nothing is linked: without the NVIDIA driver `new()` returns an error and
 //! backend.rs falls back to VA-API or CPU.
 
+use std::collections::VecDeque;
 use std::ffi::{CStr, c_char, c_int, c_longlong, c_short, c_uint, c_ulong, c_void};
 use std::path::Path;
 use std::ptr::{null, null_mut};
@@ -419,9 +420,7 @@ fn pci_address(s: &str) -> Option<(u32, u8, u8, u8)> {
 
 /// Whether the render node (or a link to it) belongs to an NVIDIA device (vendor 0x10de).
 pub fn node_is_nvidia(node: &Path) -> bool {
-    crate::gpu::device_of_node(node)
-        .and_then(|dev| std::fs::read_to_string(dev.join("vendor")).ok())
-        .is_some_and(|v| v.trim().eq_ignore_ascii_case("0x10de"))
+    crate::gpu::node_is_nvidia(node)
 }
 
 /// The size frames come out at: the display area with each side rounded up to even. The
@@ -435,10 +434,10 @@ fn target_size(area: &Rect32) -> (u32, u32) {
     )
 }
 
-/// Decode surfaces for a stream: the parser's minimum, plus two so a frame being copied
-/// out doesn't hold up the decoder.
+/// Decode surfaces for a stream: the parser's minimum, plus one so a frame being copied
+/// out synchronously doesn't hold up the decoder.
 fn surfaces_for(f: &VideoFormat) -> c_int {
-    c_int::from(f.min_num_decode_surfaces.max(1)) + 2
+    c_int::from(f.min_num_decode_surfaces.max(1)) + 1
 }
 
 /// The decoder made for `old` with `surfaces` goes on with `new` when nothing it was made
@@ -561,12 +560,13 @@ impl NvdecDecoder {
         }
     }
 
-    fn feed(
+    fn feed_into(
         &mut self,
         data: &[u8],
         flags: c_ulong,
         pts: Duration,
-    ) -> PipeResult<Vec<DecodedFrame>> {
+        out: &mut impl Extend<DecodedFrame>,
+    ) -> PipeResult<()> {
         // reset() couldn't make a new parser: its error says why, and there is nothing to
         // parse with
         if self.parser.is_null() {
@@ -593,10 +593,12 @@ impl NvdecDecoder {
             })
         });
         if let Some(e) = self.state.error.take() {
+            self.state.ready.clear();
             return Err(e);
         }
         r?;
-        Ok(std::mem::take(&mut self.state.ready))
+        out.extend(self.state.ready.drain(..));
+        Ok(())
     }
 }
 
@@ -726,7 +728,7 @@ impl State {
             },
             target_width: c_ulong::from(w),
             target_height: c_ulong::from(h),
-            num_output_surfaces: 2,
+            num_output_surfaces: 1,
             vid_lock: self.lock,
             target_rect: Rect16::default(),
             enable_histogram: 0,
@@ -928,18 +930,34 @@ impl Decoder for NvdecDecoder {
     }
 
     fn decode(&mut self, packet: &Packet) -> PipeResult<Vec<DecodedFrame>> {
-        if packet.data.is_empty() {
-            return Ok(Vec::new());
+        let mut out = Vec::new();
+        if !packet.data.is_empty() {
+            self.feed_into(&packet.data, PKT_TIMESTAMP, packet.pts, &mut out)?;
         }
-        self.feed(&packet.data, PKT_TIMESTAMP, packet.pts)
+        Ok(out)
+    }
+
+    fn decode_into(&mut self, packet: &Packet, out: &mut VecDeque<DecodedFrame>) -> PipeResult<()> {
+        if packet.data.is_empty() {
+            return Ok(());
+        }
+        self.feed_into(&packet.data, PKT_TIMESTAMP, packet.pts, out)
     }
 
     fn flush(&mut self) -> PipeResult<Vec<DecodedFrame>> {
-        let out = self.feed(&[], PKT_ENDOFSTREAM, Duration::ZERO);
+        let mut out = Vec::new();
+        let res = self.feed_into(&[], PKT_ENDOFSTREAM, Duration::ZERO, &mut out);
         // after end of stream the parser accepts no new data, so we need a fresh one
         self.drop_parser();
         self.new_parser()?;
-        out
+        res.map(|()| out)
+    }
+
+    fn flush_into(&mut self, out: &mut VecDeque<DecodedFrame>) -> PipeResult<()> {
+        let res = self.feed_into(&[], PKT_ENDOFSTREAM, Duration::ZERO, out);
+        self.drop_parser();
+        self.new_parser()?;
+        res
     }
 
     fn reset(&mut self) {
@@ -1087,7 +1105,7 @@ mod tests {
     fn a_new_sequence_keeps_the_decoder_only_when_it_still_fits() {
         let old = format();
         let made = surfaces_for(&old);
-        assert_eq!(made, 7);
+        assert_eq!(made, 6);
         // the same stream again (a loop: a fresh parser asks with a single surface)
         assert_eq!(reuse(&old, made, &old), Some(made));
         // only the colour description changed

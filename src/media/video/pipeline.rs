@@ -23,7 +23,7 @@ pub struct VideoInfo {
     pub codec: Codec,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct Packet {
     pub pts: Duration,
     pub keyframe: bool,
@@ -42,6 +42,19 @@ pub trait Demuxer: Send {
     fn info(&self) -> &VideoInfo;
     /// `None` means end of file.
     fn next_packet(&mut self) -> PipeResult<Option<Packet>>;
+    /// Same as [`next_packet`](Self::next_packet), reusing `pkt`'s buffer capacity.
+    /// Returns `false` on end of file.
+    fn next_packet_into(&mut self, pkt: &mut Packet) -> PipeResult<bool> {
+        match self.next_packet()? {
+            Some(p) => {
+                *pkt = p;
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+    /// Nobody is watching: release scratch buffers kept between packets.
+    fn idle(&mut self) {}
     /// Rewind to the start (for looping).
     fn rewind(&mut self) -> PipeResult<()>;
     /// Where the video's frames read since the last rewind end by the durations the
@@ -63,8 +76,23 @@ pub trait Decoder: Send {
     fn name(&self) -> &'static str;
     /// Feed a packet and collect ready frames (zero or more).
     fn decode(&mut self, packet: &Packet) -> PipeResult<Vec<DecodedFrame>>;
+    /// Same as [`decode`](Self::decode), appending directly into `out` without allocating
+    /// a temporary `Vec` per packet.
+    fn decode_into(
+        &mut self,
+        packet: &Packet,
+        out: &mut std::collections::VecDeque<DecodedFrame>,
+    ) -> PipeResult<()> {
+        out.extend(self.decode(packet)?);
+        Ok(())
+    }
     /// End of stream: return everything still buffered.
     fn flush(&mut self) -> PipeResult<Vec<DecodedFrame>>;
+    /// Same as [`flush`](Self::flush), appending directly into `out`.
+    fn flush_into(&mut self, out: &mut std::collections::VecDeque<DecodedFrame>) -> PipeResult<()> {
+        out.extend(self.flush()?);
+        Ok(())
+    }
     /// Reset state after a seek.
     fn reset(&mut self);
     /// The size the frames are drawn at, in pixels (0 = unknown). A decoder that hands
@@ -80,6 +108,7 @@ pub trait Decoder: Send {
 pub struct Pipeline {
     demux: Box<dyn Demuxer>,
     decoder: Box<dyn Decoder>,
+    packet: Packet,
     ready: std::collections::VecDeque<DecodedFrame>,
     flushed: bool,
     looped: bool,
@@ -105,8 +134,8 @@ pub struct Pipeline {
     target: (u32, u32),
 }
 
-/// Opens another decoder for the codec.
-pub type Spare = fn(&Codec) -> PipeResult<Box<dyn Decoder>>;
+/// Opens another decoder for the stream.
+pub type Spare = fn(&VideoInfo) -> PipeResult<Box<dyn Decoder>>;
 
 /// A pass as long as nothing: one frame, no duration in the container.
 const SHORTEST_PASS: Duration = Duration::from_millis(40);
@@ -122,6 +151,7 @@ impl Pipeline {
         Self {
             demux,
             decoder,
+            packet: Packet::default(),
             ready: Default::default(),
             flushed: false,
             looped,
@@ -154,8 +184,8 @@ impl Pipeline {
             Some(s) if !self.produced => s,
             _ => return Err(reason),
         };
-        let codec = self.demux.info().codec.clone();
-        self.decoder = spare(&codec).map_err(|e| format!("{reason}; CPU: {e}"))?;
+        let info = self.demux.info().clone();
+        self.decoder = spare(&info).map_err(|e| format!("{reason}; CPU: {e}"))?;
         self.decoder.set_target(self.target.0, self.target.1);
         self.demux.rewind()?;
         self.ready.clear();
@@ -190,6 +220,8 @@ impl Pipeline {
     }
 
     pub fn idle(&mut self) {
+        self.packet.data = Vec::new();
+        self.demux.idle();
         self.decoder.idle();
     }
 
@@ -274,24 +306,21 @@ impl Pipeline {
                 self.flushed = false;
                 continue;
             }
-            let packet = match self.demux.next_packet() {
+            let has_packet = match self.demux.next_packet_into(&mut self.packet) {
                 // a file cut short (a recording that crashed) ends where it can't be read
                 // any further, as long as it had something before that
                 Err(e) if self.packets > 0 => {
                     self.cut = Some(e);
-                    None
+                    false
                 }
                 other => other?,
             };
-            match packet {
-                Some(p) => {
-                    self.packets += 1;
-                    self.ready.extend(self.decoder.decode(&p)?);
-                }
-                None => {
-                    self.ready.extend(self.decoder.flush()?);
-                    self.flushed = true;
-                }
+            if has_packet {
+                self.packets += 1;
+                self.decoder.decode_into(&self.packet, &mut self.ready)?;
+            } else {
+                self.decoder.flush_into(&mut self.ready)?;
+                self.flushed = true;
             }
         }
         Err(format!("{} produces no frames", self.decoder.name()))

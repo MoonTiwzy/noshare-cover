@@ -14,6 +14,7 @@
 //! API v1 (`nsc_api_clear_extra_rects` / `nsc_api_add_extra_rect`)
 //! works as before: it's the "legacy" client with black fill.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
 pub const API_VERSION: u32 = 2;
@@ -94,6 +95,19 @@ static CLIENTS: Mutex<Clients> = Mutex::new(Clients {
     list: Vec::new(),
     next_id: LEGACY_CLIENT + 1,
 });
+static HAS_RECTS: AtomicBool = AtomicBool::new(false);
+
+fn refresh_has_rects(c: &Clients) {
+    HAS_RECTS.store(
+        c.list.iter().any(|cl| !cl.rects.is_empty()),
+        Ordering::Release,
+    );
+}
+
+/// Fast lock-free check: whether any client currently holds at least one extra rect.
+pub fn has_any() -> bool {
+    HAS_RECTS.load(Ordering::Acquire)
+}
 
 fn clients() -> MutexGuard<'static, Clients> {
     // a poisoned mutex is harmless here: it only holds data, take it as is
@@ -129,7 +143,10 @@ pub fn register(name: &str) -> u64 {
 }
 
 pub fn unregister(id: u64) {
-    clients().list.retain(|cl| cl.id != id);
+    let mut c = clients();
+    c.list.retain(|cl| cl.id != id);
+    refresh_has_rects(&c);
+    drop(c);
     gone_list().retain(|g| g.client != id);
 }
 
@@ -149,6 +166,7 @@ pub fn set_rects(id: u64, monitor: i64, rects: &[CoverRect]) -> bool {
             .take(room)
             .map(|rect| MonitorRect { monitor, rect }),
     );
+    refresh_has_rects(&c);
     true
 }
 
@@ -158,6 +176,7 @@ pub fn clear_client(id: u64) -> bool {
     match client_mut(&mut c, id) {
         Some(cl) => {
             cl.rects.clear();
+            refresh_has_rects(&c);
             true
         }
         None => false,
@@ -166,6 +185,9 @@ pub fn clear_client(id: u64) -> bool {
 
 /// All rects on a monitor from all clients (a copy, so the lock isn't held while drawing).
 pub fn for_monitor(monitor: i64) -> Vec<CoverRect> {
+    if !has_any() {
+        return Vec::new();
+    }
     clients()
         .list
         .iter()
@@ -173,6 +195,25 @@ pub fn for_monitor(monitor: i64) -> Vec<CoverRect> {
         .filter(|r| r.monitor == monitor)
         .map(|r| r.rect)
         .collect()
+}
+
+/// Visits every rect on `monitor` under the lock without allocating a temporary `Vec`,
+/// passing its index and value to `visit`. Returns the total count on that monitor.
+pub fn visit_monitor(monitor: i64, mut visit: impl FnMut(usize, CoverRect)) -> usize {
+    if !has_any() {
+        return 0;
+    }
+    let c = clients();
+    let mut total = 0;
+    for cl in &c.list {
+        for r in &cl.rects {
+            if r.monitor == monitor {
+                visit(total, r.rect);
+                total += 1;
+            }
+        }
+    }
+    total
 }
 
 /// Tests that touch the global client list (directly, or through `nsc_shutdown`,
@@ -192,6 +233,7 @@ pub fn reset() {
     let mut c = clients();
     c.list.clear();
     c.next_id = LEGACY_CLIENT + 1;
+    refresh_has_rects(&c);
 }
 
 /// For debugging: how many rects each client holds.
@@ -206,7 +248,9 @@ pub fn debug_summary() -> Vec<(String, usize)> {
 // ---------------------------------------------------------------- API v1
 
 pub fn legacy_clear() {
-    legacy(&mut clients()).rects.clear();
+    let mut c = clients();
+    legacy(&mut c).rects.clear();
+    refresh_has_rects(&c);
 }
 
 pub fn legacy_add(monitor: i64, x: f64, y: f64, w: f64, h: f64, rounding: f64) {
@@ -224,6 +268,7 @@ pub fn legacy_add(monitor: i64, x: f64, y: f64, w: f64, h: f64, rounding: f64) {
     let cl = legacy(&mut c);
     if cl.rects.len() < MAX_RECTS_PER_CLIENT {
         cl.rects.push(MonitorRect { monitor, rect });
+        refresh_has_rects(&c);
     }
 }
 
@@ -462,7 +507,9 @@ mod tests {
         assert_eq!(for_monitor(1).len(), MAX_RECTS_PER_CLIENT);
 
         assert_eq!(nsc_api_api_version(), 2);
+        assert!(has_any());
         reset();
+        assert!(!has_any());
         assert!(for_monitor(1).is_empty());
     }
 
