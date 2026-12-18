@@ -8,8 +8,8 @@ license = "GPL-3.0-only"
 publish = false
 
 [workspace]
-# vaapi-helper: a separate .so (VA-API via cros-codecs), embedded into the plugin
-members = [".", "vaapi-helper"]
+# gpu-helper: a separate .so (Vulkan Video + VA-API via cros-codecs), embedded into the plugin
+members = [".", "gpu-helper"]
 default-members = ["."]
 
 [lib]
@@ -18,11 +18,12 @@ default-members = ["."]
 crate-type = ["staticlib", "rlib"]
 
 [features]
-default = ["nvdec", "vaapi", "cpu-av1", "cpu-h264", "cpu-vpx"]
+default = ["vulkan", "nvdec", "vaapi", "cpu-av1", "cpu-h264", "cpu-vpx"]
+# Vulkan Video (NVIDIA, AMD, Intel): zero-CUDA hardware decode via gpu-helper (memfd + dlopen)
+vulkan = ["dep:libloading"]
 # NVIDIA: NVDEC via libcuda/libnvcuvid from the driver (dlopen)
 nvdec = ["dep:libloading"]
-# Intel/AMD (and NVIDIA via nvidia-vaapi-driver): VA-API. The decoder itself lives in
-# vaapi-helper (embedded by the Makefile, loaded from a memfd)
+# Intel/AMD (and NVIDIA via nvidia-vaapi-driver): VA-API via gpu-helper (memfd + dlopen)
 vaapi = ["dep:libloading"]
 # software fallbacks
 cpu-av1 = ["dep:rav1d"]
@@ -57,9 +58,13 @@ strip = "symbols"
 [profile.dev]
 panic = "unwind"
 
-# cros-codecs 0.0.6 pins cros-libva 0.0.12, which doesn't build against
-# libva 2.23+ (new fields in the VP9 encoder). Local copy with a single fix: vendor/cros-libva.
 [patch.crates-io]
+# cros-codecs 0.0.6 fixes: (1) call dpb.remove_unused() after MMCO and before bump_as_needed
+# so H.264 B-pyramid MMCO=1 streams don't fail with DpbIsFull; (2) dynamic Vec for H.265
+# entry_point_offset_minus1 so >2048p WPP slices (>32 rows) don't panic on fixed [u32; 32].
+cros-codecs = { path = "vendor/cros-codecs" }
+# cros-codecs 0.0.6 pins cros-libva 0.0.12, which doesn't build against
+# libva 2.23+ (new fields in the VP9 encoder) and links libva directly; local copy uses dlopen.
 cros-libva = { path = "vendor/cros-libva" }
 # re_mp4 0.4.0 crashes on MP4 files with PNG cover art in metadata (data type 14)
 re_mp4 = { path = "vendor/re_mp4" }

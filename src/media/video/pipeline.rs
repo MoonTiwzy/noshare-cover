@@ -125,17 +125,34 @@ pub struct Pipeline {
     seen_end: Duration,
     /// This pass ended where the file couldn't be read any further, for this reason.
     cut: Option<String>,
-    /// A decoder to go on with if this one turns out not to take the stream (see
-    /// `with_spare`), until the first frame.
-    spare: Option<Spare>,
+    /// Fallback decoders to try in order if this one refuses the stream before producing
+    /// its first frame (see `with_spare` / `with_spares`).
+    spares: std::collections::VecDeque<Spare>,
     /// a frame came out at least once
     produced: bool,
     /// the size the decoder was last told
     target: (u32, u32),
 }
 
-/// Opens another decoder for the stream.
-pub type Spare = fn(&VideoInfo) -> PipeResult<Box<dyn Decoder>>;
+/// Opens another decoder for the stream, paired with a short label for combined errors.
+pub type SpareFn = Box<dyn FnOnce(&VideoInfo) -> PipeResult<Box<dyn Decoder>> + Send>;
+
+pub struct Spare {
+    pub label: &'static str,
+    pub open: SpareFn,
+}
+
+impl Spare {
+    pub fn new(
+        label: &'static str,
+        open: impl FnOnce(&VideoInfo) -> PipeResult<Box<dyn Decoder>> + Send + 'static,
+    ) -> Self {
+        Self {
+            label,
+            open: Box::new(open),
+        }
+    }
+}
 
 /// A pass as long as nothing: one frame, no duration in the container.
 const SHORTEST_PASS: Duration = Duration::from_millis(40);
@@ -163,7 +180,7 @@ impl Pipeline {
             gap: Duration::ZERO,
             seen_end: Duration::ZERO,
             cut: None,
-            spare: None,
+            spares: Default::default(),
             produced: false,
             target: (0, 0),
         }
@@ -172,26 +189,47 @@ impl Pipeline {
     /// A GPU decoder opens for a codec, not for a stream: that this one is 10-bit or
     /// 4:4:4 and the GPU can't do it only shows at the first packets. With a spare
     /// (the CPU decoder, for `backend = auto`) the file is then started over on it.
-    pub fn with_spare(mut self, spare: Spare) -> Self {
-        self.spare = Some(spare);
+    pub fn with_spare(
+        mut self,
+        spare: impl FnOnce(&VideoInfo) -> PipeResult<Box<dyn Decoder>> + Send + 'static,
+    ) -> Self {
+        self.spares.push_back(Spare::new("CPU", spare));
         self
     }
 
-    /// The decoder failed with `reason`: start over on the spare one, if there is one
-    /// and nothing has been shown yet.
-    fn fall_back(&mut self, reason: String) -> PipeResult<()> {
-        let spare = match self.spare.take() {
-            Some(s) if !self.produced => s,
-            _ => return Err(reason),
-        };
+    /// Appends an ordered cascade of fallback decoders tried before the first frame.
+    pub fn with_spares(mut self, spares: impl IntoIterator<Item = Spare>) -> Self {
+        self.spares.extend(spares);
+        self
+    }
+
+    /// The decoder failed with `reason`: start over on the next spare that opens, if any
+    /// remain and nothing has been shown yet.
+    fn fall_back(&mut self, mut reason: String) -> PipeResult<()> {
+        if self.produced || self.spares.is_empty() {
+            return Err(reason);
+        }
         let info = self.demux.info().clone();
-        self.decoder = spare(&info).map_err(|e| format!("{reason}; CPU: {e}"))?;
-        self.decoder.set_target(self.target.0, self.target.1);
-        self.demux.rewind()?;
-        self.ready.clear();
-        self.flushed = false;
-        self.new_pass();
-        Ok(())
+        while let Some(spare) = self.spares.pop_front() {
+            match (spare.open)(&info) {
+                Ok(dec) => {
+                    self.decoder = dec;
+                    self.decoder.set_target(self.target.0, self.target.1);
+                    self.demux.rewind()?;
+                    self.ready.clear();
+                    self.flushed = false;
+                    self.new_pass();
+                    return Ok(());
+                }
+                Err(e) => {
+                    reason.push_str("; ");
+                    reason.push_str(spare.label);
+                    reason.push_str(": ");
+                    reason.push_str(&e);
+                }
+            }
+        }
+        Err(reason)
     }
 
     /// The file is read from its start again.
@@ -755,6 +793,40 @@ mod tests {
         assert_eq!(
             p.next_frame().err().as_deref(),
             Some("10-bit; CPU: no libvpx")
+        );
+    }
+
+    #[test]
+    fn cascades_through_multiple_spares_until_one_decodes() {
+        let demux = || Box::new(FakeDemux::new(3, Duration::from_millis(40)));
+        // First decoder refuses packet 0 -> spare 1 fails to open -> spare 2 opens and
+        // refuses packet 0 -> spare 3 succeeds!
+        let mut p = Pipeline::new(demux(), Box::new(Refuses), false).with_spares([
+            Spare::new("VA-API", |_| Err("no vaapi".into())),
+            Spare::new("NVDEC", |_| Ok(Box::new(Refuses))),
+            Spare::new("CPU", |_| Ok(Box::new(FakeDecoder::default()))),
+        ]);
+        p.set_target(9, 9);
+        match p.next_frame().unwrap() {
+            Next::Frame(f) => {
+                assert_eq!(f.pts, Duration::ZERO);
+                let FrameData::Cpu(cpu) = f.data else {
+                    panic!("pixels expected")
+                };
+                assert_eq!(cpu.pixels[3], 9);
+            }
+            Next::End => panic!("a frame expected"),
+        }
+        assert_eq!(p.decoder_name(), "fake");
+
+        // When every spare fails to open, every reason is reported in order.
+        let mut p = Pipeline::new(demux(), Box::new(Refuses), false).with_spares([
+            Spare::new("VA-API", |_| Err("no libva".into())),
+            Spare::new("CPU", |_| Err("no openh264".into())),
+        ]);
+        assert_eq!(
+            p.next_frame().err().as_deref(),
+            Some("10-bit; VA-API: no libva; CPU: no openh264")
         );
     }
 

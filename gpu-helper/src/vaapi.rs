@@ -1,15 +1,14 @@
-//! VA-API decoder for noshare-cover: a thin C wrapper over the cros-codecs
-//! stateless decoders. The main plugin loads it via dlopen (from a memfd), so
-//! the whole interface is a few `extern "C"` functions and one frame struct.
+//! VA-API decoder backend for noshare-cover-gpu: a thin C wrapper over the
+//! cros-codecs stateless VA-API decoders.
 //!
 //! Frames are decoded into linear NV12 dma-bufs (see Allocator). From there a frame
 //! goes one of two ways:
-//! - copied out of video memory and passed to the callback as NV12 planes, valid only
-//!   for the duration of the callback (the plugin converts them on the CPU);
+//! - copied out of video memory and passed to the callback as NV12 planes (`NSC_KIND_NV12`),
+//!   valid only for the duration of the callback (the plugin converts them on the CPU);
 //! - with `nsc_vaapi_export`: converted to RGB by the GPU's video processor, scaled to
-//!   the size it is shown at, and passed as a dma-buf the compositor imports as a
-//!   texture. Nothing is copied to system memory. The picture stays untouched until
-//!   the plugin gives its token back (`nsc_vaapi_release`).
+//!   the size it is shown at, and passed as a dma-buf (`NSC_KIND_DMABUF`) the compositor
+//!   imports as a texture. Nothing is copied to system memory. The picture stays untouched
+//!   until the plugin gives its token back (`nsc_vaapi_release`).
 //!
 //! cros-codecs 0.0.6 limitation: the VA-API path is 8-bit only (NV12).
 
@@ -17,86 +16,11 @@
 
 use std::ffi::{c_char, c_void};
 
-/// ABI version between the helper and the plugin.
-pub const ABI: u32 = 4;
-
-/// A decoded frame, in one of two forms.
-/// In memory (`y` is not NULL): NV12 planes, valid during the callback.
-/// In video memory (`y` is NULL): one plane of RGB in a dma-buf. `fd` is valid during the
-/// callback (dup it to keep it); the picture is valid until `token` is released.
-#[repr(C)]
-pub struct NscVaFrame {
-    pub width: u32,
-    pub height: u32,
-    pub y: *const u8,
-    pub y_stride: usize,
-    pub uv: *const u8,
-    pub uv_stride: usize,
-    pub pts_ns: u64,
-    pub fd: i32,
-    /// DRM fourcc and modifier of the dma-buf
-    pub drm_format: u32,
-    pub modifier: u64,
-    pub offset: u32,
-    pub pitch: u32,
-    /// The same number for the same memory: frames take turns in a few buffers, and
-    /// what was imported for one of them shows every later frame in it.
-    pub buffer: u64,
-    pub token: u64,
-    /// How the NV12 planes are turned into RGB, as the stream's headers say: the YCbCr
-    /// matrix as an ISO/IEC 23091-4 (H.273) code point, always one of 1 (BT.709), 6 (BT.601)
-    /// or 9 (BT.2020), and whether the samples use the full 0-255 range instead of 16-235.
-    /// A picture in video memory has been converted with them already.
-    pub matrix: u32,
-    pub full_range: bool,
-}
-
-// The plugin has its own copy of this struct (decode/vaapi.rs): the same layout on both sides.
-#[cfg(target_pointer_width = "64")]
-const _: () =
-    assert!(size_of::<NscVaFrame>() == 96 && std::mem::offset_of!(NscVaFrame, full_range) == 92);
-
-pub type FrameCb = unsafe extern "C" fn(user: *mut c_void, frame: *const NscVaFrame);
-
-// Codec IDs; must match decode/vaapi.rs in the main plugin.
-pub const CODEC_H264: u32 = 1;
-pub const CODEC_HEVC: u32 = 2;
-pub const CODEC_VP8: u32 = 3;
-pub const CODEC_VP9: u32 = 4;
-pub const CODEC_AV1: u32 = 5;
-
-#[unsafe(no_mangle)]
-pub extern "C" fn nsc_vaapi_abi() -> u32 {
-    ABI
-}
-
-fn write_err(buf: *mut c_char, len: usize, msg: &str) {
-    if buf.is_null() || len == 0 {
-        return;
-    }
-    let bytes = msg.as_bytes();
-    let n = bytes.len().min(len - 1);
-    // SAFETY: the caller provided a buffer of len bytes.
-    unsafe {
-        std::ptr::copy_nonoverlapping(bytes.as_ptr(), buf.cast::<u8>(), n);
-        *buf.add(n) = 0;
-    }
-}
-
-/// A panic must not cross the C boundary.
-fn guard<T>(fallback: T, f: impl FnOnce() -> T) -> T {
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or(fallback)
-}
-
-/// A caught panic as an error message: cros-codecs panics instead of returning some errors.
-fn panic_error(p: &(dyn std::any::Any + Send)) -> String {
-    let text = p
-        .downcast_ref::<&str>()
-        .copied()
-        .or_else(|| p.downcast_ref::<String>().map(String::as_str))
-        .unwrap_or("unknown");
-    format!("VA-API helper panicked: {text}")
-}
+use crate::{
+    FrameCb, NSC_KIND_DMABUF, NSC_KIND_NV12, NSC_MATRIX_BT601, NSC_MATRIX_BT709, NSC_MATRIX_BT2020,
+    NSC_MATRIX_UNKNOWN, NscGpuFrame, VA_CODEC_AV1, VA_CODEC_H264, VA_CODEC_HEVC, VA_CODEC_VP8,
+    VA_CODEC_VP9, guard, next_buffer_id, panic_error, write_err,
+};
 
 #[cfg(target_os = "linux")]
 mod imp {
@@ -293,9 +217,7 @@ mod imp {
 
     /// A decode target, mapped lazily on the first CPU read (so zero-copy VPP frames never
     /// create CPU VMAs for decode targets). Its memory is uncached for the CPU: it is
-    /// read only with one sequential copy per plane (see Dec::drain). cros-codecs' own
-    /// mapping maps it for every frame and flushes every byte from the cache on unmap (an
-    /// Intel workaround), 30 ms per 640x360 frame.
+    /// read only with one sequential copy per plane (see Dec::drain).
     #[derive(Debug)]
     pub struct Nv12Frame {
         dma: GenericDmaVideoFrame,
@@ -475,6 +397,17 @@ mod imp {
     const MATRIX_BT601: u8 = 6;
     const MATRIX_BT2020: u8 = 9;
 
+    /// Map an H.273 matrix code point resolved by `Colour::matrix_for` to the ABI v5
+    /// `NSC_MATRIX_*` tag.
+    fn h273_to_nsc_matrix(matrix: u8) -> u8 {
+        match matrix {
+            MATRIX_BT601 => NSC_MATRIX_BT601,
+            MATRIX_BT709 => NSC_MATRIX_BT709,
+            MATRIX_BT2020 => NSC_MATRIX_BT2020,
+            _ => NSC_MATRIX_UNKNOWN,
+        }
+    }
+
     /// The colours a stream's headers give its pictures: the YCbCr matrix (an H.273 code
     /// point) and whether the samples use the full 0-255 range.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -540,11 +473,11 @@ mod imp {
     impl Sniffer {
         pub fn new(codec: u32) -> Option<Self> {
             Some(match codec {
-                CODEC_H264 => Self::H264(Default::default()),
-                CODEC_HEVC => Self::H265(Default::default()),
-                CODEC_VP8 => Self::Vp8,
-                CODEC_VP9 => Self::Vp9(Default::default()),
-                CODEC_AV1 => Self::Av1(Box::default()),
+                VA_CODEC_H264 => Self::H264(Default::default()),
+                VA_CODEC_HEVC => Self::H265(Default::default()),
+                VA_CODEC_VP8 => Self::Vp8,
+                VA_CODEC_VP9 => Self::Vp9(Default::default()),
+                VA_CODEC_AV1 => Self::Av1(Box::default()),
                 _ => return None,
             })
         }
@@ -752,13 +685,7 @@ mod imp {
     /// The primaries named on both sides of the video processor for a frame with this
     /// YCbCr `matrix`. Asked for explicit colours, Intel's iHD (VpSetColorStandardExplictly)
     /// and AMD's VPE (si_vpe.c, which Mesa 26.2 still tries before its shader compositor)
-    /// take the matrix from the primaries, not from matrix_coefficients. So a BT.601 frame
-    /// names BT.470 BG, the BT.601 code both of them read (iHD doesn't know SMPTE 170M and
-    /// would drop full range for it), and the rest BT.709. The output names the same: a
-    /// driver that is told two different ones maps one gamut to the other (Mesa's
-    /// compositor does), which the CPU path doesn't. Mesa's compositor before 26.2 uses
-    /// BT.709 for any explicit colours, whatever the primaries: a BT.601 frame still comes
-    /// out with the BT.709 matrix there.
+    /// take the matrix from the primaries, not from matrix_coefficients.
     fn primaries_for(matrix: u8) -> u8 {
         if matrix == MATRIX_BT601 {
             PRIMARIES_BT470BG
@@ -794,13 +721,7 @@ mod imp {
     }
 
     /// Whether a frame with this YCbCr `matrix` (from `Colour::matrix_for`) is given to the
-    /// video processor. A BT.2020 one isn't: iHD and VPE would take the BT.709 matrix from
-    /// its primaries (see `primaries_for`), and Mesa's compositor before 26.2 uses BT.709
-    /// for any explicit colours. So it goes through memory and is converted on the CPU, as
-    /// on any other GPU. The driver can't be told from its vendor string well enough to
-    /// keep the ones that get it right (Mesa 26.2 without a VPE). A BT.601 frame stays with
-    /// the video processor, which reads it from its primaries: that is every video under 720
-    /// lines that names no matrix.
+    /// video processor.
     fn vpp_takes(matrix: u8) -> bool {
         matrix != MATRIX_BT2020
     }
@@ -809,9 +730,7 @@ mod imp {
     const HELD_BACK: &str =
         "a BT.2020 frame is converted on the CPU: most video processors would use BT.709 for it";
 
-    /// Whether frames come in video memory right now, and if not, why: `vpp`, the video
-    /// processor is there; `held_back`, it wasn't given the last frame (see `vpp_takes`);
-    /// `note`, why it is gone.
+    /// Whether frames come in video memory right now, and if not, why.
     fn in_video_memory(vpp: bool, held_back: bool, note: &str) -> (bool, &str) {
         match (vpp, held_back) {
             (true, false) => (true, ""),
@@ -871,7 +790,6 @@ mod imp {
         free: Vec<OutBuf>,
         /// by token: with the plugin until it gives the token back
         held: HashMap<u64, OutBuf>,
-        next_id: u64,
         next_token: u64,
     }
 
@@ -897,7 +815,6 @@ mod imp {
                 target: (0, 0),
                 free: Vec::new(),
                 held: HashMap::new(),
-                next_id: 1,
                 next_token: 1,
             })
         }
@@ -965,18 +882,15 @@ mod imp {
                 })
                 .ok_or("the GPU has no RGB surface for the video processor")?;
             let surface = surfaces.pop().ok_or("no RGB surface")?;
-            let id = self.next_id;
-            self.next_id += 1;
             Ok(OutBuf {
-                id,
+                id: next_buffer_id(),
                 size: self.size,
                 surface,
                 exported: None,
             })
         }
 
-        /// `input` (NV12, `res` of it is the picture, `matrix` and `full_range` as in
-        /// NscVaFrame) drawn into `out`, scaled to its size.
+        /// `input` (NV12, `res` of it is the picture) drawn into `out`, scaled to its size.
         fn draw(
             &self,
             input: va::VASurfaceID,
@@ -996,13 +910,6 @@ mod imp {
             let mut p: ProcPipeline = unsafe { std::mem::zeroed() };
             p.surface = input;
             p.surface_region = &region;
-            // Only the YCbCr matrix and the range are undone, exactly what the plugin's CPU
-            // path does. With a named standard a driver may go further (Mesa also maps the
-            // primaries and the transfer curve of BT.601 to those of the output), and the
-            // same video would look different depending on where it was decoded. So both
-            // sides are spelled out with the same primaries and transfer. (Not every driver
-            // reads the matrix from matrix_coefficients: see primaries_for, and vpp_takes
-            // for the frames kept away from it.)
             let (input, output) = colour_properties(matrix, full_range);
             p.surface_color_standard = COLOR_EXPLICIT;
             p.input_color_properties = input;
@@ -1078,9 +985,9 @@ mod imp {
             &mut self,
             vf: &Frame,
             res: Resolution,
-            pts_ns: u64,
+            pts_us: i64,
             (matrix, full_range): (u8, bool),
-        ) -> Result<Option<NscVaFrame>, String> {
+        ) -> Result<Option<NscGpuFrame>, String> {
             let res = (res.width, res.height);
             if res.0 < MIN_OUT || res.1 < MIN_OUT {
                 return Err("the video is too small for the video processor".into());
@@ -1103,23 +1010,24 @@ mod imp {
             let e = out.exported.as_ref().ok_or("picture not exported")?;
             let token = self.next_token;
             self.next_token += 1;
-            let frame = NscVaFrame {
+            let frame = NscGpuFrame {
+                pts_us,
+                modifier: e.modifier,
+                token,
+                buffer_id: out.id,
+                plane0: std::ptr::null(),
+                plane1: std::ptr::null(),
                 width: size.0,
                 height: size.1,
-                y: std::ptr::null(),
-                y_stride: 0,
-                uv: std::ptr::null(),
-                uv_stride: 0,
-                pts_ns,
-                fd: e.fd.as_raw_fd(),
-                drm_format: e.drm_format,
-                modifier: e.modifier,
-                offset: e.offset,
-                pitch: e.pitch,
-                buffer: out.id,
-                token,
-                matrix: u32::from(matrix),
-                full_range,
+                kind: NSC_KIND_DMABUF,
+                fourcc: e.drm_format,
+                num_planes: 1,
+                fds: [e.fd.as_raw_fd(), -1, -1, -1],
+                offsets: [e.offset, 0, 0, 0],
+                strides: [e.pitch, 0, 0, 0],
+                matrix: h273_to_nsc_matrix(matrix),
+                full_range: u8::from(full_range),
+                _pad: [0; 2],
             };
             self.held.insert(token, out);
             Ok(Some(frame))
@@ -1191,19 +1099,19 @@ mod imp {
         let bm = BlockingMode::Blocking;
         let d = Rc::clone(&display);
         let dec: DynStatelessVideoDecoder<Frame> = match codec {
-            CODEC_H264 => {
+            VA_CODEC_H264 => {
                 StatelessDecoder::<H264, _>::new_vaapi(d, bm).map(|x| x.into_trait_object())
             }
-            CODEC_HEVC => {
+            VA_CODEC_HEVC => {
                 StatelessDecoder::<H265, _>::new_vaapi(d, bm).map(|x| x.into_trait_object())
             }
-            CODEC_VP8 => {
+            VA_CODEC_VP8 => {
                 StatelessDecoder::<Vp8, _>::new_vaapi(d, bm).map(|x| x.into_trait_object())
             }
-            CODEC_VP9 => {
+            VA_CODEC_VP9 => {
                 StatelessDecoder::<Vp9, _>::new_vaapi(d, bm).map(|x| x.into_trait_object())
             }
-            CODEC_AV1 => {
+            VA_CODEC_AV1 => {
                 StatelessDecoder::<Av1, _>::new_vaapi(d, bm).map(|x| x.into_trait_object())
             }
             other => return Err(format!("unknown codec {other}")),
@@ -1218,7 +1126,7 @@ mod imp {
             display,
             y: Vec::new(),
             uv: Vec::new(),
-            reorders: matches!(codec, CODEC_H264 | CODEC_HEVC),
+            reorders: matches!(codec, VA_CODEC_H264 | VA_CODEC_HEVC),
             colour: Colour::default(),
             sniffer: Sniffer::new(codec),
             err: String::new(),
@@ -1226,13 +1134,13 @@ mod imp {
     }
 
     impl Dec {
-        /// Drain decoder events. Returns `true` if anything made progress. packet_pts: the
-        /// packet being decoded (none when flushing).
+        /// Drain decoder events. Returns `true` if anything made progress. `packet_pts`: the
+        /// packet being decoded in microseconds (none when flushing).
         fn drain(
             &mut self,
             cb: FrameCb,
             user: *mut c_void,
-            packet_pts: Option<u64>,
+            packet_pts: Option<i64>,
         ) -> Result<bool, String> {
             let mut progress = false;
             while let Some(ev) = self.dec.next_event() {
@@ -1252,9 +1160,9 @@ mod imp {
                         // AV1 and VP9 show an earlier hidden frame again later (show_existing_frame),
                         // and cros-codecs hands out its handle with the time of the packet it was
                         // decoded in. They don't reorder: a frame is shown at the packet showing it.
-                        let pts_ns = match packet_pts {
+                        let pts_us = match packet_pts {
                             Some(pts) if !self.reorders => pts,
-                            _ => h.timestamp(),
+                            _ => i64::try_from(h.timestamp()).unwrap_or(i64::MAX),
                         };
                         let vf = h.video_frame();
                         // The frame is the coded size, and what is shown must lie inside it:
@@ -1269,7 +1177,7 @@ mod imp {
                         let takes = vpp_takes(colour.0);
                         self.held_back = self.vpp.is_some() && !takes;
                         let vpp = self.vpp.as_mut().filter(|_| takes);
-                        let exported = match vpp.map(|v| v.frame(&vf, res, pts_ns, colour)) {
+                        let exported = match vpp.map(|v| v.frame(&vf, res, pts_us, colour)) {
                             Some(Ok(f)) => f,
                             Some(Err(e)) => {
                                 self.note = e;
@@ -1303,23 +1211,29 @@ mod imp {
                             [pitch[0], pitch[1]],
                             [self.y.len(), self.uv.len()],
                         );
-                        let f = NscVaFrame {
+                        let (Ok(y_stride), Ok(uv_stride)) =
+                            (u32::try_from(pitch[0]), u32::try_from(pitch[1]))
+                        else {
+                            return Err("frame pitch exceeds u32".into());
+                        };
+                        let f = NscGpuFrame {
+                            pts_us,
+                            modifier: 0,
+                            token: 0,
+                            buffer_id: 0,
+                            plane0: self.y.as_ptr(),
+                            plane1: self.uv.as_ptr(),
                             width,
                             height,
-                            y: self.y.as_ptr(),
-                            y_stride: pitch[0],
-                            uv: self.uv.as_ptr(),
-                            uv_stride: pitch[1],
-                            pts_ns,
-                            fd: -1,
-                            drm_format: 0,
-                            modifier: 0,
-                            offset: 0,
-                            pitch: 0,
-                            buffer: 0,
-                            token: 0,
-                            matrix: u32::from(colour.0),
-                            full_range: colour.1,
+                            kind: NSC_KIND_NV12,
+                            fourcc: 0,
+                            num_planes: 0,
+                            fds: [-1; 4],
+                            offsets: [0; 4],
+                            strides: [y_stride, uv_stride, 0, 0],
+                            matrix: h273_to_nsc_matrix(colour.0),
+                            full_range: u8::from(colour.1),
+                            _pad: [0; 2],
                         };
                         // SAFETY: the plugin callback copies the data within the call.
                         unsafe { cb(user, &f) };
@@ -1332,23 +1246,24 @@ mod imp {
         pub fn decode(
             &mut self,
             data: &[u8],
-            pts_ns: u64,
+            pts_us: i64,
             cb: FrameCb,
             user: *mut c_void,
         ) -> Result<(), String> {
             sniff(&mut self.sniffer, &mut self.colour, data);
+            let ts = u64::try_from(pts_us).unwrap_or(0);
             let mut off = 0;
             let mut stalls = 0;
             while off < data.len() {
                 let pool = &mut self.pool;
-                match self.dec.decode(pts_ns, &data[off..], &mut || pool.alloc()) {
+                match self.dec.decode(ts, &data[off..], &mut || pool.alloc()) {
                     Ok(0) => break, // decoder consumed nothing; don't spin forever
                     Ok(n) => {
                         off += n;
                         stalls = 0;
                     }
                     Err(DecodeError::CheckEvents | DecodeError::NotEnoughOutputBuffers(_)) => {
-                        if !self.drain(cb, user, Some(pts_ns))? {
+                        if !self.drain(cb, user, Some(pts_us))? {
                             stalls += 1;
                             if stalls > 3 {
                                 return Err("VA-API: decoder is out of output frames".into());
@@ -1358,7 +1273,7 @@ mod imp {
                     Err(e) => return Err(format!("VA-API: {e}")),
                 }
             }
-            self.drain(cb, user, Some(pts_ns)).map(|_| ())
+            self.drain(cb, user, Some(pts_us)).map(|_| ())
         }
 
         pub fn flush(&mut self, cb: FrameCb, user: *mut c_void) -> Result<(), String> {
@@ -1436,7 +1351,7 @@ mod imp {
                 -1
             }
             Err(p) => {
-                d.err = panic_error(&*p);
+                d.err = panic_error("VA-API", &*p);
                 -1
             }
         }
@@ -1447,9 +1362,6 @@ mod imp {
     mod tests {
         use super::*;
 
-        // The first packet of a 64x64 grey picture, from ffmpeg's encoders (CPU):
-        //   ffmpeg -f lavfi -i color=c=gray:s=64x64:d=0.04:r=25 -frames:v 1 -pix_fmt yuv420p
-        //     <encoder and colours> -f <raw stream>
         // libx264 -color_range pc -colorspace bt2020nc, SEI dropped: SPS, PPS, IDR slice
         const H264_FULL_2020: &[u8] = &[
             0x00, 0x00, 0x00, 0x01, 0x67, 0x64, 0x00, 0x0a, 0xac, 0xd9, 0x44, 0x26, 0xc0, 0x5b,
@@ -1502,24 +1414,23 @@ mod imp {
 
         #[test]
         fn colours_come_from_the_stream_headers() {
-            assert_eq!(colour(CODEC_H264, H264_FULL_2020), Some(FULL_2020));
-            assert_eq!(colour(CODEC_VP9, VP9_FULL_2020), Some(FULL_2020));
-            assert_eq!(colour(CODEC_AV1, AV1_FULL_2020), Some(FULL_2020));
+            assert_eq!(colour(VA_CODEC_H264, H264_FULL_2020), Some(FULL_2020));
+            assert_eq!(colour(VA_CODEC_VP9, VP9_FULL_2020), Some(FULL_2020));
+            assert_eq!(colour(VA_CODEC_AV1, AV1_FULL_2020), Some(FULL_2020));
             assert_eq!(
-                colour(CODEC_HEVC, HEVC_FULL_709),
+                colour(VA_CODEC_HEVC, HEVC_FULL_709),
                 Some(Colour {
                     matrix: 1,
                     full_range: true,
                 })
             );
-            // a header that names nothing: what a stream without one means
-            assert_eq!(colour(CODEC_H264, H264_PLAIN), Some(Colour::default()));
-            assert_eq!(colour(CODEC_VP8, &[0x10, 0x02, 0x00]), None);
+            assert_eq!(colour(VA_CODEC_H264, H264_PLAIN), Some(Colour::default()));
+            assert_eq!(colour(VA_CODEC_VP8, &[0x10, 0x02, 0x00]), None);
         }
 
         #[test]
         fn a_packet_without_headers_keeps_the_colours() {
-            let (mut sniffer, mut c) = (Sniffer::new(CODEC_H264), Colour::default());
+            let (mut sniffer, mut c) = (Sniffer::new(VA_CODEC_H264), Colour::default());
             sniff(&mut sniffer, &mut c, H264_FULL_2020);
             assert_eq!(c, FULL_2020);
             let slice = start_codes(H264_FULL_2020).last().unwrap();
@@ -1532,19 +1443,17 @@ mod imp {
         #[test]
         fn a_header_cut_short_is_not_an_error() {
             for (codec, data) in [
-                (CODEC_H264, H264_FULL_2020),
-                (CODEC_HEVC, HEVC_FULL_709),
-                (CODEC_VP9, VP9_FULL_2020),
-                (CODEC_AV1, AV1_FULL_2020),
+                (VA_CODEC_H264, H264_FULL_2020),
+                (VA_CODEC_HEVC, HEVC_FULL_709),
+                (VA_CODEC_VP9, VP9_FULL_2020),
+                (VA_CODEC_AV1, AV1_FULL_2020),
             ] {
                 for end in 0..data.len() {
                     let (mut sniffer, mut c) = (Sniffer::new(codec), Colour::default());
                     sniff(&mut sniffer, &mut c, &data[..end]);
                 }
             }
-            // the AV1 parser panics on an OBU longer than the packet: from then on the
-            // decoder goes without it, with the colours it had
-            let (mut sniffer, mut c) = (Sniffer::new(CODEC_AV1), FULL_2020);
+            let (mut sniffer, mut c) = (Sniffer::new(VA_CODEC_AV1), FULL_2020);
             sniff(&mut sniffer, &mut c, &AV1_FULL_2020[..6]);
             assert!(sniffer.is_none());
             assert_eq!(c, FULL_2020);
@@ -1563,15 +1472,15 @@ mod imp {
             assert_eq!(c(10).matrix_for(2160), MATRIX_BT2020);
             assert_eq!(c(5).matrix_for(1080), MATRIX_BT601);
             assert_eq!(c(6).matrix_for(1080), MATRIX_BT601);
-            // unspecified, RGB or a rarer one: by the height, like the CPU decoders guess
             for m in [MATRIX_UNSPECIFIED, u32::from(MATRIX_RGB), 7, 12, 255] {
                 assert_eq!(c(m).matrix_for(720), MATRIX_BT709, "{m}");
                 assert_eq!(c(m).matrix_for(719), MATRIX_BT601, "{m}");
             }
+            assert_eq!(h273_to_nsc_matrix(MATRIX_BT601), NSC_MATRIX_BT601);
+            assert_eq!(h273_to_nsc_matrix(MATRIX_BT709), NSC_MATRIX_BT709);
+            assert_eq!(h273_to_nsc_matrix(MATRIX_BT2020), NSC_MATRIX_BT2020);
         }
 
-        /// A BT.2020 frame goes through memory: the video processor of iHD, VPE and Mesa
-        /// before 26.2 would convert it with BT.709. The rest stays in video memory.
         #[test]
         fn bt2020_frames_skip_the_video_processor() {
             let c = |matrix| Colour {
@@ -1597,15 +1506,13 @@ mod imp {
             }
         }
 
-        /// A BT.601 frame names the BT.601 primaries iHD and VPE take its matrix from, the
-        /// rest BT.709; input and output always name the same, so no driver maps gamuts.
         #[test]
         fn the_primaries_name_the_matrix_on_both_sides() {
             for (matrix, primaries) in [
                 (MATRIX_BT601, 5),
                 (MATRIX_BT709, 1),
                 (MATRIX_RGB, 1),
-                (MATRIX_BT2020, 1), // never drawn (vpp_takes)
+                (MATRIX_BT2020, 1),
             ] {
                 for full_range in [false, true] {
                     let (input, output) = colour_properties(matrix, full_range);
@@ -1626,7 +1533,6 @@ mod imp {
                     assert_eq!(u32::from(output.color_range), va::VA_SOURCE_RANGE_FULL);
                 }
             }
-            // every matrix a stream can end up with gets one of the two
             for m in [0, 1, 2, 5, 6, 7, 9, 10, 12, 255] {
                 for h in [360, 1080] {
                     let matrix = Colour {
@@ -1639,36 +1545,28 @@ mod imp {
             }
         }
 
-        /// What nsc_vaapi_note tells: a BT.2020 frame kept from the video processor is not
-        /// in video memory, and says why, though the processor is still there.
         #[test]
         fn the_note_tells_where_the_last_frame_went() {
             assert_eq!(in_video_memory(true, false, ""), (true, ""));
             let (on, why) = in_video_memory(true, true, "");
             assert!(!on);
             assert!(why.contains("BT.2020"), "{why}");
-            // the video processor failed and is gone
             assert_eq!(
                 in_video_memory(false, false, "exporting the picture: x"),
                 (false, "exporting the picture: x")
             );
-            // never asked for
             assert_eq!(in_video_memory(false, false, ""), (false, ""));
         }
 
         #[test]
         fn an_odd_width_fits_its_last_uv_pair() {
-            // 5 pixels need 6 bytes of UV per row: rows 5 bytes apart hold 4 of them
             assert_eq!(fit((5, 4), [5, 5], [20, 10]), (4, 4));
             assert_eq!(fit((5, 4), [6, 6], [24, 12]), (5, 4));
-            // never more rows than both planes hold
             assert_eq!(fit((8, 8), [8, 8], [64, 24]), (8, 6));
             assert_eq!(fit((8, 8), [8, 8], [40, 32]), (8, 5));
-            // no pitch: nothing to read, the plugin drops a frame 0 pixels wide
             assert_eq!(fit((8, 8), [0, 0], [64, 32]).0, 0);
         }
 
-        /// What decode/vaapi.rs reads for a frame stays inside the copied planes.
         #[test]
         fn the_plugin_reads_within_the_planes() {
             for (w, h) in (1..9).flat_map(|w| (1..9).map(move |h| (w, h))) {
@@ -1679,7 +1577,7 @@ mod imp {
                     {
                         let (fw, fh) = fit((w, h), [p0, p1], [l0, l1]);
                         if fw == 0 || fh == 0 {
-                            continue; // dropped by the plugin
+                            continue;
                         }
                         let (fw, fh) = (fw as usize, fh as usize);
                         assert!(p0 * (fh - 1) + fw <= l0, "{w}x{h} {p0}/{p1} {l0}/{l1}");
@@ -1694,7 +1592,7 @@ mod imp {
     }
 }
 
-/// Open a decoder. Returns NULL on error, with the message in `err`.
+/// Open a VA-API decoder. Returns NULL on error, with the message in `err`.
 ///
 /// # Safety
 /// `node` is a C string; `err` is a buffer of `err_len` bytes or NULL.
@@ -1718,7 +1616,7 @@ pub unsafe extern "C" fn nsc_vaapi_open(
                 std::ptr::null_mut()
             }
             Err(p) => {
-                write_err(err, err_len, &panic_error(&*p));
+                write_err(err, err_len, &panic_error("VA-API", &*p));
                 std::ptr::null_mut()
             }
         }
@@ -1738,7 +1636,7 @@ pub unsafe extern "C" fn nsc_vaapi_decode(
     h: *mut c_void,
     data: *const u8,
     len: usize,
-    pts_ns: u64,
+    pts_us: i64,
     cb: FrameCb,
     user: *mut c_void,
 ) -> i32 {
@@ -1749,11 +1647,11 @@ pub unsafe extern "C" fn nsc_vaapi_decode(
         }
         // SAFETY: see the function contract.
         let bytes = unsafe { std::slice::from_raw_parts(data, len) };
-        imp::with_dec(h, |d| d.decode(bytes, pts_ns, cb, user))
+        imp::with_dec(h, |d| d.decode(bytes, pts_us, cb, user))
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = (h, data, len, pts_ns, cb, user);
+        let _ = (h, data, len, pts_us, cb, user);
         -1
     }
 }
@@ -1787,8 +1685,7 @@ pub unsafe extern "C" fn nsc_vaapi_reset(h: *mut c_void) {
 }
 
 /// Hand frames out in video memory (as RGB dma-bufs) instead of NV12 planes in system
-/// memory. Returns 0 if the GPU's video processor is there; a frame it can't do later
-/// still arrives the other way (see `nsc_vaapi_note`).
+/// memory. Returns 0 if the GPU's video processor is there.
 ///
 /// # Safety
 /// `h` comes from `nsc_vaapi_open`.
@@ -1851,7 +1748,7 @@ pub unsafe extern "C" fn nsc_vaapi_idle(h: *mut c_void) {
     let _ = h;
 }
 
-/// Copies the pixels of a picture that is still out (by its `buffer` number) into `out`:
+/// Copies the pixels of a picture that is still out (by its `buffer_id`) into `out`:
 /// width * height * 4 bytes, in the byte order of its DRM format. For tests.
 ///
 /// # Safety
@@ -1880,8 +1777,6 @@ pub unsafe extern "C" fn nsc_vaapi_read(
 }
 
 /// Whether frames come in video memory right now, and if not, why (`buf`, as a C string).
-/// "Right now" is the last frame: with the video processor there, a frame it isn't given
-/// (BT.2020) still comes as NV12 planes and makes this false until one goes to it again.
 ///
 /// # Safety
 /// `h` comes from `nsc_vaapi_open`; `buf` is `len` bytes or NULL.

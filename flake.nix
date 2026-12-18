@@ -41,18 +41,20 @@
             pkgs.rustPlatform.cargoSetupHook
             pkgs.nasm # rav1d asm kernels (AV1 on CPU)
           ];
-          # only for the VA-API helper (vaapi-helper); not linked into the plugin itself
+          # only for the GPU decode helper (gpu-helper); not linked into the plugin itself
           buildInputs = [
-            pkgs.libva
             pkgs.libgbm
           ];
 
-          # openh264 and libvpx are dlopen-ed; on NixOS they can't be found by
-          # soname, so we embed store paths (the plugin works without them,
-          # just without H.264/VP9 on CPU)
+          # openh264, libvpx, libvulkan, and libva are dlopen-ed; on NixOS they can't be
+          # found by soname, so we embed store paths (the plugin keeps working if any are
+          # unused, falling back to other decoders)
           env = {
             NSC_LIB_OPENH264 = "${pkgs.openh264}/lib/libopenh264.so";
             NSC_LIB_VPX = "${pkgs.libvpx}/lib/libvpx.so";
+            NSC_LIB_VULKAN = "${pkgs.vulkan-loader}/lib/libvulkan.so.1";
+            NSC_LIB_VA = "${pkgs.libva}/lib/libva.so.2";
+            NSC_LIB_VA_DRM = "${pkgs.libva}/lib/libva-drm.so.2";
           };
 
           # otherwise make treats a local .so in the tree as an up-to-date build

@@ -15,9 +15,11 @@ use super::pipeline::{Codec, Demuxer, Packet, PipeResult, VideoInfo};
 
 /// How to turn a container sample into a decoder packet.
 enum Framing {
-    /// AVCC/HVCC → Annex-B
+    /// AVCC/HVCC -> Annex-B
     Nal(NalConfig),
-    /// as is (AV1, VP8, VP9)
+    /// AV1 with out-of-band `configOBUs` (from `av1C` / MKV `CodecPrivate`)
+    Av1(Vec<u8>),
+    /// as is (VP8, VP9, AV1 without out-of-band `configOBUs`)
     Raw,
 }
 
@@ -32,7 +34,21 @@ impl Framing {
                 .and_then(bitstream::parse_hvcc)
                 .map(Framing::Nal)
                 .ok_or_else(|| "HEVC hvcC missing or broken".into()),
+            Codec::Av1 => Ok(config
+                .and_then(bitstream::parse_av1c_config_obus)
+                .map_or(Framing::Raw, Framing::Av1)),
             _ => Ok(Framing::Raw),
+        }
+    }
+
+    fn sniff_keyframe(&self, codec: &Codec, raw: &[u8]) -> bool {
+        match (codec, self) {
+            (Codec::H264, Framing::Nal(cfg)) => bitstream::avcc_is_keyframe(raw, cfg.length_size),
+            (Codec::Hevc, Framing::Nal(cfg)) => bitstream::hvcc_is_keyframe(raw, cfg.length_size),
+            (Codec::Av1, _) => bitstream::av1_is_keyframe(raw),
+            (Codec::Vp9, _) => bitstream::vp9_is_keyframe(raw),
+            (Codec::Vp8, _) => bitstream::vp8_is_keyframe(raw),
+            _ => false,
         }
     }
 
@@ -43,10 +59,18 @@ impl Framing {
         keyframe: bool,
         scratch: &mut Vec<u8>,
     ) -> bool {
-        if let Framing::Nal(cfg) = self
-            && bitstream::to_annexb_in_place(&mut pkt.data, cfg, keyframe, scratch).is_none()
-        {
-            return false;
+        match self {
+            Framing::Nal(cfg) => {
+                if bitstream::to_annexb_in_place(&mut pkt.data, cfg, keyframe, scratch).is_none() {
+                    return false;
+                }
+            }
+            Framing::Av1(config_obus) => {
+                if keyframe {
+                    bitstream::av1_prepend_config_obus(&mut pkt.data, config_obus, scratch);
+                }
+            }
+            Framing::Raw => {}
         }
         pkt.pts = pts;
         pkt.keyframe = keyframe;
@@ -107,6 +131,9 @@ pub struct Mp4Demux {
     info: VideoInfo,
     framing: Framing,
     samples: Vec<re_mp4::Sample>,
+    edits: Vec<re_mp4::ElstEntry>,
+    movie_timescale: u32,
+    has_audio_track: bool,
     next: usize,
     scratch: Vec<u8>,
 }
@@ -124,10 +151,19 @@ impl Mp4Demux {
         let mp4 =
             re_mp4::Mp4::read_tracks(&mut reader, size, video).map_err(|e| format!("MP4: {e}"))?;
 
+        let has_audio_track = mp4.has_audio_track();
+        let movie_timescale = mp4.movie_timescale();
+        // Prefer an enabled multi-frame video track over disabled or 1-frame poster/attached_pic
+        // tracks, breaking ties by lowest track_id.
         let track = mp4
             .tracks()
             .values()
-            .find(|t| t.kind == Some(re_mp4::TrackKind::Video))
+            .filter(|t| t.kind == Some(re_mp4::TrackKind::Video))
+            .max_by_key(|t| {
+                let enabled =
+                    t.trak(&mp4).tkhd.flags & (re_mp4::TrackFlag::TrackEnabled as u32) != 0;
+                (enabled, t.samples.len() > 1, std::cmp::Reverse(t.track_id))
+            })
             .ok_or("no video track in MP4")?;
         let id = track.track_id;
 
@@ -146,10 +182,10 @@ impl Mp4Demux {
             codec,
         };
         // taken, not copied: there may be millions
-        let samples = mp4
+        let (samples, edits) = mp4
             .into_tracks()
             .remove(&id)
-            .map(|track| track.samples)
+            .map(|track| (track.samples, track.edits))
             .unwrap_or_default();
 
         let pos = reader.stream_position().unwrap_or(u64::MAX);
@@ -157,11 +193,29 @@ impl Mp4Demux {
             info,
             framing,
             samples,
+            edits,
+            movie_timescale,
+            has_audio_track,
             file: reader,
             pos,
             next: 0,
             scratch: Vec::new(),
         })
+    }
+
+    #[allow(dead_code)]
+    pub fn has_audio_track(&self) -> bool {
+        self.has_audio_track
+    }
+
+    #[allow(dead_code)]
+    pub fn edits(&self) -> &[re_mp4::ElstEntry] {
+        &self.edits
+    }
+
+    #[allow(dead_code)]
+    pub fn movie_timescale(&self) -> u32 {
+        self.movie_timescale
     }
 }
 
@@ -169,7 +223,7 @@ fn codec_from_mp4(track: &re_mp4::Track, mp4: &re_mp4::Mp4) -> Codec {
     use re_mp4::StsdBoxContent as S;
     match &track.trak(mp4).mdia.minf.stbl.stsd.contents {
         S::Av01(_) => Codec::Av1,
-        S::Avc1(_) => Codec::H264,
+        S::Avc1(_) | S::Avc3(_) => Codec::H264,
         S::Hev1(_) | S::Hvc1(_) => Codec::Hevc,
         S::Vp08(_) => Codec::Vp8,
         S::Vp09(_) => Codec::Vp9,
@@ -263,6 +317,7 @@ pub struct MkvDemux {
     frames_end: Option<Duration>,
     /// the file has tracks besides the video
     others: bool,
+    has_audio_track: bool,
 }
 
 impl MkvDemux {
@@ -270,10 +325,22 @@ impl MkvDemux {
         let file = File::open(path).map_err(|e| e.to_string())?;
         let mkv = Self::read(&file)?;
 
+        let has_audio_track = mkv
+            .tracks()
+            .iter()
+            .any(|t| t.track_type() == matroska_demuxer::TrackType::Audio);
+        // Prefer a video track with a known codec over an attached still/cover track
+        // (e.g. V_MJPEG / V_PNG), falling back to the first video track for honest Other reporting.
         let entry = mkv
             .tracks()
             .iter()
-            .find(|t| t.track_type() == matroska_demuxer::TrackType::Video)
+            .filter(|t| t.track_type() == matroska_demuxer::TrackType::Video)
+            .find(|t| !matches!(codec_from_mkv(t.codec_id()), Codec::Other(_)))
+            .or_else(|| {
+                mkv.tracks()
+                    .iter()
+                    .find(|t| t.track_type() == matroska_demuxer::TrackType::Video)
+            })
             .ok_or("no video track in MKV")?;
 
         let codec = codec_from_mkv(entry.codec_id());
@@ -313,9 +380,15 @@ impl MkvDemux {
             default_ns,
             frames_end: None,
             others: mkv.tracks().len() > 1,
+            has_audio_track,
             mkv,
             file,
         })
+    }
+
+    #[allow(dead_code)]
+    pub fn has_audio_track(&self) -> bool {
+        self.has_audio_track
     }
 
     /// Reads the file from its start, through a handle of its own. The handles share the
@@ -439,9 +512,6 @@ impl Demuxer for MkvDemux {
                 .or(self.default_ns)
                 .map(|ns| pts.saturating_add(Duration::from_nanos(ns)));
             self.frames_end = self.frames_end.max(own);
-            // is_keyframe is only known for SimpleBlock; otherwise treat the first frame as a keyframe
-            let key = self.frame.is_keyframe.unwrap_or(self.first);
-            self.first = false;
             // Keep `self.frame.data`'s capacity so matroska-demuxer reuses it next call.
             pkt.data.clear();
             if !self.stripped.is_empty() {
@@ -449,6 +519,13 @@ impl Demuxer for MkvDemux {
                 pkt.data.extend_from_slice(&self.stripped);
             }
             pkt.data.extend_from_slice(&self.frame.data);
+            // is_keyframe is only known for SimpleBlock; for BlockGroup (where matroska-demuxer
+            // skips ReferenceBlock), treat the first frame as a keyframe and sniff raw headers on
+            // subsequent frames so mid-stream keyframes still get parameter sets / configOBUs.
+            let key = self.frame.is_keyframe.unwrap_or_else(|| {
+                self.first || self.framing.sniff_keyframe(&self.info.codec, &pkt.data)
+            });
+            self.first = false;
             if self.framing.packet_into(pkt, pts, key, &mut self.scratch) {
                 return Ok(true);
             }
@@ -1993,5 +2070,333 @@ mod tests {
             assert_eq!(next_pass, Some(want), "{name}: the next pass starts there");
         }
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Helper for building a visual sample entry box with arbitrary child boxes.
+    fn visual_sample_entry(kind: &[u8; 4], children: &[Vec<u8>]) -> Vec<u8> {
+        let mut body = vec![0u8; 78];
+        body[7] = 1; // data_reference_index
+        body[24..28].copy_from_slice(&[0x01, 0x40, 0x00, 0xb4]); // 320x180
+        for child in children {
+            body.extend_from_slice(child);
+        }
+        bx(kind, &body)
+    }
+
+    /// Helper for building a track with a custom sample entry, tkhd flags, and optional edts.
+    fn custom_trak(
+        id: u32,
+        hdlr_kind: &[u8; 4],
+        tkhd_flags: u32,
+        entry: &[u8],
+        tables: &[&[u8]],
+        edts: Option<&[u8]>,
+    ) -> Vec<u8> {
+        let mut tkhd = [0u8; 80];
+        tkhd[8..12].copy_from_slice(&id.to_be_bytes());
+        tkhd[72..76].copy_from_slice(&(320u32 << 16).to_be_bytes());
+        tkhd[76..80].copy_from_slice(&(180u32 << 16).to_be_bytes());
+        let mut hdlr = vec![0u8; 21];
+        hdlr[4..8].copy_from_slice(hdlr_kind);
+        let stsd = full_box(b"stsd", 0, 0, &[&be32(&[1])[..], entry].concat());
+        let stbl = bx(b"stbl", &[&stsd[..], &tables.concat()].concat());
+        let dref = full_box(
+            b"dref",
+            0,
+            0,
+            &[&be32(&[1])[..], &full_box(b"url ", 0, 1, &[])].concat(),
+        );
+        let minf = bx(b"minf", &[&bx(b"dinf", &dref)[..], &stbl].concat());
+        let mdia = bx(
+            b"mdia",
+            &[
+                &mdhd(0, 1000, 80)[..],
+                &full_box(b"hdlr", 0, 0, &hdlr),
+                &minf,
+            ]
+            .concat(),
+        );
+        let mut parts = vec![full_box(b"tkhd", 0, tkhd_flags, &tkhd)];
+        if let Some(edts) = edts {
+            parts.push(edts.to_vec());
+        }
+        parts.push(mdia);
+        bx(b"trak", &parts.concat())
+    }
+
+    /// AV1 MP4 with `colr` before `av1C`, `OBU_SEQUENCE_HEADER` only in `av1C` `configOBUs`,
+    /// an `elst` with negative `media_time = -1`, and an audio track (`hdlr = "soun"`).
+    #[test]
+    fn av1_mp4_colr_before_av1c_prepends_config_obus_and_exposes_elst_audio() {
+        let seq = [0x0au8, 0x03, 0x00, 0x00, 0x00];
+        let mut av1c_body = vec![0x81, 0x04, 0x0c, 0x00];
+        av1c_body.extend_from_slice(&seq);
+        let colr = bx(b"colr", b"nclx\x00\x01\x00\x01\x00\x01\x00");
+        let av01 = visual_sample_entry(b"av01", &[colr, bx(b"av1C", &av1c_body)]);
+
+        let key_sample = vec![0x32u8, 0x02, 0x00, 0x11]; // OBU_FRAME KEY_FRAME without SEQ
+        let inter_sample = vec![0x32u8, 0x02, 0x20, 0x22]; // OBU_FRAME INTER_FRAME
+        let mdat_payload = [key_sample.as_slice(), inter_sample.as_slice()].concat();
+
+        let mut elst_body = Vec::new();
+        elst_body.extend_from_slice(&1u32.to_be_bytes());
+        elst_body.extend_from_slice(&40u32.to_be_bytes());
+        elst_body.extend_from_slice(&(-1i32).to_be_bytes());
+        elst_body.extend_from_slice(&1u16.to_be_bytes());
+        elst_body.extend_from_slice(&0u16.to_be_bytes());
+        let edts = bx(b"edts", &full_box(b"elst", 0, 0, &elst_body));
+
+        let build = |offset: u32| {
+            let stts = table(b"stts", &[&[2, 40]]);
+            let stss = table(b"stss", &[&[1]]);
+            let stsc = table(b"stsc", &[&[1, 2, 1]]);
+            let stsz_box = stsz(0, 2, &[key_sample.len() as u32, inter_sample.len() as u32]);
+            let stco = table(b"stco", &[&[offset]]);
+            let v_trak = custom_trak(
+                1,
+                b"vide",
+                1,
+                &av01,
+                &[&stts, &stss, &stsc, &stsz_box, &stco],
+                Some(&edts),
+            );
+            let a_empty = [
+                table(b"stts", &[]),
+                table(b"stsc", &[]),
+                stsz(0, 0, &[]),
+                table(b"stco", &[]),
+            ];
+            let a_refs = a_empty.each_ref().map(|t| &t[..]);
+            let a_trak = custom_trak(2, b"soun", 1, &bx(b"Opus", &[0u8; 28]), &a_refs, None);
+            let moov_box = moov_of(&[v_trak, a_trak], false);
+            [ftyp(), moov_box, bx(b"mdat", &mdat_payload)].concat()
+        };
+        let mdat_offset = (build(0).len() - mdat_payload.len()) as u32;
+        let bytes = build(mdat_offset);
+
+        let path = scratch("av1-colr.mp4");
+        std::fs::write(&path, &bytes).unwrap();
+        let mut d = Mp4Demux::open(&path).unwrap();
+        std::fs::remove_file(&path).ok();
+
+        assert_eq!(d.info().codec, Codec::Av1);
+        assert!(d.has_audio_track());
+        assert_eq!(d.movie_timescale(), 1000);
+        assert_eq!(d.edits().len(), 1);
+        assert_eq!(d.edits()[0].media_time, -1);
+
+        let p0 = d.next_packet().unwrap().unwrap();
+        let p1 = d.next_packet().unwrap().unwrap();
+        assert!(p0.keyframe);
+        assert_eq!(p0.data, [seq.as_slice(), key_sample.as_slice()].concat());
+        assert!(!p1.keyframe);
+        assert_eq!(p1.data, inter_sample);
+        assert!(d.next_packet().unwrap().is_none());
+    }
+
+    /// `avc3` MP4 with 0 out-of-band parameter sets and in-band SPS/PPS/IDR demuxes cleanly.
+    #[test]
+    fn avc3_mp4_demuxes_inband_h264() {
+        let avcc_empty = [1u8, 0x64, 0, 0x1f, 0xff, 0xe0, 0];
+        let avc3 = visual_sample_entry(b"avc3", &[bx(b"avcC", &avcc_empty)]);
+        let sample = [
+            0u8, 0, 0, 4, 0x67, 0x64, 0x00, 0x1f, // in-band SPS
+            0, 0, 0, 2, 0x68, 0xee, // in-band PPS
+            0, 0, 0, 2, 0x65, 0x01, // IDR
+        ];
+        let build = |offset: u32| {
+            let stts = table(b"stts", &[&[1, 40]]);
+            let stsc = table(b"stsc", &[&[1, 1, 1]]);
+            let stsz_box = stsz(0, 1, &[sample.len() as u32]);
+            let stco = table(b"stco", &[&[offset]]);
+            let v_trak = custom_trak(
+                1,
+                b"vide",
+                1,
+                &avc3,
+                &[&stts, &stsc, &stsz_box, &stco],
+                None,
+            );
+            [ftyp(), moov_of(&[v_trak], false), bx(b"mdat", &sample)].concat()
+        };
+        let mdat_offset = (build(0).len() - sample.len()) as u32;
+        let (info, got) = demux_bytes("avc3.mp4", &build(mdat_offset)).unwrap();
+        assert_eq!(info.codec, Codec::H264);
+        assert_eq!(got.len(), 1);
+        assert_eq!(
+            got[0].2,
+            [
+                0, 0, 0, 1, 0x67, 0x64, 0x00, 0x1f, 0, 0, 0, 1, 0x68, 0xee, 0, 0, 0, 1, 0x65, 0x01
+            ]
+        );
+    }
+
+    /// Attached cover-art tracks (PNG stsd, disabled/1-frame poster track in MP4; V_MJPEG in MKV)
+    /// are skipped in favour of the real video track.
+    #[test]
+    fn attached_pic_video_tracks_are_skipped() {
+        let avc1 = visual_sample_entry(b"avc1", &[bx(b"avcC", &avcc())]);
+        let png_entry = visual_sample_entry(b"png ", &[]);
+        let s0 = nal(true, 0);
+        let s1 = nal(false, 1);
+        let mdat_payload = [s0.as_slice(), s1.as_slice()].concat();
+
+        let build = |offset: u32| {
+            let png_tables = [
+                table(b"stts", &[&[1, 40]]),
+                table(b"stsc", &[&[1, 1, 1]]),
+                stsz(0, 1, &[1]),
+                table(b"stco", &[&[offset]]),
+            ];
+            let png_refs = png_tables.each_ref().map(|t| &t[..]);
+            let poster_tables = [
+                table(b"stts", &[&[1, 40]]),
+                table(b"stsc", &[&[1, 1, 1]]),
+                stsz(0, 1, &[s0.len() as u32]),
+                table(b"stco", &[&[offset]]),
+            ];
+            let poster_refs = poster_tables.each_ref().map(|t| &t[..]);
+            let real_tables = [
+                table(b"stts", &[&[2, 40]]),
+                table(b"stss", &[&[1]]),
+                table(b"stsc", &[&[1, 2, 1]]),
+                stsz(0, 2, &[s0.len() as u32, s1.len() as u32]),
+                table(b"stco", &[&[offset]]),
+            ];
+            let real_refs = real_tables.each_ref().map(|t| &t[..]);
+            let t_png = custom_trak(1, b"vide", 1, &png_entry, &png_refs, None);
+            let t_poster = custom_trak(2, b"vide", 0, &avc1, &poster_refs, None); // disabled 1-frame
+            let t_real = custom_trak(3, b"vide", 1, &avc1, &real_refs, None);
+            [
+                ftyp(),
+                moov_of(&[t_png, t_poster, t_real], false),
+                bx(b"mdat", &mdat_payload),
+            ]
+            .concat()
+        };
+        let mdat_offset = (build(0).len() - mdat_payload.len()) as u32;
+        let (info, got) = demux_bytes("attached.mp4", &build(mdat_offset)).unwrap();
+        assert_eq!(info.codec, Codec::H264);
+        assert_eq!(got.len(), 2, "must pick real multi-frame track 3");
+    }
+
+    /// Matroska `BlockGroup` (where `matroska-demuxer` yields `is_keyframe = None`) sniffs
+    /// mid-stream keyframes for H.264 and AV1 and prepends parameter sets / `configOBUs`.
+    #[test]
+    fn mkv_blockgroup_keyframe_sniffing_and_av1_codec_private() {
+        let write_blockgroup_mkv =
+            |path: &Path, codec: &str, private: &[u8], frames: &[(u16, Vec<u8>)]| {
+                let header = [
+                    uint(&[0x42, 0x86], 1),
+                    uint(&[0x42, 0xF7], 1),
+                    uint(&[0x42, 0xF2], 4),
+                    uint(&[0x42, 0xF3], 8),
+                    el(&[0x42, 0x82], b"matroska"),
+                    uint(&[0x42, 0x87], 4),
+                    uint(&[0x42, 0x85], 2),
+                ]
+                .concat();
+                let info = [
+                    uint(&[0x2A, 0xD7, 0xB1], 1_000_000),
+                    el(&[0x44, 0x89], &120.0f64.to_be_bytes()),
+                    el(&[0x4D, 0x80], b"test"),
+                    el(&[0x57, 0x41], b"test"),
+                ]
+                .concat();
+                let size = [uint(&[0xB0], 320), uint(&[0xBA], 180)].concat();
+                // Track 1: cover art (V_MJPEG), Track 2: actual video
+                let cover = [
+                    uint(&[0xD7], 1),
+                    uint(&[0x73, 0xC5], 1),
+                    uint(&[0x83], 1),
+                    el(&[0x86], b"V_MJPEG"),
+                    el(&[0xE0], &size),
+                ]
+                .concat();
+                let mut video = [
+                    uint(&[0xD7], 2),
+                    uint(&[0x73, 0xC5], 2),
+                    uint(&[0x83], 1),
+                    el(&[0x86], codec.as_bytes()),
+                    el(&[0xE0], &size),
+                ]
+                .concat();
+                if !private.is_empty() {
+                    video.extend(el(&[0x63, 0xA2], private));
+                }
+                let tracks = [cover, video].map(|t| el(&[0xAE], &t)).concat();
+                let mut cluster = uint(&[0xE7], 0);
+                for (at, data) in frames {
+                    let [hi, lo] = at.to_be_bytes();
+                    // BlockGroup (0xA0) -> Block (0xA1) with track=2 (0x82), rel_ts, flags=0
+                    let block = el(&[0xA1], &[&[0x82, hi, lo, 0][..], data].concat());
+                    cluster.extend(el(&[0xA0], &block));
+                }
+                let segment = [
+                    el(&[0x15, 0x49, 0xA9, 0x66], &info),
+                    el(&[0x16, 0x54, 0xAE, 0x6B], &tracks),
+                    el(&[0x1F, 0x43, 0xB6, 0x75], &cluster),
+                ]
+                .concat();
+                let file = [
+                    el(&[0x1A, 0x45, 0xDF, 0xA3], &header),
+                    el(&[0x18, 0x53, 0x80, 0x67], &segment),
+                ]
+                .concat();
+                std::fs::write(path, file).unwrap();
+            };
+
+        // 1. H.264 BlockGroup: IDR, delta, IDR -> both IDRs get key=true + SPS/PPS prepended
+        let h264_path = scratch("blockgroup-h264.mkv");
+        write_blockgroup_mkv(
+            &h264_path,
+            "V_MPEG4/ISO/AVC",
+            &avcc(),
+            &[(0, nal(true, 0)), (40, nal(false, 1)), (80, nal(true, 2))],
+        );
+        let mut d = MkvDemux::open(&h264_path).unwrap();
+        std::fs::remove_file(&h264_path).ok();
+        assert_eq!(d.info().codec, Codec::H264);
+        assert!(!d.has_audio_track());
+        let got: Vec<_> = std::iter::from_fn(|| d.next_packet().unwrap())
+            .map(|p| (p.keyframe, p.data))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                (true, annexb(true, 0)),
+                (false, annexb(false, 1)),
+                (true, annexb(true, 2)),
+            ]
+        );
+
+        // 2. AV1 BlockGroup + CodecPrivate configOBUs: KEY, INTER, KEY
+        let seq = [0x0au8, 0x03, 0x00, 0x00, 0x00];
+        let mut av1c = vec![0x81, 0x04, 0x0c, 0x00];
+        av1c.extend_from_slice(&seq);
+        let key0 = vec![0x32u8, 0x02, 0x00, 0x01];
+        let inter1 = vec![0x32u8, 0x02, 0x20, 0x02];
+        let key2 = vec![0x32u8, 0x02, 0x00, 0x03];
+        let av1_path = scratch("blockgroup-av1.mkv");
+        write_blockgroup_mkv(
+            &av1_path,
+            "V_AV1",
+            &av1c,
+            &[(0, key0.clone()), (40, inter1.clone()), (80, key2.clone())],
+        );
+        let mut d = MkvDemux::open(&av1_path).unwrap();
+        std::fs::remove_file(&av1_path).ok();
+        assert_eq!(d.info().codec, Codec::Av1);
+        let got: Vec<_> = std::iter::from_fn(|| d.next_packet().unwrap())
+            .map(|p| (p.keyframe, p.data))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                (true, [seq.as_slice(), key0.as_slice()].concat()),
+                (false, inter1),
+                (true, [seq.as_slice(), key2.as_slice()].concat()),
+            ]
+        );
     }
 }

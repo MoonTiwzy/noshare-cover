@@ -16,8 +16,11 @@ pub enum StsdBoxContent {
     /// AV1 video codec
     Av01(Av01Box),
 
-    /// AVC video codec (h.264)
+    /// AVC video codec (h.264), out-of-band parameter sets
     Avc1(Avc1Box),
+
+    /// AVC video codec (h.264), in-band and/or out-of-band parameter sets
+    Avc3(Avc1Box),
 
     /// HVC1 video codec (h.265)
     ///
@@ -62,7 +65,7 @@ impl StsdBoxContent {
         match self {
             Self::Av01(bx) => Some(bx.av1c.bit_depth),
 
-            Self::Avc1(_) => None, // TODO(emilk): figure out bit depth
+            Self::Avc1(_) | Self::Avc3(_) => None, // TODO(emilk): figure out bit depth
 
             Self::Hvc1(_) => None, // TODO(emilk): figure out bit depth
 
@@ -94,6 +97,14 @@ impl StsdBoxContent {
 
                 // https://aomediacodec.github.io/av1-isobmff/#codecsparam
                 format!("avc1.{profile:02X}{constraint:02X}{level:02X}")
+            }
+
+            Self::Avc3(Avc1Box { avcc, .. }) => {
+                let profile = avcc.avc_profile_indication;
+                let constraint = avcc.profile_compatibility;
+                let level = avcc.avc_level_indication;
+
+                format!("avc3.{profile:02X}{constraint:02X}{level:02X}")
             }
 
             Self::Hvc1(HevcBox { hvcc, .. }) => {
@@ -186,6 +197,7 @@ impl StsdBox {
         match &self.contents {
             StsdBoxContent::Av01(_)
             | StsdBoxContent::Avc1(_)
+            | StsdBoxContent::Avc3(_)
             | StsdBoxContent::Hev1(_)
             | StsdBoxContent::Hvc1(_)
             | StsdBoxContent::Vp08(_)
@@ -206,7 +218,9 @@ impl StsdBox {
             + 4
             + match &self.contents {
                 StsdBoxContent::Av01(contents) => contents.box_size(),
-                StsdBoxContent::Avc1(contents) => contents.box_size(),
+                StsdBoxContent::Avc1(contents) | StsdBoxContent::Avc3(contents) => {
+                    contents.box_size()
+                }
                 StsdBoxContent::Hev1(contents) | StsdBoxContent::Hvc1(contents) => {
                     contents.box_size()
                 }
@@ -261,6 +275,7 @@ impl<R: Read + Seek> ReadBox<&mut R> for StsdBox {
             // According to MPEG-4 part 15, sections 5.4.2.1.2 and 5.4.4 (or the whole 5.4 section in general),
             // the Avc1Box and Avc3Box are identical, but the Avc3Box is used in some cases.
             BoxType::Avc1Box => StsdBoxContent::Avc1(Avc1Box::read_box(reader, s)?),
+            BoxType::Avc3Box => StsdBoxContent::Avc3(Avc1Box::read_box(reader, s)?),
             BoxType::Hvc1Box => StsdBoxContent::Hvc1(HevcBox::read_box(reader, s)?),
             BoxType::Hev1Box => StsdBoxContent::Hev1(HevcBox::read_box(reader, s)?),
             BoxType::Vp08Box => StsdBoxContent::Vp08(Vp08Box::read_box(reader, s)?),

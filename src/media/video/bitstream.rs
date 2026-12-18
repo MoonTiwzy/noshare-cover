@@ -70,6 +70,9 @@ pub fn parse_avcc(raw: &[u8]) -> Option<NalConfig> {
 }
 
 /// `HEVCDecoderConfigurationRecord` (ISO/IEC 14496-15, 8.3.3.1).
+///
+/// Filters parameter-set arrays and orders them `VPS(32) -> SPS(33) -> PPS(34)`,
+/// dropping trailing/non-parameter-set arrays such as `SUFFIX_SEI(40)`.
 pub fn parse_hvcc(raw: &[u8]) -> Option<NalConfig> {
     let mut r = Reader::new(raw);
     if r.u8()? != 1 {
@@ -79,15 +82,30 @@ pub fn parse_hvcc(raw: &[u8]) -> Option<NalConfig> {
     r.skip(20)?;
     let length_size = usize::from(r.u8()? & 0b11) + 1;
     let arrays = r.u8()?;
-    let mut sets = Vec::new();
+    let mut vps = Vec::new();
+    let mut sps = Vec::new();
+    let mut pps = Vec::new();
     for _ in 0..arrays {
-        r.u8()?; // completeness + nal type
+        let nal_type = r.u8()? & 0x3f;
         let count = r.u16()?;
         for _ in 0..count {
             let n = usize::from(r.u16()?);
-            sets.push(r.bytes(n)?.to_vec());
+            let nal = r.bytes(n)?;
+            if nal.is_empty() {
+                continue;
+            }
+            match nal_type {
+                32 => vps.push(nal.to_vec()),
+                33 => sps.push(nal.to_vec()),
+                34 => pps.push(nal.to_vec()),
+                _ => {}
+            }
         }
     }
+    let mut sets = Vec::with_capacity(vps.len() + sps.len() + pps.len());
+    sets.extend(vps);
+    sets.extend(sps);
+    sets.extend(pps);
     (length_size != 3).then_some(NalConfig {
         length_size,
         parameter_sets: sets,
@@ -143,7 +161,7 @@ pub fn to_annexb_in_place(
     keyframe: bool,
     scratch: &mut Vec<u8>,
 ) -> Option<()> {
-    if !keyframe && cfg.length_size == 4 {
+    if (!keyframe || cfg.parameter_sets.is_empty()) && cfg.length_size == 4 {
         // Validate every NAL length before mutating `buf` in place.
         let mut pos = 0;
         let mut has_zero = false;
@@ -174,6 +192,198 @@ pub fn to_annexb_in_place(
     to_annexb_into(buf, cfg, keyframe, scratch)?;
     std::mem::swap(buf, scratch);
     Some(())
+}
+
+/// Parses the next AV1 OBU at `pos`, returning `(obu_type, payload, next_pos)`.
+fn av1_next_obu(buf: &[u8], pos: usize) -> Option<(u8, &[u8], usize)> {
+    let hdr = *buf.get(pos)?;
+    if hdr & 0x80 != 0 {
+        return None; // obu_forbidden_bit must be 0
+    }
+    let obu_type = (hdr >> 3) & 0x0f;
+    let has_ext = (hdr & 0x04) != 0;
+    let has_size = (hdr & 0x02) != 0;
+    let mut cur = pos + 1 + usize::from(has_ext);
+    if cur > buf.len() {
+        return None;
+    }
+    if has_size {
+        let mut size = 0u64;
+        let mut ended = false;
+        for i in 0..8 {
+            let b = *buf.get(cur)?;
+            cur += 1;
+            size |= u64::from(b & 0x7f) << (7 * i);
+            if b & 0x80 == 0 {
+                ended = true;
+                break;
+            }
+        }
+        if !ended || size > u64::from(u32::MAX) {
+            return None;
+        }
+        let end = cur.checked_add(size as usize)?;
+        if end > buf.len() {
+            return None;
+        }
+        Some((obu_type, &buf[cur..end], end))
+    } else {
+        Some((obu_type, &buf[cur..], buf.len()))
+    }
+}
+
+/// Extracts `configOBUs` from an `AV1CodecConfigurationRecord` (`av1C` in MP4 or
+/// `CodecPrivate` for `V_AV1` in Matroska) when it contains an `OBU_SEQUENCE_HEADER`.
+pub fn parse_av1c_config_obus(raw: &[u8]) -> Option<Vec<u8>> {
+    if raw.len() <= 4 || raw[0] != 0x81 {
+        return None;
+    }
+    let config_obus = &raw[4..];
+    av1_has_sequence_header(config_obus).then(|| config_obus.to_vec())
+}
+
+/// Whether an AV1 temporal unit contains an `OBU_SEQUENCE_HEADER` (OBU type 1).
+pub fn av1_has_sequence_header(tu: &[u8]) -> bool {
+    let mut pos = 0;
+    while pos < tu.len() {
+        let Some((obu_type, _, next)) = av1_next_obu(tu, pos) else {
+            return false;
+        };
+        if obu_type == 1 {
+            return true;
+        }
+        if next <= pos {
+            return false;
+        }
+        pos = next;
+    }
+    false
+}
+
+/// Prepends `config_obus` to an AV1 keyframe packet when it does not already carry an
+/// `OBU_SEQUENCE_HEADER`, keeping any leading `OBU_TEMPORAL_DELIMITER` first.
+pub fn av1_prepend_config_obus(buf: &mut Vec<u8>, config_obus: &[u8], scratch: &mut Vec<u8>) {
+    if config_obus.is_empty() || av1_has_sequence_header(buf) {
+        return;
+    }
+    let insert_at = match av1_next_obu(buf, 0) {
+        Some((2, _, next)) => next, // OBU_TEMPORAL_DELIMITER stays first
+        _ => 0,
+    };
+    scratch.clear();
+    scratch.reserve(buf.len() + config_obus.len());
+    scratch.extend_from_slice(&buf[..insert_at]);
+    scratch.extend_from_slice(config_obus);
+    scratch.extend_from_slice(&buf[insert_at..]);
+    std::mem::swap(buf, scratch);
+}
+
+/// Sniffs whether an AV1 temporal unit begins a keyframe (`KEY_FRAME` with
+/// `show_existing_frame == 0`, or a `reduced_still_picture_header` frame).
+pub fn av1_is_keyframe(tu: &[u8]) -> bool {
+    let mut pos = 0;
+    let mut reduced_still = false;
+    while pos < tu.len() {
+        let Some((obu_type, payload, next)) = av1_next_obu(tu, pos) else {
+            return false;
+        };
+        match obu_type {
+            1 => {
+                // OBU_SEQUENCE_HEADER: seq_profile(3), still_picture(1), reduced_still_picture_header(1)
+                if let Some(&b0) = payload.first()
+                    && (b0 & 0x08) != 0
+                {
+                    reduced_still = true;
+                }
+            }
+            3 | 6 => {
+                // OBU_FRAME_HEADER / OBU_FRAME
+                if reduced_still {
+                    return true;
+                }
+                if let Some(&b0) = payload.first() {
+                    let show_existing = (b0 & 0x80) != 0;
+                    let frame_type = (b0 >> 5) & 0b11;
+                    if !show_existing && frame_type == 0 {
+                        return true;
+                    }
+                }
+            }
+            _ => {}
+        }
+        if next <= pos {
+            return false;
+        }
+        pos = next;
+    }
+    false
+}
+
+/// Sniffs whether a length-prefixed AVCC sample contains an H.264 IDR slice (NAL type 5).
+pub fn avcc_is_keyframe(sample: &[u8], length_size: usize) -> bool {
+    let mut r = Reader::new(sample);
+    while r.pos < sample.len() {
+        let Some(len_bytes) = r.bytes(length_size) else {
+            return false;
+        };
+        let n = len_bytes
+            .iter()
+            .fold(0usize, |acc, b| (acc << 8) | usize::from(*b));
+        let Some(nal) = r.bytes(n) else {
+            return false;
+        };
+        if let Some(&b0) = nal.first()
+            && (b0 & 0x1f) == 5
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Sniffs whether a length-prefixed HVCC sample contains an HEVC IRAP picture
+/// (`BLA_W_LP(16)..=CRA_NUT(21)`).
+pub fn hvcc_is_keyframe(sample: &[u8], length_size: usize) -> bool {
+    let mut r = Reader::new(sample);
+    while r.pos < sample.len() {
+        let Some(len_bytes) = r.bytes(length_size) else {
+            return false;
+        };
+        let n = len_bytes
+            .iter()
+            .fold(0usize, |acc, b| (acc << 8) | usize::from(*b));
+        let Some(nal) = r.bytes(n) else {
+            return false;
+        };
+        if let Some(&b0) = nal.first()
+            && (16..=21).contains(&((b0 >> 1) & 0x3f))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Sniffs whether a raw VP9 frame (or superframe) begins with a keyframe.
+pub fn vp9_is_keyframe(sample: &[u8]) -> bool {
+    let Some(&b0) = sample.first() else {
+        return false;
+    };
+    if (b0 >> 6) != 0b10 {
+        return false; // frame_marker must be 2
+    }
+    let profile = (((b0 >> 4) & 1) << 1) | ((b0 >> 5) & 1);
+    let (show_existing, frame_type) = if profile == 3 {
+        ((b0 & 0x04) != 0, (b0 >> 1) & 1)
+    } else {
+        ((b0 & 0x08) != 0, (b0 >> 2) & 1)
+    };
+    !show_existing && frame_type == 0
+}
+
+/// Sniffs whether a raw VP8 frame is a keyframe (RFC 6386, bit 0 == 0).
+pub fn vp8_is_keyframe(sample: &[u8]) -> bool {
+    sample.first().is_some_and(|b0| (b0 & 1) == 0)
 }
 
 #[cfg(test)]
@@ -285,5 +495,104 @@ mod tests {
         // truncated fails without panicking
         let mut bad = vec![0, 0, 0, 9, 1, 2];
         assert!(to_annexb_in_place(&mut bad, &cfg4, false, &mut scratch).is_none());
+    }
+
+    #[test]
+    fn hvcc_sorts_parameter_sets_and_drops_suffix_sei() {
+        let mut v = vec![1u8];
+        v.extend([0u8; 20]);
+        v.push(0xf3); // lengthSizeMinusOne = 3
+        v.push(5); // SUFFIX_SEI, PPS, SPS, PREFIX_SEI, VPS (deliberately scrambled)
+        for (ty, nal) in [
+            (40u8, vec![0x50, 0x01, 0xaa]), // SUFFIX_SEI -> dropped
+            (34, vec![0x44, 0x01, 0x03]),   // PPS
+            (33, vec![0x42, 0x01, 0x02]),   // SPS
+            (39, vec![0x4e, 0x01, 0xbb]),   // PREFIX_SEI -> dropped
+            (32, vec![0x40, 0x01, 0x01]),   // VPS
+        ] {
+            v.push(0x80 | ty);
+            v.extend(1u16.to_be_bytes());
+            v.extend((nal.len() as u16).to_be_bytes());
+            v.extend(&nal);
+        }
+        let cfg = parse_hvcc(&v).unwrap();
+        assert_eq!(cfg.length_size, 4);
+        assert_eq!(
+            cfg.parameter_sets,
+            vec![
+                vec![0x40, 0x01, 0x01], // VPS(32)
+                vec![0x42, 0x01, 0x02], // SPS(33)
+                vec![0x44, 0x01, 0x03], // PPS(34)
+            ]
+        );
+    }
+
+    #[test]
+    fn av1c_config_obus_and_prepend() {
+        // OBU_SEQUENCE_HEADER (type 1, has_size=1): 0x0a, len=3, payload
+        let seq = [0x0a, 0x03, 0x00, 0x00, 0x00];
+        let mut av1c = vec![0x81, 0x04, 0x0c, 0x00];
+        av1c.extend_from_slice(&seq);
+        let config_obus = parse_av1c_config_obus(&av1c).unwrap();
+        assert_eq!(config_obus, seq);
+        assert!(parse_av1c_config_obus(&[0x81, 0x04, 0x0c, 0x00]).is_none());
+        assert!(parse_av1c_config_obus(&[0x01, 0x04, 0x0c, 0x00, 0x0a, 0x01, 0x00]).is_none());
+
+        // OBU_FRAME (type 6, has_size=1): 0x32, len=2, payload (KEY_FRAME: b0=0x00)
+        let frame = [0x32, 0x02, 0x00, 0x55];
+        let mut scratch = Vec::new();
+
+        // Missing SEQ -> prepended
+        let mut pkt = frame.to_vec();
+        av1_prepend_config_obus(&mut pkt, &config_obus, &mut scratch);
+        assert_eq!(pkt, [seq.as_slice(), frame.as_slice()].concat());
+
+        // Already has SEQ -> untouched
+        let expected = pkt.clone();
+        av1_prepend_config_obus(&mut pkt, &config_obus, &mut scratch);
+        assert_eq!(pkt, expected);
+
+        // Leading OBU_TEMPORAL_DELIMITER (type 2, has_size=1, size=0: 0x12 0x00) stays first
+        let td = [0x12, 0x00];
+        let mut td_pkt = [td.as_slice(), frame.as_slice()].concat();
+        av1_prepend_config_obus(&mut td_pkt, &config_obus, &mut scratch);
+        assert_eq!(
+            td_pkt,
+            [td.as_slice(), seq.as_slice(), frame.as_slice()].concat()
+        );
+    }
+
+    #[test]
+    fn keyframe_sniffers() {
+        // H.264 AVCC: AUD(9) + IDR(5) vs non-IDR(1)
+        assert!(avcc_is_keyframe(
+            &[0, 0, 0, 1, 0x09, 0, 0, 0, 2, 0x65, 1],
+            4
+        ));
+        assert!(!avcc_is_keyframe(&[0, 0, 0, 2, 0x41, 1], 4));
+
+        // HEVC HVCC: IDR_W_RADL(19: 0x26), CRA_NUT(21: 0x2a) vs TRAIL_R(1: 0x02)
+        assert!(hvcc_is_keyframe(&[0, 0, 0, 2, 0x26, 0x01], 4));
+        assert!(hvcc_is_keyframe(&[0, 0, 0, 2, 0x2a, 0x01], 4));
+        assert!(!hvcc_is_keyframe(&[0, 0, 0, 2, 0x02, 0x01], 4));
+
+        // AV1: KEY_FRAME (0x00), INTER_FRAME (0x20), show_existing_frame (0x80)
+        assert!(av1_is_keyframe(&[0x32, 0x02, 0x00, 0x11]));
+        assert!(!av1_is_keyframe(&[0x32, 0x02, 0x20, 0x11]));
+        assert!(!av1_is_keyframe(&[0x1a, 0x01, 0x80]));
+        // AV1 reduced_still_picture_header (bit 3 of SEQ payload byte 0)
+        assert!(av1_is_keyframe(&[0x0a, 0x02, 0x18, 0x00, 0x32, 0x01, 0xff]));
+
+        // VP9: P0 keyframe (0x82: marker=2, p=0, show_ex=0, type=0) vs inter (0x86) vs show_ex (0x8a)
+        assert!(vp9_is_keyframe(&[0x82]));
+        assert!(!vp9_is_keyframe(&[0x86]));
+        assert!(!vp9_is_keyframe(&[0x8a]));
+        // VP9 Profile 3: marker=2(10), low=1, high=1, res=0, show_ex=0, type=0 -> 0xb0
+        assert!(vp9_is_keyframe(&[0xb0]));
+        assert!(!vp9_is_keyframe(&[0xb2])); // type=1 inter
+
+        // VP8: bit 0 == 0 is keyframe
+        assert!(vp8_is_keyframe(&[0x10]));
+        assert!(!vp8_is_keyframe(&[0x11]));
     }
 }

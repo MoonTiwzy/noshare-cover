@@ -6,8 +6,8 @@ use std::io::{Read, Seek};
 #[cfg(feature = "json")]
 use crate::mp4box::value_u32;
 use crate::mp4box::{
-    box_start, read_box_header_ext, skip_bytes, skip_bytes_to, AacConfig, BoxHeader,
-    BoxType, Error, FixedPointU16, Mp4Box, ReadBox, Result, HEADER_EXT_SIZE, HEADER_SIZE,
+    box_start, read_box_header_ext, skip_bytes, skip_bytes_to, AacConfig, BoxHeader, BoxType,
+    Error, FixedPointU16, Mp4Box, ReadBox, Result, HEADER_EXT_SIZE, HEADER_SIZE,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]

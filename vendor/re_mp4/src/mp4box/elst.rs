@@ -23,7 +23,7 @@ pub struct ElstBox {
 #[cfg_attr(feature = "json", derive(Serialize))]
 pub struct ElstEntry {
     pub segment_duration: u64,
-    pub media_time: u64,
+    pub media_time: i64,
     pub media_rate: u16,
     pub media_rate_fraction: u16,
 }
@@ -98,12 +98,12 @@ impl<R: Read + Seek> ReadBox<&mut R> for ElstBox {
             let (segment_duration, media_time) = if version == 1 {
                 (
                     reader.read_u64::<BigEndian>()?,
-                    reader.read_u64::<BigEndian>()?,
+                    reader.read_i64::<BigEndian>()?,
                 )
             } else {
                 (
-                    reader.read_u32::<BigEndian>()? as u64,
-                    reader.read_u32::<BigEndian>()? as u64,
+                    u64::from(reader.read_u32::<BigEndian>()?),
+                    i64::from(reader.read_i32::<BigEndian>()?),
                 )
             };
 

@@ -119,7 +119,7 @@ pub use ctts::CttsBox;
 pub use data::DataBox;
 pub use dinf::DinfBox;
 pub use edts::EdtsBox;
-pub use elst::ElstBox;
+pub use elst::{ElstBox, ElstEntry};
 pub use emsg::EmsgBox;
 pub use ftyp::FtypBox;
 pub use hdlr::HdlrBox;
@@ -146,7 +146,7 @@ pub use stsz::StszBox;
 pub use stts::SttsBox;
 pub use tfdt::TfdtBox;
 pub use tfhd::TfhdBox;
-pub use tkhd::TkhdBox;
+pub use tkhd::{TkhdBox, TrackFlag};
 pub use traf::TrafBox;
 pub use trak::TrakBox;
 pub use trex::TrexBox;
@@ -231,7 +231,7 @@ boxtype! {
     UrlBox  => 0x75726C20,
     SmhdBox => 0x736d6864,
     Avc1Box => 0x61766331,
-    // Avc3Box => 0x61766333,
+    Avc3Box => 0x61766333,
     AvcCBox => 0x61766343,
     Av01Box => 0x61763031,
     Av1CBox => 0x61763143,

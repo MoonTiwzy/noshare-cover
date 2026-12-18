@@ -3,12 +3,12 @@ use byteorder::{BigEndian, ReadBytesExt};
 use serde::Serialize;
 use std::io::{Read, Seek};
 
+use crate::mp4box::{
+    box_start, read_box_header_ext, skip_bytes_to, BoxType, Error, FixedPointU16, FixedPointU8,
+    Mp4Box, ReadBox, Result, HEADER_EXT_SIZE, HEADER_SIZE,
+};
 #[cfg(feature = "json")]
 use crate::mp4box::{value_u32, value_u8};
-use crate::mp4box::{
-    box_start, read_box_header_ext, skip_bytes_to, BoxType, Error,
-    FixedPointU16, FixedPointU8, Mp4Box, ReadBox, Result, HEADER_EXT_SIZE, HEADER_SIZE,
-};
 
 pub enum TrackFlag {
     TrackEnabled = 0x000001,

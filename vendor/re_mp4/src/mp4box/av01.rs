@@ -6,7 +6,7 @@ use std::io::{Read, Seek};
 #[cfg(feature = "json")]
 use crate::mp4box::value_u32;
 use crate::mp4box::{
-    box_start, skip_bytes, skip_bytes_to, BoxHeader, BoxType, Error, FixedPointU16,
+    box_start, skip_box, skip_bytes, skip_bytes_to, BoxHeader, BoxType, Error, FixedPointU16,
     Mp4Box, RawBox, ReadBox, Result, HEADER_SIZE,
 };
 
@@ -77,30 +77,39 @@ impl<R: Read + Seek> ReadBox<&mut R> for Av01Box {
         let depth = reader.read_u16::<BigEndian>()?;
         reader.read_i16::<BigEndian>()?; // pre-defined
 
-        let header = BoxHeader::read(reader)?;
-        let BoxHeader { name, size: s } = header;
-        if s > size {
-            return Err(Error::InvalidData(
+        let end = start + size;
+        loop {
+            let current = reader.stream_position()?;
+            if current >= end {
+                return Err(Error::InvalidData("av1c not found"));
+            }
+            let header = BoxHeader::read(reader)?;
+            let BoxHeader { name, size: s } = header;
+            let child_end = box_start(reader)?.checked_add(s).ok_or(Error::InvalidData(
                 "av01 box contains a box with a larger size than it",
-            ));
-        }
-        if name == BoxType::Av1CBox {
-            let av1c = RawBox::<Av1CBox>::read_box(reader, s)?;
+            ))?;
+            if child_end > end {
+                return Err(Error::InvalidData(
+                    "av01 box contains a box with a larger size than it",
+                ));
+            }
+            if name == BoxType::Av1CBox {
+                let av1c = RawBox::<Av1CBox>::read_box(reader, s)?;
 
-            skip_bytes_to(reader, start + size)?;
+                skip_bytes_to(reader, end)?;
 
-            Ok(Self {
-                data_reference_index,
-                width,
-                height,
-                horizresolution,
-                vertresolution,
-                frame_count,
-                depth,
-                av1c,
-            })
-        } else {
-            Err(Error::InvalidData("av1c not found"))
+                return Ok(Self {
+                    data_reference_index,
+                    width,
+                    height,
+                    horizresolution,
+                    vertresolution,
+                    frame_count,
+                    depth,
+                    av1c,
+                });
+            }
+            skip_box(reader, s)?;
         }
     }
 }

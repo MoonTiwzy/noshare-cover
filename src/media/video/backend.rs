@@ -1,32 +1,138 @@
 //! Picks the demuxer and decoder for a file and settings.
 //!
-//! Order: `backend = gpu`: GPU only, error if unavailable; `cpu`: software only;
-//! `auto`: non-CUDA GPU (VA-API on AMD/Intel, zero-copy when on the compositor's GPU),
-//! then software, and NVIDIA NVDEC only as a last resort for codecs without a CPU decoder
-//! (HEVC) unless `gpu_device` pins an NVIDIA node explicitly. Loading libcuda/libnvcuvid
-//! inside the compositor permanently retains a CUDA context and VRAM while still copying
-//! frames back to CPU, so `auto` prefers CPU decode whenever a software decoder exists.
+//! Priority order:
+//! - `backend = auto`:
+//!   1. Vulkan Video across all GPUs including NVIDIA (compositor GPU first, zero CUDA,
+//!      zero-copy DMA-BUF on compositor GPU, skipped for VP8).
+//!   2. VA-API across non-NVIDIA GPUs only (never pulls `nvidia-vaapi-driver` / `libcuda`).
+//!   3. Software CPU (`rav1d`, `openh264`, `libvpx`).
+//!   4. NVDEC strictly as a last resort (codecs with no CPU decoder such as HEVC, or an
+//!      explicitly pinned NVIDIA `gpu_device` when Vulkan Video failed).
+//! - `backend = gpu`: Vulkan Video -> VA-API (non-NVIDIA) -> NVDEC -> VA-API (NVIDIA);
+//!   never falls back to CPU.
+//! - `backend = cpu`: software only.
 //!
-//! Demuxers live in demux.rs (mp4/mov, webm/mkv), decoders in decode/: VA-API
-//! (vaapi-helper), NVDEC, and the CPU fallbacks rav1d (AV1), openh264 (H.264)
-//! and libvpx (VP8/VP9). The clock, decode thread and lifecycle are in
-//! pipeline.rs and mod.rs.
+//! When an earlier decoder opens for the codec and rejects the stream at the first
+//! packets (for example 10-bit H.264 High10 or HEVC 4:2:2), `Pipeline` cascades through
+//! every remaining candidate automatically before the first frame.
 
 use std::path::{Path, PathBuf};
 
-use super::pipeline::{Codec, Decoder, Demuxer, Pipeline, VideoInfo};
+use super::pipeline::{Codec, Decoder, Demuxer, Pipeline, Spare, VideoInfo};
 use crate::config::{Backend, Settings};
 use crate::gpu;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct NodeInfo {
+    path: PathBuf,
+    shared: bool,
+    nvidia: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Candidate {
+    Vulkan { node: PathBuf, shared: bool },
+    Vaapi { node: PathBuf, shared: bool },
+    Cpu,
+    Nvdec { node: PathBuf },
+}
+
+impl Candidate {
+    fn label(&self) -> &'static str {
+        match self {
+            Self::Vulkan { .. } => "GPU Vulkan",
+            Self::Vaapi { .. } => "GPU VA-API",
+            Self::Cpu => "CPU",
+            Self::Nvdec { .. } => "GPU NVDEC",
+        }
+    }
+
+    fn open(&self, info: &VideoInfo) -> Result<Box<dyn Decoder>, String> {
+        match self {
+            Self::Vulkan { node, shared } => open_vulkan(info, node, *shared),
+            Self::Vaapi { node, shared } => open_vaapi(&info.codec, node, *shared),
+            Self::Cpu => open_sw(info),
+            Self::Nvdec { node } => open_nvdec(&info.codec, node),
+        }
+    }
+}
+
+/// Pure priority planner, separated from device I/O so every vendor/backend/codec matrix
+/// can be unit-tested without opening any GPU node.
+fn plan_candidates(
+    codec: &Codec,
+    backend: Backend,
+    nodes: &[NodeInfo],
+    explicit_device: bool,
+) -> Vec<Candidate> {
+    if backend == Backend::Cpu {
+        return vec![Candidate::Cpu];
+    }
+
+    let mut plan = Vec::new();
+
+    // 1. Vulkan Video across all GPUs (incl. NVIDIA), compositor GPU first.
+    // Vulkan Video has no VP8 decode extension.
+    if !matches!(codec, Codec::Vp8 | Codec::Other(_)) {
+        for n in nodes {
+            plan.push(Candidate::Vulkan {
+                node: n.path.clone(),
+                shared: n.shared,
+            });
+        }
+    }
+
+    // 2. VA-API on non-NVIDIA GPUs only (avoids nvidia-vaapi-driver pulling libcuda).
+    if !matches!(codec, Codec::Other(_)) {
+        for n in nodes.iter().filter(|n| !n.nvidia) {
+            plan.push(Candidate::Vaapi {
+                node: n.path.clone(),
+                shared: n.shared,
+            });
+        }
+    }
+
+    match backend {
+        Backend::Auto => {
+            // 3. Software CPU fallback.
+            plan.push(Candidate::Cpu);
+            // 4. NVDEC strictly as a last resort: only when no CPU decoder exists (HEVC)
+            //    or the user explicitly pinned an NVIDIA gpu_device.
+            if matches!(codec, Codec::Hevc) || explicit_device {
+                for n in nodes.iter().filter(|n| n.nvidia) {
+                    plan.push(Candidate::Nvdec {
+                        node: n.path.clone(),
+                    });
+                }
+            }
+        }
+        Backend::Gpu => {
+            // 3. NVDEC on NVIDIA nodes (still GPU-only, never CPU).
+            if !matches!(codec, Codec::Other(_)) {
+                for n in nodes.iter().filter(|n| n.nvidia) {
+                    plan.push(Candidate::Nvdec {
+                        node: n.path.clone(),
+                    });
+                }
+                // 4. Explicit VA-API on NVIDIA only after Vulkan and NVDEC.
+                for n in nodes.iter().filter(|n| n.nvidia) {
+                    plan.push(Candidate::Vaapi {
+                        node: n.path.clone(),
+                        shared: n.shared,
+                    });
+                }
+            }
+        }
+        Backend::Cpu => unreachable!(),
+    }
+
+    plan
+}
+
 pub fn open_pipeline(path: &Path, looped: bool, settings: &Settings) -> Result<Pipeline, String> {
     let demux = open_demuxer(path)?;
-    let (decoder, on_gpu) = open_decoder(demux.info(), settings)?;
-    let pipe = Pipeline::new(demux, decoder, looped);
-    Ok(if on_gpu && settings.backend == Backend::Auto {
-        pipe.with_spare(open_sw)
-    } else {
-        pipe
-    })
+    let (decoder, spares) = open_decoder_with_spares(demux.info(), settings)?;
+    Ok(Pipeline::new(demux, decoder, looped).with_spares(spares))
 }
 
 fn open_demuxer(path: &Path) -> Result<Box<dyn Demuxer>, String> {
@@ -53,98 +159,130 @@ fn sw_threads(width: u32, height: u32) -> usize {
     std::thread::available_parallelism().map_or(max.min(2), |n| n.get().clamp(1, max))
 }
 
-/// The decoder, and whether it is a GPU one.
-fn open_decoder(info: &VideoInfo, settings: &Settings) -> Result<(Box<dyn Decoder>, bool), String> {
-    let codec = &info.codec;
+fn open_decoder_with_spares(
+    info: &VideoInfo,
+    settings: &Settings,
+) -> Result<(Box<dyn Decoder>, Vec<Spare>), String> {
     let mut reasons = Vec::new();
-    let mut skipped_nvidia: Vec<(PathBuf, bool)> = Vec::new();
+    let mut nodes = Vec::new();
 
     if matches!(settings.backend, Backend::Auto | Backend::Gpu) {
         let compositor = settings.compositor.as_deref();
-        let skip_nvidia = settings.backend == Backend::Auto && settings.gpu_device.is_none();
         match gpu::render_node_order(settings.gpu_device.as_deref(), compositor) {
-            Ok(nodes) => {
-                for node in nodes {
-                    // decoded on the compositor's own GPU, a frame can stay in video memory
+            Ok(ordered) => {
+                for path in ordered {
+                    // Decoded on the compositor's own GPU, frames stay in video memory.
                     let shared =
-                        compositor.is_some() && gpu::device_of_node(&node).as_deref() == compositor;
-                    // In `auto` without an explicit gpu_device, skip NVIDIA nodes completely
-                    // (both NVDEC and nvidia-vaapi-driver): both pull libcuda into the
-                    // compositor permanently without offering zero-copy dmabuf.
-                    if skip_nvidia && gpu::node_is_nvidia(&node) {
-                        skipped_nvidia.push((node, shared));
-                        continue;
-                    }
-                    match open_hw(codec, &node, shared) {
-                        Ok(d) => return Ok((d, true)),
-                        Err(e) => reasons.push(format!("GPU {}: {e}", node.display())),
-                    }
+                        compositor.is_some() && gpu::device_of_node(&path).as_deref() == compositor;
+                    let nvidia = gpu::node_is_nvidia(&path);
+                    nodes.push(NodeInfo {
+                        path,
+                        shared,
+                        nvidia,
+                    });
                 }
             }
             Err(e) => reasons.push(format!("GPU: {e}")),
         }
-        if settings.backend == Backend::Gpu {
-            return Err(reasons.join("; "));
+    }
+
+    let plan = plan_candidates(
+        &info.codec,
+        settings.backend,
+        &nodes,
+        settings.gpu_device.is_some(),
+    );
+    let mut iter = plan.into_iter();
+    while let Some(cand) = iter.next() {
+        match cand.open(info) {
+            Ok(decoder) => {
+                let spares = iter
+                    .map(|next| {
+                        let label = next.label();
+                        Spare::new(label, move |vi| next.open(vi))
+                    })
+                    .collect();
+                return Ok((decoder, spares));
+            }
+            Err(e) => reasons.push(format!("{}: {e}", cand.label())),
         }
     }
 
-    match open_sw(info) {
-        Ok(d) => Ok((d, false)),
-        Err(e) => {
-            reasons.push(format!("CPU: {e}"));
-            // Last-resort fallback to skipped NVIDIA nodes only for codecs with no CPU decoder.
-            if matches!(codec, Codec::Hevc) {
-                for (node, shared) in skipped_nvidia {
-                    match open_hw(codec, &node, shared) {
-                        Ok(d) => return Ok((d, true)),
-                        Err(hw_err) => reasons.push(format!("GPU {}: {hw_err}", node.display())),
-                    }
-                }
-            } else if !skipped_nvidia.is_empty() {
-                reasons.push(
-                    "NVIDIA GPU skipped in auto mode (set backend = \"gpu\" for NVDEC)".into(),
-                );
-            }
-            Err(reasons.join("; "))
-        }
+    if reasons.is_empty() {
+        reasons.push(format!(
+            "GPU: no hardware decoder supports {:?}",
+            info.codec
+        ));
+    }
+    Err(reasons.join("; "))
+}
+
+#[cfg_attr(
+    not(all(feature = "vulkan", target_os = "linux")),
+    allow(unused_variables)
+)]
+fn open_vulkan(info: &VideoInfo, node: &Path, shared: bool) -> Result<Box<dyn Decoder>, String> {
+    #[cfg(all(feature = "vulkan", target_os = "linux"))]
+    {
+        Ok(Box::new(super::decode::vulkan::VulkanDecoder::new(
+            &info.codec,
+            node,
+            info.width,
+            info.height,
+            shared,
+        )?))
+    }
+    #[cfg(not(all(feature = "vulkan", target_os = "linux")))]
+    {
+        Err(format!(
+            "Vulkan Video is not available in this build ({:?}, {})",
+            info.codec,
+            node.display()
+        ))
     }
 }
 
-/// GPU decoder for a render node. NVIDIA: NVDEC directly first (the driver
-/// parses the stream itself), then VA-API (nvidia-vaapi-driver); Intel/AMD: VA-API.
-/// `shared`: the compositor draws with this GPU, so VA-API hands its frames out in
-/// video memory when the GPU can do that.
 #[cfg_attr(
     not(all(feature = "vaapi", target_os = "linux")),
     allow(unused_variables)
 )]
-fn open_hw(codec: &Codec, node: &Path, shared: bool) -> Result<Box<dyn Decoder>, String> {
-    let mut reasons: Vec<String> = Vec::new();
-
-    #[cfg(feature = "nvdec")]
-    if super::decode::nvdec::node_is_nvidia(node) {
-        match super::decode::nvdec::NvdecDecoder::new(codec, Some(node)) {
-            Ok(d) => return Ok(Box::new(d)),
-            Err(e) => reasons.push(format!("NVDEC: {e}")),
-        }
-    }
-
+fn open_vaapi(codec: &Codec, node: &Path, shared: bool) -> Result<Box<dyn Decoder>, String> {
     #[cfg(all(feature = "vaapi", target_os = "linux"))]
-    match super::decode::vaapi::VaapiDecoder::new(codec, node, shared) {
-        Ok(d) => return Ok(Box::new(d)),
-        Err(e) => reasons.push(format!("VA-API: {e}")),
+    {
+        Ok(Box::new(super::decode::vaapi::VaapiDecoder::new(
+            codec, node, shared,
+        )?))
     }
     #[cfg(not(all(feature = "vaapi", target_os = "linux")))]
-    reasons.push(format!(
-        "VA-API is not available in this build ({codec:?}, {})",
-        node.display()
-    ));
+    {
+        Err(format!(
+            "VA-API is not available in this build ({codec:?}, {})",
+            node.display()
+        ))
+    }
+}
 
-    Err(reasons.join("; "))
+#[cfg_attr(not(feature = "nvdec"), allow(unused_variables))]
+fn open_nvdec(codec: &Codec, node: &Path) -> Result<Box<dyn Decoder>, String> {
+    #[cfg(feature = "nvdec")]
+    {
+        Ok(Box::new(super::decode::nvdec::NvdecDecoder::new(
+            codec,
+            Some(node),
+        )?))
+    }
+    #[cfg(not(feature = "nvdec"))]
+    {
+        Err(format!(
+            "NVDEC is not available in this build ({codec:?}, {})",
+            node.display()
+        ))
+    }
 }
 
 fn open_sw(info: &VideoInfo) -> Result<Box<dyn Decoder>, String> {
     // YUV frames -> premultiplied BGRA in a single pass (yuv.rs).
+    #[cfg(any(feature = "cpu-av1", feature = "cpu-vpx"))]
     let threads = sw_threads(info.width, info.height);
     match &info.codec {
         #[cfg(feature = "cpu-av1")]
@@ -177,6 +315,21 @@ mod tests {
         }
     }
 
+    fn hybrid_nodes() -> Vec<NodeInfo> {
+        vec![
+            NodeInfo {
+                path: PathBuf::from("/dev/dri/renderD128"),
+                shared: true,
+                nvidia: true,
+            },
+            NodeInfo {
+                path: PathBuf::from("/dev/dri/renderD129"),
+                shared: false,
+                nvidia: false,
+            },
+        ]
+    }
+
     #[test]
     fn gpu_only_reports_why() {
         let s = Settings {
@@ -184,7 +337,9 @@ mod tests {
             gpu_device: Some("/nonexistent/renderD999".into()),
             ..Settings::default()
         };
-        let err = open_decoder(&info(Codec::Av1), &s).err().unwrap();
+        let err = open_decoder_with_spares(&info(Codec::Av1), &s)
+            .err()
+            .unwrap();
         assert!(err.contains("GPU"), "{err}");
         assert!(!err.contains("CPU"), "gpu-only must not fall back: {err}");
     }
@@ -196,10 +351,111 @@ mod tests {
             gpu_device: Some("/nonexistent/renderD999".into()),
             ..Settings::default()
         };
-        let err = open_decoder(&info(Codec::Other("V_TEST".into())), &s)
+        let err = open_decoder_with_spares(&info(Codec::Other("V_TEST".into())), &s)
             .err()
             .unwrap();
         assert!(err.contains("GPU") && err.contains("CPU"), "{err}");
+    }
+
+    #[test]
+    fn auto_prefers_vulkan_all_gpus_then_non_nvidia_vaapi_then_cpu_without_cuda() {
+        let nodes = hybrid_nodes();
+        let h264 = plan_candidates(&Codec::H264, Backend::Auto, &nodes, false);
+        assert_eq!(
+            h264,
+            vec![
+                Candidate::Vulkan {
+                    node: PathBuf::from("/dev/dri/renderD128"),
+                    shared: true,
+                },
+                Candidate::Vulkan {
+                    node: PathBuf::from("/dev/dri/renderD129"),
+                    shared: false,
+                },
+                Candidate::Vaapi {
+                    node: PathBuf::from("/dev/dri/renderD129"),
+                    shared: false,
+                },
+                Candidate::Cpu,
+            ]
+        );
+
+        // VP8 skips Vulkan Video, tries non-NVIDIA VA-API then CPU (never NVIDIA CUDA).
+        let vp8 = plan_candidates(&Codec::Vp8, Backend::Auto, &nodes, false);
+        assert_eq!(
+            vp8,
+            vec![
+                Candidate::Vaapi {
+                    node: PathBuf::from("/dev/dri/renderD129"),
+                    shared: false,
+                },
+                Candidate::Cpu,
+            ]
+        );
+
+        // HEVC adds NVDEC strictly as last resort after CPU.
+        let hevc = plan_candidates(&Codec::Hevc, Backend::Auto, &nodes, false);
+        assert_eq!(
+            hevc,
+            vec![
+                Candidate::Vulkan {
+                    node: PathBuf::from("/dev/dri/renderD128"),
+                    shared: true,
+                },
+                Candidate::Vulkan {
+                    node: PathBuf::from("/dev/dri/renderD129"),
+                    shared: false,
+                },
+                Candidate::Vaapi {
+                    node: PathBuf::from("/dev/dri/renderD129"),
+                    shared: false,
+                },
+                Candidate::Cpu,
+                Candidate::Nvdec {
+                    node: PathBuf::from("/dev/dri/renderD128"),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn gpu_mode_tries_vulkan_vaapi_nvdec_and_never_cpu() {
+        let nodes = hybrid_nodes();
+        let gpu = plan_candidates(&Codec::Av1, Backend::Gpu, &nodes, false);
+        assert_eq!(
+            gpu,
+            vec![
+                Candidate::Vulkan {
+                    node: PathBuf::from("/dev/dri/renderD128"),
+                    shared: true,
+                },
+                Candidate::Vulkan {
+                    node: PathBuf::from("/dev/dri/renderD129"),
+                    shared: false,
+                },
+                Candidate::Vaapi {
+                    node: PathBuf::from("/dev/dri/renderD129"),
+                    shared: false,
+                },
+                Candidate::Nvdec {
+                    node: PathBuf::from("/dev/dri/renderD128"),
+                },
+                Candidate::Vaapi {
+                    node: PathBuf::from("/dev/dri/renderD128"),
+                    shared: true,
+                },
+            ]
+        );
+        assert!(!gpu.contains(&Candidate::Cpu));
+    }
+
+    #[test]
+    fn cpu_mode_only_plans_cpu() {
+        let nodes = hybrid_nodes();
+        assert_eq!(
+            plan_candidates(&Codec::H264, Backend::Cpu, &nodes, false),
+            vec![Candidate::Cpu]
+        );
     }
 
     #[test]
@@ -222,7 +478,7 @@ mod real {
     fn run_cpu(file: &str, decoder: &str) {
         run(
             file,
-            decoder,
+            &[decoder],
             Settings {
                 backend: Backend::Cpu,
                 ..Settings::default()
@@ -230,16 +486,15 @@ mod real {
         );
     }
 
-    /// GPU decode on the render node in NSC_TEST_GPU (`/dev/dri/renderD129`); without it
-    /// the test is skipped.
-    #[cfg(all(feature = "vaapi", target_os = "linux"))]
-    fn run_gpu(file: &str, decoder: &str) {
+    /// GPU decode on the render node in NSC_TEST_GPU; without it the test is skipped.
+    #[cfg(all(any(feature = "vulkan", feature = "vaapi"), target_os = "linux"))]
+    fn run_gpu(file: &str) {
         let Some(node) = std::env::var_os("NSC_TEST_GPU") else {
             return;
         };
         run(
             file,
-            decoder,
+            &["Vulkan Video (GPU)", "VA-API (GPU)"],
             Settings {
                 backend: Backend::Gpu,
                 gpu_device: Some(node.into()),
@@ -248,7 +503,7 @@ mod real {
         );
     }
 
-    fn run(file: &str, decoder: &str, s: Settings) {
+    fn run(file: &str, decoders: &[&str], s: Settings) {
         let Some(dir) = std::env::var_os("NSC_TEST_MEDIA").map(std::path::PathBuf::from) else {
             return;
         };
@@ -264,7 +519,11 @@ mod real {
             }
             Err(e) => panic!("{file}: {e}"),
         };
-        assert_eq!(p.decoder_name(), decoder);
+        assert!(
+            decoders.contains(&p.decoder_name()),
+            "expected one of {decoders:?}, got {}",
+            p.decoder_name()
+        );
         let mut last = None;
         for n in 0..400 {
             let Next::Frame(f) = p.next_frame().unwrap() else {
@@ -319,15 +578,15 @@ mod real {
         run_cpu("av1.mp4", "rav1d (CPU)");
     }
 
-    #[cfg(all(feature = "vaapi", target_os = "linux"))]
+    #[cfg(all(any(feature = "vulkan", feature = "vaapi"), target_os = "linux"))]
     #[test]
     fn h264_mp4_decodes_on_gpu() {
-        run_gpu("h264.mp4", "VA-API (GPU)");
+        run_gpu("h264.mp4");
     }
 
     /// With the compositor on the decoder's GPU the frames never leave video memory: RGB
     /// dma-bufs, a few buffers taking turns, scaled towards the size they are shown at.
-    #[cfg(all(feature = "vaapi", target_os = "linux"))]
+    #[cfg(all(any(feature = "vulkan", feature = "vaapi"), target_os = "linux"))]
     #[test]
     fn frames_stay_in_video_memory_on_the_compositors_gpu() {
         let (Some(node), Some(dir)) = (
@@ -361,7 +620,6 @@ mod real {
             };
             match n {
                 0..150 => assert_eq!((d.width, d.height), (640, 360), "frame {n}"),
-                // what was decoded before the size was known is still on its way
                 150..170 => {}
                 _ => assert_eq!((d.width, d.height), (320, 180), "frame {n}"),
             }
@@ -383,15 +641,15 @@ mod real {
         );
     }
 
-    #[cfg(all(feature = "vaapi", target_os = "linux"))]
+    #[cfg(all(any(feature = "vulkan", feature = "vaapi"), target_os = "linux"))]
     #[test]
     fn vp9_webm_decodes_on_gpu() {
-        run_gpu("vp9.webm", "VA-API (GPU)");
+        run_gpu("vp9.webm");
     }
 
-    #[cfg(all(feature = "vaapi", target_os = "linux"))]
+    #[cfg(all(any(feature = "vulkan", feature = "vaapi"), target_os = "linux"))]
     #[test]
     fn av1_mp4_decodes_on_gpu() {
-        run_gpu("av1.mp4", "VA-API (GPU)");
+        run_gpu("av1.mp4");
     }
 }

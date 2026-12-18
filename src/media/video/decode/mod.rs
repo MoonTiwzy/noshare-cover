@@ -4,6 +4,8 @@
 
 #[cfg(feature = "cpu-av1")]
 pub mod av1;
+#[cfg(all(any(feature = "vaapi", feature = "vulkan"), target_os = "linux"))]
+pub mod gpu_helper;
 #[cfg(feature = "cpu-h264")]
 pub mod h264;
 #[cfg(feature = "nvdec")]
@@ -12,6 +14,8 @@ pub mod nvdec;
 pub mod vaapi;
 #[cfg(feature = "cpu-vpx")]
 pub mod vpx;
+#[cfg(all(feature = "vulkan", target_os = "linux"))]
+pub mod vulkan;
 
 /// Packets a CPU decoder refused, one after another, with no picture in between. A decoder
 /// skips a broken packet (the next keyframe fixes everything) and reports the stream as

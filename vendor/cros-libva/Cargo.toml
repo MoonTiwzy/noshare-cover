@@ -22,6 +22,9 @@ repository = "https://github.com/chromeos/cros-libva"
 [dependencies.bitflags]
 version = "2.5"
 
+[dependencies.libc]
+version = "0.2"
+
 [dependencies.log]
 version = "0"
 features = ["release_max_level_debug"]
@@ -31,6 +34,3 @@ version = "1"
 
 [dev-dependencies.crc32fast]
 version = "1.2.1"
-
-[build-dependencies.pkg-config]
-version = "0.3.31"

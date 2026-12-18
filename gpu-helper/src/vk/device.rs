@@ -1,0 +1,1222 @@
+//! Vulkan 1.3 device, queue selection, DRM render-node matching, and tracked
+//! memory allocation for Vulkan Video decoding + compute color conversion.
+//!
+//! Intentionally free of any `noshare-cover`-specific ABI types so the module
+//! can be shared verbatim across repositories.
+
+use std::ffi::{CStr, c_char, c_void};
+use std::os::unix::fs::MetadataExt;
+use std::ptr::{null, null_mut};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use crate::vk_sys as vk;
+
+/// Khronos `VkDriverId` values used solely for documented driver-conformance quirks.
+pub const VK_DRIVER_ID_MESA_RADV: i32 = 3;
+pub const VK_DRIVER_ID_NVIDIA_PROPRIETARY: i32 = 4;
+pub const VK_DRIVER_ID_INTEL_OPEN_SOURCE_MESA: i32 = 6;
+
+/// Linux DRM major/minor device number pair identifying a GPU render/primary node.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DrmNodeId {
+    pub major: i64,
+    pub minor: i64,
+}
+
+/// Extract DRM major/minor numbers from a `st_rdev` / `dev_t` value.
+#[inline]
+pub fn drm_node_id_from_dev(dev: u64) -> DrmNodeId {
+    let raw = dev as libc::dev_t;
+    DrmNodeId {
+        major: libc::major(raw) as i64,
+        minor: libc::minor(raw) as i64,
+    }
+}
+
+/// Resolve DRM major/minor numbers by `stat`ing a device path (e.g. `/dev/dri/renderD128`).
+pub fn drm_node_id_from_path(path: &str) -> Result<DrmNodeId, String> {
+    let meta = std::fs::metadata(path).map_err(|e| format!("stat {path}: {e}"))?;
+    Ok(drm_node_id_from_dev(meta.rdev()))
+}
+
+/// Check whether a Vulkan physical device's `VK_EXT_physical_device_drm` properties
+/// match a requested DRM render or primary node.
+#[inline]
+pub fn match_drm_node(props: &vk::VkPhysicalDeviceDrmPropertiesEXT, want: DrmNodeId) -> bool {
+    let render_match = props.has_render != 0
+        && props.render_major == want.major
+        && props.render_minor == want.minor;
+    let primary_match = props.has_primary != 0
+        && props.primary_major == want.major
+        && props.primary_minor == want.minor;
+    render_match || primary_match
+}
+
+/// Enabled Vulkan device extensions and key features on a [`VkContext`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VkExtensions {
+    pub video_queue: bool,
+    pub video_decode_queue: bool,
+    pub video_decode_h264: bool,
+    pub video_decode_h265: bool,
+    pub video_decode_av1: bool,
+    pub video_decode_vp9: bool,
+    pub video_maintenance1: bool,
+    pub video_maintenance2: bool,
+    pub external_memory_fd: bool,
+    pub external_memory_dma_buf: bool,
+    pub image_drm_format_modifier: bool,
+    pub queue_family_foreign: bool,
+    pub physical_device_drm: bool,
+    pub storage_write_without_format: bool,
+}
+
+/// Driver identification metadata queried from `VkPhysicalDeviceProperties2`.
+#[derive(Clone, Default)]
+pub struct VkDriverInfo {
+    pub driver_id: i32,
+    pub driver_name: String,
+    pub driver_info: String,
+    pub conformance_version: vk::VkConformanceVersion,
+    pub device_name: String,
+    pub vendor_id: u32,
+    pub device_id: u32,
+}
+
+impl std::fmt::Debug for VkDriverInfo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VkDriverInfo")
+            .field("driver_id", &self.driver_id)
+            .field("driver_name", &self.driver_name)
+            .field("driver_info", &self.driver_info)
+            .field(
+                "conformance_version",
+                &(
+                    self.conformance_version.major,
+                    self.conformance_version.minor,
+                    self.conformance_version.subminor,
+                    self.conformance_version.patch,
+                ),
+            )
+            .field("device_name", &self.device_name)
+            .field("vendor_id", &self.vendor_id)
+            .field("device_id", &self.device_id)
+            .finish()
+    }
+}
+
+impl VkDriverInfo {
+    /// Whether the driver requires the standard FFmpeg Vulkan Video AV1 `OrderHints`
+    /// conformance workaround (conformance version strictly below `1.3.8.3`).
+    #[inline]
+    pub fn av1_order_hints_quirk(&self) -> bool {
+        self.driver_id == VK_DRIVER_ID_NVIDIA_PROPRIETARY
+            && (
+                self.conformance_version.major,
+                self.conformance_version.minor,
+                self.conformance_version.subminor,
+                self.conformance_version.patch,
+            ) < (1, 3, 8, 3)
+    }
+}
+
+/// Pure-CPU queue family summary used by [`select_queue_families`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct QueueFamilySummary {
+    pub queue_flags: vk::VkFlags,
+    pub queue_count: u32,
+    pub video_codec_ops: vk::VkFlags,
+    pub query_result_status: bool,
+}
+
+/// Selected `(decode_qf, compute_qf)` pair from [`select_queue_families`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SelectedQueues {
+    pub decode_qf: u32,
+    pub compute_qf: u32,
+    pub decode_codec_ops: vk::VkFlags,
+    pub decode_query_result_status: bool,
+}
+
+/// Select a `VIDEO_DECODE` queue family supporting `required_codec_op` and a `COMPUTE`
+/// queue family from enumerated queue properties.
+///
+/// Compute family preference:
+/// 1. Same family as `decode_qf` (zero queue-family ownership transfers).
+/// 2. Universal `GRAPHICS | COMPUTE` family (most widely tested for DRM modifiers & copies).
+/// 3. Any `COMPUTE` family.
+pub fn select_queue_families(
+    families: &[QueueFamilySummary],
+    required_codec_op: vk::VkFlags,
+) -> Option<SelectedQueues> {
+    let mut decode_pick: Option<(u32, QueueFamilySummary)> = None;
+    for (idx, fam) in families.iter().enumerate() {
+        if fam.queue_count == 0 {
+            continue;
+        }
+        let has_decode = (fam.queue_flags & vk::VK_QUEUE_VIDEO_DECODE_BIT_KHR) != 0;
+        let has_codec = (fam.video_codec_ops & required_codec_op) == required_codec_op;
+        if has_decode && has_codec {
+            let prefer = match decode_pick {
+                None => true,
+                Some((_, cur)) => {
+                    // Prefer a family that also has COMPUTE (avoids QFOT) or supports status queries.
+                    let cur_both = (cur.queue_flags & vk::VK_QUEUE_COMPUTE_BIT) != 0;
+                    let new_both = (fam.queue_flags & vk::VK_QUEUE_COMPUTE_BIT) != 0;
+                    (!cur_both && new_both)
+                        || (cur_both == new_both
+                            && !cur.query_result_status
+                            && fam.query_result_status)
+                }
+            };
+            if prefer {
+                decode_pick = Some((idx as u32, *fam));
+            }
+        }
+    }
+    let (decode_qf, decode_fam) = decode_pick?;
+
+    let mut compute_qf: Option<u32> = None;
+    let mut compute_rank: u8 = 0;
+    for (idx, fam) in families.iter().enumerate() {
+        if fam.queue_count == 0 || (fam.queue_flags & vk::VK_QUEUE_COMPUTE_BIT) == 0 {
+            continue;
+        }
+        let qf = idx as u32;
+        let rank = if qf == decode_qf {
+            3
+        } else if (fam.queue_flags & vk::VK_QUEUE_GRAPHICS_BIT) != 0 {
+            2
+        } else {
+            1
+        };
+        if rank > compute_rank {
+            compute_rank = rank;
+            compute_qf = Some(qf);
+        }
+    }
+
+    Some(SelectedQueues {
+        decode_qf,
+        compute_qf: compute_qf?,
+        decode_codec_ops: decode_fam.video_codec_ops,
+        decode_query_result_status: decode_fam.query_result_status,
+    })
+}
+
+/// Pure-CPU memory-type search matching `type_bits` with `required` and `preferred` flags.
+pub fn find_memory_type_in(
+    mem_props: &vk::VkPhysicalDeviceMemoryProperties,
+    type_bits: u32,
+    required: vk::VkFlags,
+    preferred: vk::VkFlags,
+) -> Option<u32> {
+    let count = (mem_props.memory_type_count as usize).min(vk::VK_MAX_MEMORY_TYPES);
+    let want_both = required | preferred;
+    if preferred != 0 {
+        for (i, mt) in mem_props.memory_types.iter().enumerate().take(count) {
+            if (type_bits & (1u32 << i)) != 0 && (mt.property_flags & want_both) == want_both {
+                return Some(i as u32);
+            }
+        }
+    }
+    for (i, mt) in mem_props.memory_types.iter().enumerate().take(count) {
+        if (type_bits & (1u32 << i)) != 0 && (mt.property_flags & required) == required {
+            return Some(i as u32);
+        }
+    }
+    None
+}
+
+/// Live Vulkan 1.3 instance + logical device + decode/compute queues.
+///
+/// Dropping the last `Arc<VkContext>` calls `vkDeviceWaitIdle`, `vkDestroyDevice`,
+/// and `vkDestroyInstance` so drivers release all device and instance VRAM cleanly.
+pub struct VkContext {
+    pub instance: vk::VkInstance,
+    pub inst_fn: vk::InstanceFn,
+    pub phys: vk::VkPhysicalDevice,
+    pub device: vk::VkDevice,
+    pub dev_fn: vk::DeviceFn,
+    pub decode_qf: u32,
+    pub decode_queue: vk::VkQueue,
+    pub compute_qf: u32,
+    pub compute_queue: vk::VkQueue,
+    pub decode_codec_ops: vk::VkFlags,
+    pub decode_query_result_status: bool,
+    pub mem_props: vk::VkPhysicalDeviceMemoryProperties,
+    pub limits: vk::VkPhysicalDeviceLimits,
+    pub ext: VkExtensions,
+    pub driver: VkDriverInfo,
+    vram_bytes: AtomicU64,
+}
+
+// SAFETY: `VkContext` is accessed on the decoder thread; Vulkan handles inside are
+// externally synchronized by callers owning the decoder / `Arc<VkContext>`.
+unsafe impl Send for VkContext {}
+// SAFETY: all interior mutation uses `AtomicU64` and Vulkan calls are serialized by `&mut` owners.
+unsafe impl Sync for VkContext {}
+
+struct InstanceGuard {
+    instance: vk::VkInstance,
+    destroy: Option<vk::PFN_vkDestroyInstance>,
+}
+
+impl Drop for InstanceGuard {
+    fn drop(&mut self) {
+        if !self.instance.is_null()
+            && let Some(destroy) = self.destroy
+        {
+            // SAFETY: `self.instance` was created by `vkCreateInstance` and ownership
+            // was not transferred out before an error occurred.
+            unsafe { destroy(self.instance, null()) };
+        }
+    }
+}
+
+struct DeviceGuard {
+    device: vk::VkDevice,
+    destroy: Option<vk::PFN_vkDestroyDevice>,
+}
+
+impl Drop for DeviceGuard {
+    fn drop(&mut self) {
+        if !self.device.is_null()
+            && let Some(destroy) = self.destroy
+        {
+            // SAFETY: `self.device` was created by `vkCreateDevice` and ownership
+            // was not transferred out before an error occurred.
+            unsafe { destroy(self.device, null()) };
+        }
+    }
+}
+
+fn codec_extension_for_op(op: vk::VkFlags) -> Result<&'static CStr, String> {
+    match op {
+        vk::VK_VIDEO_CODEC_OPERATION_DECODE_H264_BIT_KHR => {
+            Ok(vk::VK_KHR_VIDEO_DECODE_H264_EXTENSION_NAME)
+        }
+        vk::VK_VIDEO_CODEC_OPERATION_DECODE_H265_BIT_KHR => {
+            Ok(vk::VK_KHR_VIDEO_DECODE_H265_EXTENSION_NAME)
+        }
+        vk::VK_VIDEO_CODEC_OPERATION_DECODE_AV1_BIT_KHR => {
+            Ok(vk::VK_KHR_VIDEO_DECODE_AV1_EXTENSION_NAME)
+        }
+        vk::VK_VIDEO_CODEC_OPERATION_DECODE_VP9_BIT_KHR => {
+            Ok(vk::VK_KHR_VIDEO_DECODE_VP9_EXTENSION_NAME)
+        }
+        _ => Err(format!("unsupported Vulkan Video codec op 0x{op:x}")),
+    }
+}
+
+fn cstr_from_array(buf: &[c_char]) -> String {
+    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    let bytes: Vec<u8> = buf[..len].iter().map(|&c| c as u8).collect();
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+fn has_ext(exts: &[vk::VkExtensionProperties], target: &CStr) -> bool {
+    let want = target.to_bytes();
+    exts.iter().any(|e| {
+        let len = e
+            .extension_name
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(e.extension_name.len());
+        len == want.len()
+            && e.extension_name[..len]
+                .iter()
+                .zip(want.iter())
+                .all(|(&a, &b)| (a as u8) == b)
+    })
+}
+
+fn enumerate_device_exts(
+    inst_fn: &vk::InstanceFn,
+    phys: vk::VkPhysicalDevice,
+) -> Result<Vec<vk::VkExtensionProperties>, String> {
+    let mut count = 0u32;
+    // SAFETY: valid physical device and count out-pointer.
+    let r = unsafe {
+        (inst_fn.enumerate_device_extension_properties)(phys, null(), &raw mut count, null_mut())
+    };
+    vk::vk_ok(r).map_err(|e| {
+        format!(
+            "vkEnumerateDeviceExtensionProperties count: {}",
+            vk::vk_result_name(e)
+        )
+    })?;
+    if count == 0 {
+        return Ok(Vec::new());
+    }
+    let mut out = vec![vk::VkExtensionProperties::default(); count as usize];
+    // SAFETY: `out` has capacity `count` matching the prior count query.
+    let r = unsafe {
+        (inst_fn.enumerate_device_extension_properties)(
+            phys,
+            null(),
+            &raw mut count,
+            out.as_mut_ptr(),
+        )
+    };
+    if r != vk::VK_SUCCESS && r != vk::VK_INCOMPLETE {
+        return Err(format!(
+            "vkEnumerateDeviceExtensionProperties: {}",
+            vk::vk_result_name(r)
+        ));
+    }
+    out.truncate(count as usize);
+    Ok(out)
+}
+
+struct CandidateDevice {
+    phys: vk::VkPhysicalDevice,
+    score: u32,
+    queues: SelectedQueues,
+    driver: VkDriverInfo,
+    limits: vk::VkPhysicalDeviceLimits,
+    exts: Vec<vk::VkExtensionProperties>,
+    has_drm_ext: bool,
+    drm_matched: bool,
+}
+
+#[derive(Clone, Copy)]
+struct VkTeardownHandles {
+    instance: vk::VkInstance,
+    destroy_instance: vk::PFN_vkDestroyInstance,
+    device: vk::VkDevice,
+    device_wait_idle: vk::PFN_vkDeviceWaitIdle,
+    destroy_device: vk::PFN_vkDestroyDevice,
+}
+
+impl VkTeardownHandles {
+    fn destroy(self) {
+        // SAFETY: `VkContext::drop` runs only after the last `Arc<VkContext>` is released,
+        // meaning all child Vulkan objects have already been destroyed. Destroying both
+        // `VkDevice` and `VkInstance` releases all driver-side VRAM and worker threads.
+        unsafe {
+            if !self.device.is_null() {
+                let _ = (self.device_wait_idle)(self.device);
+                (self.destroy_device)(self.device, null());
+            }
+            if !self.instance.is_null() {
+                (self.destroy_instance)(self.instance, null());
+            }
+        }
+    }
+}
+
+impl VkContext {
+    /// Open a Vulkan 1.3 context on the GPU matching `render_dev` / `node_path` (or the
+    /// best available GPU when both are `None`) with decode support for `required_codec_op`.
+    ///
+    /// Runs instance/device creation on a clean non-EGL helper thread so Vulkan ICDs that
+    /// share thread-local state with EGL cannot disturb a live `EGLContext` bound on the
+    /// caller's thread.
+    pub fn open(
+        render_dev: Option<u64>,
+        node_path: Option<&str>,
+        required_codec_op: vk::VkFlags,
+    ) -> Result<Arc<Self>, String> {
+        let node_owned = node_path.map(str::to_owned);
+        let fallback_node = node_owned.clone();
+        match std::thread::Builder::new()
+            .name("vk-ctx".into())
+            .spawn(move || Self::open_inline(render_dev, node_owned.as_deref(), required_codec_op))
+        {
+            Ok(handle) => match handle.join() {
+                Ok(res) => res,
+                Err(_) => Err("Vulkan context init helper thread panicked".to_owned()),
+            },
+            Err(_) => Self::open_inline(render_dev, fallback_node.as_deref(), required_codec_op),
+        }
+    }
+
+    fn open_inline(
+        render_dev: Option<u64>,
+        node_path: Option<&str>,
+        required_codec_op: vk::VkFlags,
+    ) -> Result<Arc<Self>, String> {
+        let required_codec_ext = codec_extension_for_op(required_codec_op)?;
+        let want_drm = match (render_dev, node_path) {
+            (Some(dev), _) => Some(drm_node_id_from_dev(dev)),
+            (None, Some(path)) if !path.is_empty() => Some(drm_node_id_from_path(path)?),
+            _ => None,
+        };
+
+        let lib = vk::VkLibrary::open()?;
+        if let Some(enum_ver) = lib.enumerate_instance_version {
+            let mut api_ver = 0u32;
+            // SAFETY: valid out-pointer.
+            let r = unsafe { enum_ver(&raw mut api_ver) };
+            if r == vk::VK_SUCCESS && api_ver < vk::VK_API_VERSION_1_3 {
+                return Err(format!(
+                    "Vulkan loader API version 0x{api_ver:x} < 1.3 required for Vulkan Video"
+                ));
+            }
+        }
+
+        let app_info = vk::VkApplicationInfo {
+            p_application_name: c"vk-video-decode".as_ptr(),
+            application_version: 1,
+            p_engine_name: c"vk-video-decode".as_ptr(),
+            engine_version: 1,
+            api_version: vk::VK_API_VERSION_1_3,
+            ..Default::default()
+        };
+        let inst_ci = vk::VkInstanceCreateInfo {
+            p_application_info: &raw const app_info,
+            ..Default::default()
+        };
+        let mut instance = vk::VkInstance::NULL;
+        // SAFETY: `inst_ci` points to live stack `app_info`; no layers or WSI extensions.
+        let r = unsafe { (lib.create_instance)(&raw const inst_ci, null(), &raw mut instance) };
+        vk::vk_ok(r).map_err(|e| format!("vkCreateInstance: {}", vk::vk_result_name(e)))?;
+
+        // SAFETY: `instance` was just created by `vkCreateInstance`.
+        let inst_fn = unsafe { lib.load_instance(instance) }?;
+        let mut inst_guard = InstanceGuard {
+            instance,
+            destroy: Some(inst_fn.destroy_instance),
+        };
+
+        if inst_fn.get_physical_device_video_capabilities_khr.is_none()
+            || inst_fn
+                .get_physical_device_video_format_properties_khr
+                .is_none()
+        {
+            return Err("Vulkan instance missing KHR video capability entry points".to_owned());
+        }
+
+        let mut phys_count = 0u32;
+        // SAFETY: live instance and valid count out-pointer.
+        let r = unsafe {
+            (inst_fn.enumerate_physical_devices)(instance, &raw mut phys_count, null_mut())
+        };
+        vk::vk_ok(r).map_err(|e| {
+            format!(
+                "vkEnumeratePhysicalDevices count: {}",
+                vk::vk_result_name(e)
+            )
+        })?;
+        if phys_count == 0 {
+            return Err("no Vulkan physical devices found".to_owned());
+        }
+        let mut phys_list = vec![vk::VkPhysicalDevice::NULL; phys_count as usize];
+        // SAFETY: `phys_list` has length `phys_count`.
+        let r = unsafe {
+            (inst_fn.enumerate_physical_devices)(
+                instance,
+                &raw mut phys_count,
+                phys_list.as_mut_ptr(),
+            )
+        };
+        if r != vk::VK_SUCCESS && r != vk::VK_INCOMPLETE {
+            return Err(format!(
+                "vkEnumeratePhysicalDevices: {}",
+                vk::vk_result_name(r)
+            ));
+        }
+        phys_list.truncate(phys_count as usize);
+
+        let mut best: Option<CandidateDevice> = None;
+        let mut last_skip_reason = String::new();
+
+        for phys in &phys_list {
+            let mut base_props = vk::VkPhysicalDeviceProperties::default();
+            // SAFETY: Vulkan 1.0 core query valid for any physical device.
+            unsafe { (inst_fn.get_physical_device_properties)(*phys, &raw mut base_props) };
+
+            if base_props.api_version < vk::VK_API_VERSION_1_3 {
+                last_skip_reason = format!(
+                    "{}: Vulkan API < 1.3",
+                    cstr_from_array(&base_props.device_name)
+                );
+                continue;
+            }
+
+            let exts = match enumerate_device_exts(&inst_fn, *phys) {
+                Ok(e) => e,
+                Err(err) => {
+                    last_skip_reason = err;
+                    continue;
+                }
+            };
+
+            let has_drm_ext = has_ext(&exts, vk::VK_EXT_PHYSICAL_DEVICE_DRM_EXTENSION_NAME);
+            let has_drv_props = base_props.api_version >= vk::vk_make_api_version(0, 1, 2, 0)
+                || has_ext(&exts, vk::VK_KHR_DRIVER_PROPERTIES_EXTENSION_NAME);
+            let mut drm_props = vk::VkPhysicalDeviceDrmPropertiesEXT::default();
+            let mut drv_props = vk::VkPhysicalDeviceDriverProperties::default();
+            let mut props_next: *mut c_void = null_mut();
+            if has_drm_ext {
+                drm_props.p_next = props_next;
+                props_next = (&raw mut drm_props).cast();
+            }
+            if has_drv_props {
+                drv_props.p_next = props_next;
+                props_next = (&raw mut drv_props).cast();
+            }
+            let mut props2 = vk::VkPhysicalDeviceProperties2 {
+                p_next: props_next,
+                ..Default::default()
+            };
+            if !props_next.is_null() {
+                // SAFETY: `props2` chains only extensions/core-1.2 structs supported by `*phys`.
+                unsafe { (inst_fn.get_physical_device_properties2)(*phys, &raw mut props2) };
+            } else {
+                props2.properties = base_props;
+            }
+
+            let drm_matched = if let Some(want) = want_drm {
+                if has_drm_ext {
+                    if !match_drm_node(&drm_props, want) {
+                        continue;
+                    }
+                    true
+                } else if phys_list.len() == 1 {
+                    false
+                } else {
+                    continue;
+                }
+            } else {
+                true
+            };
+
+            if !has_ext(&exts, vk::VK_KHR_VIDEO_QUEUE_EXTENSION_NAME)
+                || !has_ext(&exts, vk::VK_KHR_VIDEO_DECODE_QUEUE_EXTENSION_NAME)
+            {
+                last_skip_reason = format!(
+                    "{}: missing VK_KHR_video_decode_queue",
+                    cstr_from_array(&props2.properties.device_name)
+                );
+                continue;
+            }
+            if !has_ext(&exts, required_codec_ext) {
+                last_skip_reason = format!(
+                    "{}: missing {}",
+                    cstr_from_array(&props2.properties.device_name),
+                    required_codec_ext.to_string_lossy()
+                );
+                continue;
+            }
+
+            // Enumerate queue families with video codec ops and query-result-status support.
+            let mut qf_count = 0u32;
+            // SAFETY: live physical device and count out-pointer.
+            unsafe {
+                (inst_fn.get_physical_device_queue_family_properties2)(
+                    *phys,
+                    &raw mut qf_count,
+                    null_mut(),
+                );
+            }
+            if qf_count == 0 {
+                continue;
+            }
+            let n = qf_count as usize;
+            let mut qf_props2 = vec![vk::VkQueueFamilyProperties2::default(); n];
+            let mut qf_video = vec![vk::VkQueueFamilyVideoPropertiesKHR::default(); n];
+            let mut qf_status = vec![vk::VkQueueFamilyQueryResultStatusPropertiesKHR::default(); n];
+            for i in 0..n {
+                qf_video[i].p_next = (&raw mut qf_status[i]).cast();
+                qf_props2[i].p_next = (&raw mut qf_video[i]).cast();
+            }
+            // SAFETY: each `qf_props2[i]` chains `qf_video[i] -> qf_status[i]` backed by live Vecs.
+            unsafe {
+                (inst_fn.get_physical_device_queue_family_properties2)(
+                    *phys,
+                    &raw mut qf_count,
+                    qf_props2.as_mut_ptr(),
+                );
+            }
+            let summaries: Vec<QueueFamilySummary> = (0..n)
+                .map(|i| QueueFamilySummary {
+                    queue_flags: qf_props2[i].queue_family_properties.queue_flags,
+                    queue_count: qf_props2[i].queue_family_properties.queue_count,
+                    video_codec_ops: qf_video[i].video_codec_operations,
+                    query_result_status: qf_status[i].query_result_status_support != 0,
+                })
+                .collect();
+
+            let Some(queues) = select_queue_families(&summaries, required_codec_op) else {
+                last_skip_reason = format!(
+                    "{}: no queue family supporting decode op 0x{required_codec_op:x} + compute",
+                    cstr_from_array(&props2.properties.device_name)
+                );
+                continue;
+            };
+
+            let type_score = match props2.properties.device_type {
+                vk::VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU => 30,
+                vk::VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU => 20,
+                vk::VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU => 10,
+                _ => 1,
+            };
+            let score = type_score + if drm_matched { 100 } else { 0 };
+            let replace = best.as_ref().is_none_or(|b| score > b.score);
+            if replace {
+                let driver = VkDriverInfo {
+                    driver_id: drv_props.driver_id,
+                    driver_name: cstr_from_array(&drv_props.driver_name),
+                    driver_info: cstr_from_array(&drv_props.driver_info),
+                    conformance_version: drv_props.conformance_version,
+                    device_name: cstr_from_array(&props2.properties.device_name),
+                    vendor_id: props2.properties.vendor_id,
+                    device_id: props2.properties.device_id,
+                };
+                best = Some(CandidateDevice {
+                    phys: *phys,
+                    score,
+                    queues,
+                    driver,
+                    limits: props2.properties.limits,
+                    exts,
+                    has_drm_ext,
+                    drm_matched,
+                });
+            }
+        }
+
+        let cand = best.ok_or_else(|| {
+            if last_skip_reason.is_empty() {
+                "no compatible Vulkan Video GPU found".to_owned()
+            } else {
+                format!("no compatible Vulkan Video GPU: {last_skip_reason}")
+            }
+        })?;
+
+        // Query supported device features on the chosen physical device.
+        let adv_maint1 = has_ext(&cand.exts, vk::VK_KHR_VIDEO_MAINTENANCE_1_EXTENSION_NAME);
+        let adv_maint2 = has_ext(&cand.exts, vk::VK_KHR_VIDEO_MAINTENANCE_2_EXTENSION_NAME);
+        let need_vp9 = required_codec_op == vk::VK_VIDEO_CODEC_OPERATION_DECODE_VP9_BIT_KHR;
+
+        let mut feat13 = vk::VkPhysicalDeviceVulkan13Features::default();
+        let mut feat_m1 = vk::VkPhysicalDeviceVideoMaintenance1FeaturesKHR::default();
+        let mut feat_m2 = vk::VkPhysicalDeviceVideoMaintenance2FeaturesKHR::default();
+        let mut feat_vp9 = vk::VkPhysicalDeviceVideoDecodeVP9FeaturesKHR::default();
+
+        let mut tail: *mut c_void = (&raw mut feat13).cast();
+        if adv_maint1 {
+            feat_m1.p_next = tail;
+            tail = (&raw mut feat_m1).cast();
+        }
+        if adv_maint2 {
+            feat_m2.p_next = tail;
+            tail = (&raw mut feat_m2).cast();
+        }
+        if need_vp9 {
+            feat_vp9.p_next = tail;
+            tail = (&raw mut feat_vp9).cast();
+        }
+        let mut avail_feats2 = vk::VkPhysicalDeviceFeatures2 {
+            p_next: tail,
+            ..Default::default()
+        };
+        // SAFETY: `avail_feats2` chains only extensions advertised by `cand.phys`.
+        unsafe { (inst_fn.get_physical_device_features2)(cand.phys, &raw mut avail_feats2) };
+
+        if feat13.synchronization2 == 0 {
+            return Err(format!(
+                "{}: Vulkan synchronization2 feature unsupported",
+                cand.driver.device_name
+            ));
+        }
+        if need_vp9 && feat_vp9.video_decode_vp9 == 0 {
+            return Err(format!(
+                "{}: videoDecodeVP9 feature unsupported",
+                cand.driver.device_name
+            ));
+        }
+
+        let enable_m1 = adv_maint1 && feat_m1.video_maintenance1 != 0;
+        let enable_m2 = adv_maint2 && feat_m2.video_maintenance2 != 0;
+        let enable_ext_mem_fd = has_ext(&cand.exts, vk::VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME);
+        let enable_dma_buf = enable_ext_mem_fd
+            && has_ext(
+                &cand.exts,
+                vk::VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME,
+            );
+        let enable_drm_mod = enable_dma_buf
+            && has_ext(
+                &cand.exts,
+                vk::VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME,
+            );
+        let enable_foreign = has_ext(&cand.exts, vk::VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME);
+        let enable_write_without_fmt = avail_feats2
+            .features
+            .shader_storage_image_write_without_format
+            != 0;
+
+        let mut enabled_ext_names: Vec<*const c_char> = Vec::with_capacity(10);
+        enabled_ext_names.push(vk::VK_KHR_VIDEO_QUEUE_EXTENSION_NAME.as_ptr());
+        enabled_ext_names.push(vk::VK_KHR_VIDEO_DECODE_QUEUE_EXTENSION_NAME.as_ptr());
+        enabled_ext_names.push(required_codec_ext.as_ptr());
+        if enable_m1 {
+            enabled_ext_names.push(vk::VK_KHR_VIDEO_MAINTENANCE_1_EXTENSION_NAME.as_ptr());
+        }
+        if enable_m2 {
+            enabled_ext_names.push(vk::VK_KHR_VIDEO_MAINTENANCE_2_EXTENSION_NAME.as_ptr());
+        }
+        if enable_ext_mem_fd {
+            enabled_ext_names.push(vk::VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME.as_ptr());
+        }
+        if enable_dma_buf {
+            enabled_ext_names.push(vk::VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME.as_ptr());
+        }
+        if enable_drm_mod {
+            enabled_ext_names.push(vk::VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME.as_ptr());
+        }
+        if enable_foreign {
+            enabled_ext_names.push(vk::VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME.as_ptr());
+        }
+
+        // Build minimal enabled-features pNext chain on the stack.
+        let mut en_feat13 = vk::VkPhysicalDeviceVulkan13Features {
+            synchronization2: vk::VK_TRUE,
+            ..Default::default()
+        };
+        let mut en_m1 = vk::VkPhysicalDeviceVideoMaintenance1FeaturesKHR {
+            video_maintenance1: vk::VK_TRUE,
+            ..Default::default()
+        };
+        let mut en_m2 = vk::VkPhysicalDeviceVideoMaintenance2FeaturesKHR {
+            video_maintenance2: vk::VK_TRUE,
+            ..Default::default()
+        };
+        let mut en_vp9 = vk::VkPhysicalDeviceVideoDecodeVP9FeaturesKHR {
+            video_decode_vp9: vk::VK_TRUE,
+            ..Default::default()
+        };
+        let mut en_tail: *mut c_void = (&raw mut en_feat13).cast();
+        if enable_m1 {
+            en_m1.p_next = en_tail;
+            en_tail = (&raw mut en_m1).cast();
+        }
+        if enable_m2 {
+            en_m2.p_next = en_tail;
+            en_tail = (&raw mut en_m2).cast();
+        }
+        if need_vp9 {
+            en_vp9.p_next = en_tail;
+            en_tail = (&raw mut en_vp9).cast();
+        }
+        let mut en_feats2 = vk::VkPhysicalDeviceFeatures2 {
+            p_next: en_tail,
+            ..Default::default()
+        };
+        if enable_write_without_fmt {
+            en_feats2.features.shader_storage_image_write_without_format = vk::VK_TRUE;
+        }
+
+        let priority = 1.0_f32;
+        let mut queue_cis: [vk::VkDeviceQueueCreateInfo; 2] = [Default::default(); 2];
+        let queue_ci_count = if cand.queues.decode_qf == cand.queues.compute_qf {
+            queue_cis[0] = vk::VkDeviceQueueCreateInfo {
+                queue_family_index: cand.queues.decode_qf,
+                queue_count: 1,
+                p_queue_priorities: &raw const priority,
+                ..Default::default()
+            };
+            1
+        } else {
+            queue_cis[0] = vk::VkDeviceQueueCreateInfo {
+                queue_family_index: cand.queues.decode_qf,
+                queue_count: 1,
+                p_queue_priorities: &raw const priority,
+                ..Default::default()
+            };
+            queue_cis[1] = vk::VkDeviceQueueCreateInfo {
+                queue_family_index: cand.queues.compute_qf,
+                queue_count: 1,
+                p_queue_priorities: &raw const priority,
+                ..Default::default()
+            };
+            2
+        };
+
+        // Per VUID-VkDeviceCreateInfo-pNext-00373, `p_enabled_features` must be NULL
+        // when `VkPhysicalDeviceFeatures2` is chained in `p_next`.
+        let dev_ci = vk::VkDeviceCreateInfo {
+            p_next: (&raw const en_feats2).cast(),
+            queue_create_info_count: queue_ci_count,
+            p_queue_create_infos: queue_cis.as_ptr(),
+            enabled_extension_count: enabled_ext_names.len() as u32,
+            pp_enabled_extension_names: enabled_ext_names.as_ptr(),
+            p_enabled_features: null(),
+            ..Default::default()
+        };
+
+        let mut device = vk::VkDevice::NULL;
+        // SAFETY: `dev_ci` and all chained feature/queue/extension pointers stay live on stack.
+        let r = unsafe {
+            (inst_fn.create_device)(cand.phys, &raw const dev_ci, null(), &raw mut device)
+        };
+        vk::vk_ok(r).map_err(|e| {
+            format!(
+                "vkCreateDevice ({}): {}",
+                cand.driver.device_name,
+                vk::vk_result_name(e)
+            )
+        })?;
+
+        // SAFETY: `device` was just created from `instance`.
+        let dev_fn = unsafe { inst_fn.load_device(device) }?;
+        let mut dev_guard = DeviceGuard {
+            device,
+            destroy: Some(dev_fn.destroy_device),
+        };
+
+        if !dev_fn.has_video_decode_fns() {
+            return Err(format!(
+                "{}: Vulkan Video decode device functions failed to resolve",
+                cand.driver.device_name
+            ));
+        }
+
+        let mut decode_queue = vk::VkQueue::NULL;
+        let mut compute_queue = vk::VkQueue::NULL;
+        // SAFETY: both queue families were created with `queue_count = 1`.
+        unsafe {
+            (dev_fn.get_device_queue)(device, cand.queues.decode_qf, 0, &raw mut decode_queue);
+            (dev_fn.get_device_queue)(device, cand.queues.compute_qf, 0, &raw mut compute_queue);
+        }
+
+        let mut mem_props = vk::VkPhysicalDeviceMemoryProperties::default();
+        // SAFETY: `cand.phys` is a valid physical device.
+        unsafe { (inst_fn.get_physical_device_memory_properties)(cand.phys, &raw mut mem_props) };
+
+        let ext = VkExtensions {
+            video_queue: true,
+            video_decode_queue: true,
+            video_decode_h264: required_codec_op
+                == vk::VK_VIDEO_CODEC_OPERATION_DECODE_H264_BIT_KHR,
+            video_decode_h265: required_codec_op
+                == vk::VK_VIDEO_CODEC_OPERATION_DECODE_H265_BIT_KHR,
+            video_decode_av1: required_codec_op == vk::VK_VIDEO_CODEC_OPERATION_DECODE_AV1_BIT_KHR,
+            video_decode_vp9: need_vp9,
+            video_maintenance1: enable_m1,
+            video_maintenance2: enable_m2,
+            external_memory_fd: enable_ext_mem_fd,
+            external_memory_dma_buf: enable_dma_buf,
+            image_drm_format_modifier: enable_drm_mod,
+            queue_family_foreign: enable_foreign,
+            physical_device_drm: cand.has_drm_ext && cand.drm_matched,
+            storage_write_without_format: enable_write_without_fmt,
+        };
+
+        // Transfer ownership out of guards into `VkContext`.
+        dev_guard.device = vk::VkDevice::NULL;
+        inst_guard.instance = vk::VkInstance::NULL;
+
+        Ok(Arc::new(Self {
+            instance,
+            inst_fn,
+            phys: cand.phys,
+            device,
+            dev_fn,
+            decode_qf: cand.queues.decode_qf,
+            decode_queue,
+            compute_qf: cand.queues.compute_qf,
+            compute_queue,
+            decode_codec_ops: cand.queues.decode_codec_ops,
+            decode_query_result_status: cand.queues.decode_query_result_status,
+            mem_props,
+            limits: cand.limits,
+            ext,
+            driver: cand.driver,
+            vram_bytes: AtomicU64::new(0),
+        }))
+    }
+
+    /// Find a memory type index matching `type_bits`, requiring `required` flags and
+    /// preferring `preferred` flags when available.
+    #[inline]
+    pub fn find_memory_type(
+        &self,
+        type_bits: u32,
+        required: vk::VkFlags,
+        preferred: vk::VkFlags,
+    ) -> Option<u32> {
+        find_memory_type_in(&self.mem_props, type_bits, required, preferred)
+    }
+
+    /// Whether memory type `mem_type_idx` is `HOST_COHERENT`.
+    #[inline]
+    pub fn is_memory_host_coherent(&self, mem_type_idx: u32) -> bool {
+        let idx = mem_type_idx as usize;
+        idx < (self.mem_props.memory_type_count as usize).min(vk::VK_MAX_MEMORY_TYPES)
+            && (self.mem_props.memory_types[idx].property_flags
+                & vk::VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)
+                != 0
+    }
+
+    /// Allocate `VkDeviceMemory` and account its size in [`Self::vram_bytes`].
+    pub fn alloc_memory(
+        &self,
+        info: &vk::VkMemoryAllocateInfo,
+    ) -> Result<vk::VkDeviceMemory, String> {
+        let mut mem = vk::VkDeviceMemory::NULL;
+        // SAFETY: `self.device` is live and `info` is a valid `VkMemoryAllocateInfo`.
+        let r = unsafe { (self.dev_fn.allocate_memory)(self.device, info, null(), &raw mut mem) };
+        vk::vk_ok(r).map_err(|e| {
+            format!(
+                "vkAllocateMemory ({} bytes, type {}): {}",
+                info.allocation_size,
+                info.memory_type_index,
+                vk::vk_result_name(e)
+            )
+        })?;
+        self.vram_bytes
+            .fetch_add(info.allocation_size, Ordering::Relaxed);
+        Ok(mem)
+    }
+
+    /// Free `VkDeviceMemory` previously allocated via [`Self::alloc_memory`].
+    pub fn free_memory(&self, mem: vk::VkDeviceMemory, size: vk::VkDeviceSize) {
+        if mem.is_null() {
+            return;
+        }
+        // SAFETY: `mem` belongs to `self.device` and is no longer referenced by GPU work.
+        unsafe { (self.dev_fn.free_memory)(self.device, mem, null()) };
+        let mut cur = self.vram_bytes.load(Ordering::Relaxed);
+        loop {
+            let next = cur.saturating_sub(size);
+            match self.vram_bytes.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    /// Total bytes currently allocated via [`Self::alloc_memory`] on this logical device.
+    #[inline]
+    pub fn vram_bytes(&self) -> u64 {
+        self.vram_bytes.load(Ordering::Relaxed)
+    }
+
+    /// Whether the device can export Linux DMA-BUF fds from `VkDeviceMemory`.
+    #[inline]
+    pub fn supports_dmabuf_export(&self) -> bool {
+        self.ext.external_memory_fd
+            && self.ext.external_memory_dma_buf
+            && self.dev_fn.get_memory_fd_khr.is_some()
+    }
+
+    /// Whether `decode_qf` and `compute_qf` are distinct queue families (requiring QFOT barriers).
+    #[inline]
+    pub fn needs_qf_transfer(&self) -> bool {
+        self.decode_qf != self.compute_qf
+    }
+}
+
+impl Drop for VkContext {
+    fn drop(&mut self) {
+        if self.device.is_null() && self.instance.is_null() {
+            return;
+        }
+        let handles = VkTeardownHandles {
+            instance: self.instance,
+            destroy_instance: self.inst_fn.destroy_instance,
+            device: self.device,
+            device_wait_idle: self.dev_fn.device_wait_idle,
+            destroy_device: self.dev_fn.destroy_device,
+        };
+        self.device = vk::VkDevice::NULL;
+        self.instance = vk::VkInstance::NULL;
+
+        // Destroy `VkDevice` + `VkInstance` on a clean non-EGL helper thread so drivers
+        // sharing TLS between EGL and Vulkan never invalidate a live `EGLContext` on the
+        // caller's thread. Join synchronously so `0 MiB` VRAM release completes before return.
+        match std::thread::Builder::new()
+            .name("vk-ctx".into())
+            .spawn(move || handles.destroy())
+        {
+            Ok(handle) => {
+                let _ = handle.join();
+            }
+            Err(_) => handles.destroy(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn drm_node_matching_checks_render_and_primary() {
+        let mut props = vk::VkPhysicalDeviceDrmPropertiesEXT {
+            has_render: vk::VK_TRUE,
+            render_major: 226,
+            render_minor: 128,
+            has_primary: vk::VK_TRUE,
+            primary_major: 226,
+            primary_minor: 0,
+            ..Default::default()
+        };
+
+        assert!(match_drm_node(
+            &props,
+            DrmNodeId {
+                major: 226,
+                minor: 128
+            }
+        ));
+        assert!(match_drm_node(
+            &props,
+            DrmNodeId {
+                major: 226,
+                minor: 0
+            }
+        ));
+        assert!(!match_drm_node(
+            &props,
+            DrmNodeId {
+                major: 226,
+                minor: 129
+            }
+        ));
+
+        props.has_render = vk::VK_FALSE;
+        assert!(!match_drm_node(
+            &props,
+            DrmNodeId {
+                major: 226,
+                minor: 128
+            }
+        ));
+    }
+
+    #[test]
+    fn queue_selection_prefers_universal_compute_and_matching_codec() {
+        let fams = [
+            QueueFamilySummary {
+                queue_flags: vk::VK_QUEUE_GRAPHICS_BIT
+                    | vk::VK_QUEUE_COMPUTE_BIT
+                    | vk::VK_QUEUE_TRANSFER_BIT,
+                queue_count: 16,
+                video_codec_ops: 0,
+                query_result_status: false,
+            },
+            QueueFamilySummary {
+                queue_flags: vk::VK_QUEUE_TRANSFER_BIT,
+                queue_count: 2,
+                video_codec_ops: 0,
+                query_result_status: false,
+            },
+            QueueFamilySummary {
+                queue_flags: vk::VK_QUEUE_COMPUTE_BIT | vk::VK_QUEUE_TRANSFER_BIT,
+                queue_count: 8,
+                video_codec_ops: 0,
+                query_result_status: false,
+            },
+            QueueFamilySummary {
+                queue_flags: vk::VK_QUEUE_VIDEO_DECODE_BIT_KHR,
+                queue_count: 1,
+                video_codec_ops: vk::VK_VIDEO_CODEC_OPERATION_DECODE_H264_BIT_KHR
+                    | vk::VK_VIDEO_CODEC_OPERATION_DECODE_H265_BIT_KHR
+                    | vk::VK_VIDEO_CODEC_OPERATION_DECODE_AV1_BIT_KHR,
+                query_result_status: true,
+            },
+        ];
+
+        let sel = select_queue_families(&fams, vk::VK_VIDEO_CODEC_OPERATION_DECODE_AV1_BIT_KHR)
+            .expect("AV1 queue");
+        assert_eq!(sel.decode_qf, 3);
+        assert_eq!(sel.compute_qf, 0);
+        assert!(sel.decode_query_result_status);
+
+        assert!(
+            select_queue_families(&fams, vk::VK_VIDEO_CODEC_OPERATION_DECODE_VP9_BIT_KHR).is_none()
+        );
+    }
+
+    #[test]
+    fn queue_selection_prefers_unified_decode_compute_family() {
+        let fams = [
+            QueueFamilySummary {
+                queue_flags: vk::VK_QUEUE_GRAPHICS_BIT | vk::VK_QUEUE_COMPUTE_BIT,
+                queue_count: 1,
+                video_codec_ops: 0,
+                query_result_status: false,
+            },
+            QueueFamilySummary {
+                queue_flags: vk::VK_QUEUE_VIDEO_DECODE_BIT_KHR | vk::VK_QUEUE_COMPUTE_BIT,
+                queue_count: 1,
+                video_codec_ops: vk::VK_VIDEO_CODEC_OPERATION_DECODE_H264_BIT_KHR,
+                query_result_status: true,
+            },
+        ];
+        let sel = select_queue_families(&fams, vk::VK_VIDEO_CODEC_OPERATION_DECODE_H264_BIT_KHR)
+            .expect("unified queue");
+        assert_eq!(sel.decode_qf, 1);
+        assert_eq!(sel.compute_qf, 1);
+    }
+
+    #[test]
+    fn memory_type_selection_respects_required_and_preferred_fallback() {
+        let mut mp = vk::VkPhysicalDeviceMemoryProperties {
+            memory_type_count: 3,
+            ..Default::default()
+        };
+        mp.memory_types[0].property_flags = vk::VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+        mp.memory_types[1].property_flags =
+            vk::VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | vk::VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        mp.memory_types[2].property_flags = vk::VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT
+            | vk::VK_MEMORY_PROPERTY_HOST_COHERENT_BIT
+            | vk::VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+
+        // Prefers HOST_CACHED when available.
+        assert_eq!(
+            find_memory_type_in(
+                &mp,
+                0b111,
+                vk::VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT,
+                vk::VK_MEMORY_PROPERTY_HOST_CACHED_BIT | vk::VK_MEMORY_PROPERTY_HOST_COHERENT_BIT
+            ),
+            Some(2)
+        );
+        // Falls back to non-cached HOST_VISIBLE when bit 2 is disallowed.
+        assert_eq!(
+            find_memory_type_in(
+                &mp,
+                0b011,
+                vk::VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT,
+                vk::VK_MEMORY_PROPERTY_HOST_CACHED_BIT
+            ),
+            Some(1)
+        );
+        // Session memory without DEVICE_LOCAL requirement succeeds on host-only type bits (RADV non-ReBAR).
+        assert_eq!(
+            find_memory_type_in(&mp, 0b010, 0, vk::VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn av1_order_hints_quirk_version_boundary() {
+        let mut drv = VkDriverInfo {
+            driver_id: VK_DRIVER_ID_NVIDIA_PROPRIETARY,
+            conformance_version: vk::VkConformanceVersion {
+                major: 1,
+                minor: 3,
+                subminor: 8,
+                patch: 2,
+            },
+            ..Default::default()
+        };
+        assert!(drv.av1_order_hints_quirk());
+        drv.conformance_version.patch = 3;
+        assert!(!drv.av1_order_hints_quirk());
+        drv.conformance_version.patch = 0;
+        drv.driver_id = VK_DRIVER_ID_MESA_RADV;
+        assert!(!drv.av1_order_hints_quirk());
+    }
+}

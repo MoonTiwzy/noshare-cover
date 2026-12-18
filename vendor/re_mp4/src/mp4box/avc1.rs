@@ -6,7 +6,7 @@ use std::io::{Read, Seek};
 #[cfg(feature = "json")]
 use crate::mp4box::value_u32;
 use crate::mp4box::{
-    box_start, skip_bytes, skip_bytes_to, BoxHeader, BoxType, Error, FixedPointU16,
+    box_start, skip_box, skip_bytes, skip_bytes_to, BoxHeader, BoxType, Error, FixedPointU16,
     Mp4Box, RawBox, ReadBox, Result, HEADER_SIZE,
 };
 
@@ -104,7 +104,10 @@ impl<R: Read + Seek> ReadBox<&mut R> for Avc1Box {
             }
             let header = BoxHeader::read(reader)?;
             let BoxHeader { name, size: s } = header;
-            if s > size {
+            let child_end = box_start(reader)?.checked_add(s).ok_or(Error::InvalidData(
+                "avc1 box contains a box with a larger size than it",
+            ))?;
+            if child_end > end {
                 return Err(Error::InvalidData(
                     "avc1 box contains a box with a larger size than it",
                 ));
@@ -112,7 +115,7 @@ impl<R: Read + Seek> ReadBox<&mut R> for Avc1Box {
             if name == BoxType::AvcCBox {
                 let avcc = RawBox::<AvcCBox>::read_box(reader, s)?;
 
-                skip_bytes_to(reader, start + size)?;
+                skip_bytes_to(reader, end)?;
 
                 return Ok(Self {
                     data_reference_index,
@@ -124,9 +127,8 @@ impl<R: Read + Seek> ReadBox<&mut R> for Avc1Box {
                     depth,
                     avcc,
                 });
-            } else {
-                skip_bytes_to(reader, current + s)?;
             }
+            skip_box(reader, s)?;
         }
     }
 }

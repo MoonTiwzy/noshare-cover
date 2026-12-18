@@ -1,7 +1,7 @@
 use crate::mp4box::vpcc::VpccBox;
 use crate::mp4box::{
-    box_start, read_box_header_ext, skip_bytes_to, BigEndian, BoxHeader, BoxType, Error, RawBox,
-    Read, ReadBox, ReadBytesExt, Result, Seek,
+    box_start, read_box_header_ext, skip_box, skip_bytes_to, BigEndian, BoxHeader, BoxType, Error,
+    RawBox, Read, ReadBox, ReadBytesExt, Result, Seek,
 };
 use crate::Mp4Box;
 #[cfg(feature = "json")]
@@ -83,17 +83,29 @@ impl<R: Read + Seek> ReadBox<&mut R> for Vp09Box {
         let depth: u16 = reader.read_u16::<BigEndian>()?;
         let end_code: u16 = reader.read_u16::<BigEndian>()?;
 
-        let vpcc = {
+        let end = start + size;
+        let vpcc = loop {
+            let current = reader.stream_position()?;
+            if current >= end {
+                return Err(Error::InvalidData("vpcc not found"));
+            }
             let header = BoxHeader::read(reader)?;
-            if header.size > size {
+            let BoxHeader { name, size: s } = header;
+            let child_end = box_start(reader)?.checked_add(s).ok_or(Error::InvalidData(
+                "vp09 box contains a box with a larger size than it",
+            ))?;
+            if child_end > end {
                 return Err(Error::InvalidData(
                     "vp09 box contains a box with a larger size than it",
                 ));
             }
-            RawBox::<VpccBox>::read_box(reader, header.size)?
+            if name == BoxType::VpccBox {
+                break RawBox::<VpccBox>::read_box(reader, s)?;
+            }
+            skip_box(reader, s)?;
         };
 
-        skip_bytes_to(reader, start + size)?;
+        skip_bytes_to(reader, end)?;
 
         Ok(Self {
             version,

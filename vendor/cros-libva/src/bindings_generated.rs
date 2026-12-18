@@ -466,9 +466,6 @@ pub const VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2: u32 = 1073741824;
 pub const VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_3: u32 = 134217728;
 pub type VADisplay = *mut ::std::os::raw::c_void;
 pub type VAStatus = ::std::os::raw::c_int;
-extern "C" {
-    pub fn vaErrorStr(error_status: VAStatus) -> *const ::std::os::raw::c_char;
-}
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone, PartialEq, Eq)]
 pub struct _VARectangle {
@@ -491,43 +488,7 @@ pub type VAMessageCallback = ::std::option::Option<
         message: *const ::std::os::raw::c_char,
     ),
 >;
-extern "C" {
-    pub fn vaSetErrorCallback(
-        dpy: VADisplay,
-        callback: VAMessageCallback,
-        user_context: *mut ::std::os::raw::c_void,
-    ) -> VAMessageCallback;
-}
-extern "C" {
-    pub fn vaSetInfoCallback(
-        dpy: VADisplay,
-        callback: VAMessageCallback,
-        user_context: *mut ::std::os::raw::c_void,
-    ) -> VAMessageCallback;
-}
-extern "C" {
-    pub fn vaDisplayIsValid(dpy: VADisplay) -> ::std::os::raw::c_int;
-}
-extern "C" {
-    pub fn vaSetDriverName(dpy: VADisplay, driver_name: *mut ::std::os::raw::c_char) -> VAStatus;
-}
-extern "C" {
-    pub fn vaInitialize(
-        dpy: VADisplay,
-        major_version: *mut ::std::os::raw::c_int,
-        minor_version: *mut ::std::os::raw::c_int,
-    ) -> VAStatus;
-}
-extern "C" {
-    pub fn vaTerminate(dpy: VADisplay) -> VAStatus;
-}
-extern "C" {
-    pub fn vaQueryVendorString(dpy: VADisplay) -> *const ::std::os::raw::c_char;
-}
 pub type VAPrivFunc = ::std::option::Option<unsafe extern "C" fn() -> ::std::os::raw::c_int>;
-extern "C" {
-    pub fn vaGetLibFunc(dpy: VADisplay, func: *const ::std::os::raw::c_char) -> VAPrivFunc;
-}
 pub mod VAProfile {
     pub type Type = ::std::os::raw::c_int;
     pub const VAProfileNone: Type = -1;
@@ -665,64 +626,8 @@ impl Default for _VAConfigAttrib {
     }
 }
 pub type VAConfigAttrib = _VAConfigAttrib;
-extern "C" {
-    pub fn vaMaxNumProfiles(dpy: VADisplay) -> ::std::os::raw::c_int;
-}
-extern "C" {
-    pub fn vaMaxNumEntrypoints(dpy: VADisplay) -> ::std::os::raw::c_int;
-}
-extern "C" {
-    pub fn vaMaxNumConfigAttributes(dpy: VADisplay) -> ::std::os::raw::c_int;
-}
-extern "C" {
-    pub fn vaQueryConfigProfiles(
-        dpy: VADisplay,
-        profile_list: *mut VAProfile::Type,
-        num_profiles: *mut ::std::os::raw::c_int,
-    ) -> VAStatus;
-}
-extern "C" {
-    pub fn vaQueryConfigEntrypoints(
-        dpy: VADisplay,
-        profile: VAProfile::Type,
-        entrypoint_list: *mut VAEntrypoint::Type,
-        num_entrypoints: *mut ::std::os::raw::c_int,
-    ) -> VAStatus;
-}
-extern "C" {
-    pub fn vaGetConfigAttributes(
-        dpy: VADisplay,
-        profile: VAProfile::Type,
-        entrypoint: VAEntrypoint::Type,
-        attrib_list: *mut VAConfigAttrib,
-        num_attribs: ::std::os::raw::c_int,
-    ) -> VAStatus;
-}
 pub type VAGenericID = ::std::os::raw::c_uint;
 pub type VAConfigID = VAGenericID;
-extern "C" {
-    pub fn vaCreateConfig(
-        dpy: VADisplay,
-        profile: VAProfile::Type,
-        entrypoint: VAEntrypoint::Type,
-        attrib_list: *mut VAConfigAttrib,
-        num_attribs: ::std::os::raw::c_int,
-        config_id: *mut VAConfigID,
-    ) -> VAStatus;
-}
-extern "C" {
-    pub fn vaDestroyConfig(dpy: VADisplay, config_id: VAConfigID) -> VAStatus;
-}
-extern "C" {
-    pub fn vaQueryConfigAttributes(
-        dpy: VADisplay,
-        config_id: VAConfigID,
-        profile: *mut VAProfile::Type,
-        entrypoint: *mut VAEntrypoint::Type,
-        attrib_list: *mut VAConfigAttrib,
-        num_attribs: *mut ::std::os::raw::c_int,
-    ) -> VAStatus;
-}
 pub type VAContextID = VAGenericID;
 pub type VASurfaceID = VAGenericID;
 pub mod VAGenericValueType {
@@ -823,66 +728,7 @@ impl Default for _VASurfaceAttribExternalBuffers {
     }
 }
 pub type VASurfaceAttribExternalBuffers = _VASurfaceAttribExternalBuffers;
-extern "C" {
-    pub fn vaQuerySurfaceAttributes(
-        dpy: VADisplay,
-        config: VAConfigID,
-        attrib_list: *mut VASurfaceAttrib,
-        num_attribs: *mut ::std::os::raw::c_uint,
-    ) -> VAStatus;
-}
-extern "C" {
-    pub fn vaCreateSurfaces(
-        dpy: VADisplay,
-        format: ::std::os::raw::c_uint,
-        width: ::std::os::raw::c_uint,
-        height: ::std::os::raw::c_uint,
-        surfaces: *mut VASurfaceID,
-        num_surfaces: ::std::os::raw::c_uint,
-        attrib_list: *mut VASurfaceAttrib,
-        num_attribs: ::std::os::raw::c_uint,
-    ) -> VAStatus;
-}
-extern "C" {
-    pub fn vaDestroySurfaces(
-        dpy: VADisplay,
-        surfaces: *mut VASurfaceID,
-        num_surfaces: ::std::os::raw::c_int,
-    ) -> VAStatus;
-}
-extern "C" {
-    pub fn vaCreateContext(
-        dpy: VADisplay,
-        config_id: VAConfigID,
-        picture_width: ::std::os::raw::c_int,
-        picture_height: ::std::os::raw::c_int,
-        flag: ::std::os::raw::c_int,
-        render_targets: *mut VASurfaceID,
-        num_render_targets: ::std::os::raw::c_int,
-        context: *mut VAContextID,
-    ) -> VAStatus;
-}
-extern "C" {
-    pub fn vaDestroyContext(dpy: VADisplay, context: VAContextID) -> VAStatus;
-}
 pub type VAMFContextID = VAGenericID;
-extern "C" {
-    pub fn vaCreateMFContext(dpy: VADisplay, mf_context: *mut VAMFContextID) -> VAStatus;
-}
-extern "C" {
-    pub fn vaMFAddContext(
-        dpy: VADisplay,
-        mf_context: VAMFContextID,
-        context: VAContextID,
-    ) -> VAStatus;
-}
-extern "C" {
-    pub fn vaMFReleaseContext(
-        dpy: VADisplay,
-        mf_context: VAMFContextID,
-        context: VAContextID,
-    ) -> VAStatus;
-}
 pub type VABufferID = VAGenericID;
 pub mod VABufferType {
     pub type Type = ::std::os::raw::c_uint;
@@ -986,14 +832,6 @@ impl Default for _VAProcessingRateParameter {
     }
 }
 pub type VAProcessingRateParameter = _VAProcessingRateParameter;
-extern "C" {
-    pub fn vaQueryProcessingRate(
-        dpy: VADisplay,
-        config: VAConfigID,
-        proc_buf: *mut VAProcessingRateParameter,
-        processing_rate: *mut ::std::os::raw::c_uint,
-    ) -> VAStatus;
-}
 pub mod VAEncMiscParameterType {
     pub type Type = ::std::os::raw::c_uint;
     pub const VAEncMiscParameterTypeFrameRate: Type = 0;
@@ -3058,36 +2896,6 @@ pub mod VAEncPictureType {
     pub const VAEncPictureTypePredictive: Type = 1;
     pub const VAEncPictureTypeBidirectional: Type = 2;
 }
-extern "C" {
-    pub fn vaCreateBuffer(
-        dpy: VADisplay,
-        context: VAContextID,
-        type_: VABufferType::Type,
-        size: ::std::os::raw::c_uint,
-        num_elements: ::std::os::raw::c_uint,
-        data: *mut ::std::os::raw::c_void,
-        buf_id: *mut VABufferID,
-    ) -> VAStatus;
-}
-extern "C" {
-    pub fn vaCreateBuffer2(
-        dpy: VADisplay,
-        context: VAContextID,
-        type_: VABufferType::Type,
-        width: ::std::os::raw::c_uint,
-        height: ::std::os::raw::c_uint,
-        unit_size: *mut ::std::os::raw::c_uint,
-        pitch: *mut ::std::os::raw::c_uint,
-        buf_id: *mut VABufferID,
-    ) -> VAStatus;
-}
-extern "C" {
-    pub fn vaBufferSetNumElements(
-        dpy: VADisplay,
-        buf_id: VABufferID,
-        num_elements: ::std::os::raw::c_uint,
-    ) -> VAStatus;
-}
 #[repr(C)]
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub struct _VACodedBufferSegment {
@@ -3109,27 +2917,6 @@ impl Default for _VACodedBufferSegment {
     }
 }
 pub type VACodedBufferSegment = _VACodedBufferSegment;
-extern "C" {
-    pub fn vaMapBuffer(
-        dpy: VADisplay,
-        buf_id: VABufferID,
-        pbuf: *mut *mut ::std::os::raw::c_void,
-    ) -> VAStatus;
-}
-extern "C" {
-    pub fn vaMapBuffer2(
-        dpy: VADisplay,
-        buf_id: VABufferID,
-        pbuf: *mut *mut ::std::os::raw::c_void,
-        flags: u32,
-    ) -> VAStatus;
-}
-extern "C" {
-    pub fn vaUnmapBuffer(dpy: VADisplay, buf_id: VABufferID) -> VAStatus;
-}
-extern "C" {
-    pub fn vaDestroyBuffer(dpy: VADisplay, buffer_id: VABufferID) -> VAStatus;
-}
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone, PartialEq, Eq)]
 pub struct VABufferInfo {
@@ -3139,70 +2926,12 @@ pub struct VABufferInfo {
     pub mem_size: usize,
     pub va_reserved: [u32; 4usize],
 }
-extern "C" {
-    pub fn vaAcquireBufferHandle(
-        dpy: VADisplay,
-        buf_id: VABufferID,
-        buf_info: *mut VABufferInfo,
-    ) -> VAStatus;
-}
-extern "C" {
-    pub fn vaReleaseBufferHandle(dpy: VADisplay, buf_id: VABufferID) -> VAStatus;
-}
-extern "C" {
-    pub fn vaExportSurfaceHandle(
-        dpy: VADisplay,
-        surface_id: VASurfaceID,
-        mem_type: u32,
-        flags: u32,
-        descriptor: *mut ::std::os::raw::c_void,
-    ) -> VAStatus;
-}
-extern "C" {
-    pub fn vaBeginPicture(
-        dpy: VADisplay,
-        context: VAContextID,
-        render_target: VASurfaceID,
-    ) -> VAStatus;
-}
-extern "C" {
-    pub fn vaRenderPicture(
-        dpy: VADisplay,
-        context: VAContextID,
-        buffers: *mut VABufferID,
-        num_buffers: ::std::os::raw::c_int,
-    ) -> VAStatus;
-}
-extern "C" {
-    pub fn vaEndPicture(dpy: VADisplay, context: VAContextID) -> VAStatus;
-}
-extern "C" {
-    pub fn vaMFSubmit(
-        dpy: VADisplay,
-        mf_context: VAMFContextID,
-        contexts: *mut VAContextID,
-        num_contexts: ::std::os::raw::c_int,
-    ) -> VAStatus;
-}
-extern "C" {
-    pub fn vaSyncSurface(dpy: VADisplay, render_target: VASurfaceID) -> VAStatus;
-}
-extern "C" {
-    pub fn vaSyncSurface2(dpy: VADisplay, surface: VASurfaceID, timeout_ns: u64) -> VAStatus;
-}
 pub mod VASurfaceStatus {
     pub type Type = ::std::os::raw::c_uint;
     pub const VASurfaceRendering: Type = 1;
     pub const VASurfaceDisplaying: Type = 2;
     pub const VASurfaceReady: Type = 4;
     pub const VASurfaceSkipped: Type = 8;
-}
-extern "C" {
-    pub fn vaQuerySurfaceStatus(
-        dpy: VADisplay,
-        render_target: VASurfaceID,
-        status: *mut VASurfaceStatus::Type,
-    ) -> VAStatus;
 }
 pub mod VADecodeErrorType {
     pub type Type = ::std::os::raw::c_uint;
@@ -3230,17 +2959,6 @@ impl Default for _VASurfaceDecodeMBErrors {
     }
 }
 pub type VASurfaceDecodeMBErrors = _VASurfaceDecodeMBErrors;
-extern "C" {
-    pub fn vaQuerySurfaceError(
-        dpy: VADisplay,
-        surface: VASurfaceID,
-        error_status: VAStatus,
-        error_info: *mut *mut ::std::os::raw::c_void,
-    ) -> VAStatus;
-}
-extern "C" {
-    pub fn vaSyncBuffer(dpy: VADisplay, buf_id: VABufferID, timeout_ns: u64) -> VAStatus;
-}
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone, PartialEq, Eq)]
 pub struct _VAImageFormat {
@@ -3274,134 +2992,7 @@ pub struct _VAImage {
     pub va_reserved: [u32; 4usize],
 }
 pub type VAImage = _VAImage;
-extern "C" {
-    pub fn vaMaxNumImageFormats(dpy: VADisplay) -> ::std::os::raw::c_int;
-}
-extern "C" {
-    pub fn vaQueryImageFormats(
-        dpy: VADisplay,
-        format_list: *mut VAImageFormat,
-        num_formats: *mut ::std::os::raw::c_int,
-    ) -> VAStatus;
-}
-extern "C" {
-    pub fn vaCreateImage(
-        dpy: VADisplay,
-        format: *mut VAImageFormat,
-        width: ::std::os::raw::c_int,
-        height: ::std::os::raw::c_int,
-        image: *mut VAImage,
-    ) -> VAStatus;
-}
-extern "C" {
-    pub fn vaDestroyImage(dpy: VADisplay, image: VAImageID) -> VAStatus;
-}
-extern "C" {
-    pub fn vaSetImagePalette(
-        dpy: VADisplay,
-        image: VAImageID,
-        palette: *mut ::std::os::raw::c_uchar,
-    ) -> VAStatus;
-}
-extern "C" {
-    pub fn vaGetImage(
-        dpy: VADisplay,
-        surface: VASurfaceID,
-        x: ::std::os::raw::c_int,
-        y: ::std::os::raw::c_int,
-        width: ::std::os::raw::c_uint,
-        height: ::std::os::raw::c_uint,
-        image: VAImageID,
-    ) -> VAStatus;
-}
-extern "C" {
-    pub fn vaPutImage(
-        dpy: VADisplay,
-        surface: VASurfaceID,
-        image: VAImageID,
-        src_x: ::std::os::raw::c_int,
-        src_y: ::std::os::raw::c_int,
-        src_width: ::std::os::raw::c_uint,
-        src_height: ::std::os::raw::c_uint,
-        dest_x: ::std::os::raw::c_int,
-        dest_y: ::std::os::raw::c_int,
-        dest_width: ::std::os::raw::c_uint,
-        dest_height: ::std::os::raw::c_uint,
-    ) -> VAStatus;
-}
-extern "C" {
-    pub fn vaDeriveImage(dpy: VADisplay, surface: VASurfaceID, image: *mut VAImage) -> VAStatus;
-}
 pub type VASubpictureID = VAGenericID;
-extern "C" {
-    pub fn vaMaxNumSubpictureFormats(dpy: VADisplay) -> ::std::os::raw::c_int;
-}
-extern "C" {
-    pub fn vaQuerySubpictureFormats(
-        dpy: VADisplay,
-        format_list: *mut VAImageFormat,
-        flags: *mut ::std::os::raw::c_uint,
-        num_formats: *mut ::std::os::raw::c_uint,
-    ) -> VAStatus;
-}
-extern "C" {
-    pub fn vaCreateSubpicture(
-        dpy: VADisplay,
-        image: VAImageID,
-        subpicture: *mut VASubpictureID,
-    ) -> VAStatus;
-}
-extern "C" {
-    pub fn vaDestroySubpicture(dpy: VADisplay, subpicture: VASubpictureID) -> VAStatus;
-}
-extern "C" {
-    pub fn vaSetSubpictureImage(
-        dpy: VADisplay,
-        subpicture: VASubpictureID,
-        image: VAImageID,
-    ) -> VAStatus;
-}
-extern "C" {
-    pub fn vaSetSubpictureChromakey(
-        dpy: VADisplay,
-        subpicture: VASubpictureID,
-        chromakey_min: ::std::os::raw::c_uint,
-        chromakey_max: ::std::os::raw::c_uint,
-        chromakey_mask: ::std::os::raw::c_uint,
-    ) -> VAStatus;
-}
-extern "C" {
-    pub fn vaSetSubpictureGlobalAlpha(
-        dpy: VADisplay,
-        subpicture: VASubpictureID,
-        global_alpha: f32,
-    ) -> VAStatus;
-}
-extern "C" {
-    pub fn vaAssociateSubpicture(
-        dpy: VADisplay,
-        subpicture: VASubpictureID,
-        target_surfaces: *mut VASurfaceID,
-        num_surfaces: ::std::os::raw::c_int,
-        src_x: i16,
-        src_y: i16,
-        src_width: u16,
-        src_height: u16,
-        dest_x: i16,
-        dest_y: i16,
-        dest_width: u16,
-        dest_height: u16,
-        flags: u32,
-    ) -> VAStatus;
-}
-extern "C" {
-    pub fn vaDeassociateSubpicture(
-        dpy: VADisplay,
-        subpicture: VASubpictureID,
-        target_surfaces: *mut VASurfaceID,
-        num_surfaces: ::std::os::raw::c_int,
-    ) -> VAStatus;
-}
 pub mod VADisplayAttribType {
     pub type Type = ::std::os::raw::c_uint;
     pub const VADisplayAttribBrightness: Type = 0;
@@ -3447,30 +3038,6 @@ impl Default for _VADisplayAttribute {
     }
 }
 pub type VADisplayAttribute = _VADisplayAttribute;
-extern "C" {
-    pub fn vaMaxNumDisplayAttributes(dpy: VADisplay) -> ::std::os::raw::c_int;
-}
-extern "C" {
-    pub fn vaQueryDisplayAttributes(
-        dpy: VADisplay,
-        attr_list: *mut VADisplayAttribute,
-        num_attributes: *mut ::std::os::raw::c_int,
-    ) -> VAStatus;
-}
-extern "C" {
-    pub fn vaGetDisplayAttributes(
-        dpy: VADisplay,
-        attr_list: *mut VADisplayAttribute,
-        num_attributes: ::std::os::raw::c_int,
-    ) -> VAStatus;
-}
-extern "C" {
-    pub fn vaSetDisplayAttributes(
-        dpy: VADisplay,
-        attr_list: *mut VADisplayAttribute,
-        num_attributes: ::std::os::raw::c_int,
-    ) -> VAStatus;
-}
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone, PartialEq, Eq)]
 pub struct _VAPictureHEVC {
@@ -3595,14 +3162,6 @@ impl Default for _VACopyOption {
     }
 }
 pub type VACopyOption = _VACopyOption;
-extern "C" {
-    pub fn vaCopy(
-        dpy: VADisplay,
-        dst: *mut VACopyObject,
-        src: *mut VACopyObject,
-        option: VACopyOption,
-    ) -> VAStatus;
-}
 #[repr(C)]
 #[derive(Copy, Clone)]
 pub struct _VAPictureParameterBufferHEVC {
@@ -17679,66 +17238,7 @@ impl Default for _VAProcPipelineCaps {
     }
 }
 pub type VAProcPipelineCaps = _VAProcPipelineCaps;
-extern "C" {
-    pub fn vaQueryVideoProcFilters(
-        dpy: VADisplay,
-        context: VAContextID,
-        filters: *mut VAProcFilterType,
-        num_filters: *mut ::std::os::raw::c_uint,
-    ) -> VAStatus;
-}
-extern "C" {
-    pub fn vaQueryVideoProcFilterCaps(
-        dpy: VADisplay,
-        context: VAContextID,
-        type_: VAProcFilterType,
-        filter_caps: *mut ::std::os::raw::c_void,
-        num_filter_caps: *mut ::std::os::raw::c_uint,
-    ) -> VAStatus;
-}
-extern "C" {
-    pub fn vaQueryVideoProcPipelineCaps(
-        dpy: VADisplay,
-        context: VAContextID,
-        filters: *mut VABufferID,
-        num_filters: ::std::os::raw::c_uint,
-        pipeline_caps: *mut VAProcPipelineCaps,
-    ) -> VAStatus;
-}
 pub type VAProtectedSessionID = VAGenericID;
-extern "C" {
-    pub fn vaCreateProtectedSession(
-        dpy: VADisplay,
-        config_id: VAConfigID,
-        protected_session: *mut VAProtectedSessionID,
-    ) -> VAStatus;
-}
-extern "C" {
-    pub fn vaDestroyProtectedSession(
-        dpy: VADisplay,
-        protected_session: VAProtectedSessionID,
-    ) -> VAStatus;
-}
-extern "C" {
-    pub fn vaAttachProtectedSession(
-        dpy: VADisplay,
-        id: VAGenericID,
-        protected_session: VAProtectedSessionID,
-    ) -> VAStatus;
-}
-extern "C" {
-    pub fn vaDetachProtectedSession(dpy: VADisplay, id: VAGenericID) -> VAStatus;
-}
-extern "C" {
-    pub fn vaProtectedSessionExecute(
-        dpy: VADisplay,
-        protected_session: VAProtectedSessionID,
-        buf_id: VABufferID,
-    ) -> VAStatus;
-}
-extern "C" {
-    pub fn vaGetDisplayDRM(fd: ::std::os::raw::c_int) -> VADisplay;
-}
 pub mod _bindgen_ty_1 {
     pub type Type = ::std::os::raw::c_uint;
     pub const VA_DRM_AUTH_NONE: Type = 0;

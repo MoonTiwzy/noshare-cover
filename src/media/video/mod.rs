@@ -169,6 +169,7 @@ impl Source for VideoSource {
         {
             st.latest = None;
         }
+        self.sync.cv.notify_all();
     }
 
     fn next_frame_in(&mut self, now: Instant) -> Option<Duration> {
@@ -322,6 +323,9 @@ fn run(mut pipe: Pipeline, speed: f64, sync: &Sync) {
             None => match pipe.next_frame() {
                 Ok(Next::Frame(f)) => f,
                 Ok(Next::End) => {
+                    // Release decoder, demuxer, and GPU resources immediately once playback
+                    // finishes without looping; the final frame stays published until drop.
+                    drop(pipe);
                     let mut st = sync.lock();
                     st.ended = true;
                     st.next_due = None;
@@ -990,5 +994,55 @@ mod tests {
             last = Some(f.generation);
         }
         assert!(last.is_some());
+    }
+
+    #[test]
+    fn no_loop_drops_decoder_on_end_while_source_stays_alive() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct TracksDrop(FakeDecoder, Arc<AtomicBool>);
+        impl Drop for TracksDrop {
+            fn drop(&mut self) {
+                self.1.store(true, Ordering::SeqCst);
+            }
+        }
+        impl pipeline::Decoder for TracksDrop {
+            fn name(&self) -> &'static str {
+                "tracks drop"
+            }
+            fn decode(
+                &mut self,
+                p: &pipeline::Packet,
+            ) -> pipeline::PipeResult<Vec<pipeline::DecodedFrame>> {
+                self.0.decode(p)
+            }
+            fn flush(&mut self) -> pipeline::PipeResult<Vec<pipeline::DecodedFrame>> {
+                self.0.flush()
+            }
+            fn reset(&mut self) {
+                self.0.reset();
+            }
+        }
+
+        let dropped = Arc::new(AtomicBool::new(false));
+        let pipe = Pipeline::new(
+            Box::new(FakeDemux::new(2, Duration::from_millis(5))),
+            Box::new(TracksDrop(FakeDecoder::default(), Arc::clone(&dropped))),
+            false,
+        );
+        let mut s = shown(pipe, "end-drop");
+        let end = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < end && !s.sync.lock().ended {
+            let _ = s.poll(Instant::now()).unwrap();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(s.sync.lock().ended, "video must finish");
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "decoder must be dropped immediately on Next::End before VideoSource drops"
+        );
+        // Drain the final frame if it was published right before `ended` became true.
+        let _ = s.poll(Instant::now()).unwrap();
+        assert_eq!(s.next_frame_in(Instant::now()), None);
     }
 }

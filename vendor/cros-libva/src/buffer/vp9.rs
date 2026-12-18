@@ -220,6 +220,7 @@ impl SliceParameterBufferVP9 {
     }
 }
 
+#[allow(dead_code)]
 pub struct CodedBufferVP9Status(Box<bindings::VACodedBufferVP9Status>);
 
 impl CodedBufferVP9Status {

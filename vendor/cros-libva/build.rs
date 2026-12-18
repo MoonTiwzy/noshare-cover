@@ -2,16 +2,15 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-// noshare-cover: the bindings are generated once and kept in src/bindings_generated.rs
-// (see vendor/README), so a build needs no bindgen, clang or libva headers, only the
-// library to link against.
+// noshare-cover: bindings are generated once in src/bindings_generated.rs and
+// loaded at runtime via dlopen (src/dlopen.rs), so building needs no bindgen,
+// clang, libva headers, or link-time libva/libva-drm libraries.
 
 use std::env;
-use std::path::Path;
-
-const CROS_LIBVA_LIB_PATH_ENV: &str = "CROS_LIBVA_LIB_PATH";
 
 fn main() {
+    println!("cargo::rerun-if-changed=build.rs");
+
     // Do not require dependencies when generating docs.
     if env::var("CARGO_DOC").is_ok() || env::var("DOCS_RS").is_ok() {
         return;
@@ -27,17 +26,4 @@ fn main() {
         println!("cargo::rustc-check-cfg=cfg({cfg})");
         println!("cargo::rustc-cfg={cfg}");
     }
-
-    let va_lib_path = env::var(CROS_LIBVA_LIB_PATH_ENV).unwrap_or_default();
-    if !va_lib_path.is_empty() {
-        assert!(Path::new(&va_lib_path).exists(), "{va_lib_path} doesn't exist");
-        println!("cargo:rustc-link-arg=-Wl,-rpath={va_lib_path}");
-    } else if let Err(e) = pkg_config::probe_library("libva") {
-        // the library search path (e.g. a Nix store path)
-        panic!("libva is not found in system: {e}");
-    }
-
-    // Tell cargo to link va and va-drm objects dynamically.
-    println!("cargo:rustc-link-lib=dylib=va");
-    println!("cargo:rustc-link-lib=dylib=va-drm"); // for the vaGetDisplayDRM entrypoint
 }

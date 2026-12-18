@@ -1,0 +1,25 @@
+[package]
+name = "noshare-cover-gpu"
+version = "2.3.4"
+edition = "2024"
+description = "GPU decode helper (Vulkan Video + VA-API) for noshare-cover, loaded at runtime via dlopen"
+license = "GPL-3.0-only"
+publish = false
+
+[lib]
+# Separate .so: isolates cros-codecs and GPU decoders from the main plugin.
+# The main plugin embeds its bytes and loads it from a memfd; both libvulkan.so.1
+# and libva.so.2 are opened via dlopen so neither is a hard DT_NEEDED dependency.
+crate-type = ["cdylib"]
+
+[features]
+default = ["vaapi", "vulkan"]
+vaapi = ["cros-codecs/vaapi"]
+# upstream cros-codecs 0.0.6 fails to compile with only `backend` (needs `vaapi` or `v4l2`);
+# vendor/cros-libva is pure dlopen (0 libva build/link deps), and src/vaapi.rs stays gated on `vaapi`.
+vulkan = ["cros-codecs/vaapi"]
+
+[target.'cfg(target_os = "linux")'.dependencies]
+anyhow = "1"
+cros-codecs = { version = "0.0.6", default-features = false }
+libc = "0.2"

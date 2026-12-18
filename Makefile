@@ -8,15 +8,16 @@ CARGO    ?= cargo
 TARGET   := $(or $(CARGO_TARGET_DIR),target)
 RUST_LIB := $(TARGET)/release/libnoshare_cover.a
 # What cargo compiles from this repo for each artifact, vendored crates ([patch] in
-# Cargo.toml) included: re_mp4 goes into the core, cros-libva into the VA-API helper.
+# Cargo.toml) included: re_mp4 goes into the core, cros-codecs/cros-libva into the GPU helper.
 # Only files cargo reads, or make would rerun a cargo build that doesn't touch the output.
 RUST_SRC := Cargo.toml Cargo.lock build.rs vendor/re_mp4/Cargo.toml $(shell find src vendor/re_mp4/src -name '*.rs')
-# VA-API helper: a separate .so with libva/libgbm, embedded into the plugin (see
-# src/media/video/decode/vaapi.rs). NSC_VAAPI=0 builds without VA-API (then libva
-# isn't needed).
-# All build requirements are checked up front and missing ones are listed,
-# instead of a silent "failed to build" in hyprpm.
-NSC_VAAPI ?= 1
+# GPU decode helper: a single embedded .so (Vulkan Video + VA-API), loaded from a memfd.
+# libvulkan.so.1 and libva.so.2 are dlopen-ed at runtime (0 DT_NEEDED); VA-API (NSC_VAAPI=1)
+# still links libgbm.so.1. NSC_VAAPI=0 builds the Vulkan-only helper (no gbm needed);
+# NSC_VULKAN=0 builds VA-API-only; setting both to 0 skips the GPU helper entirely.
+NSC_VULKAN ?= 1
+NSC_VAAPI  ?= 1
+NEED_GPU_HELPER := $(filter 1,$(NSC_VULKAN) $(NSC_VAAPI))
 have = $(shell command -v $(1) >/dev/null 2>&1 && echo y)
 havepc = $(shell pkg-config --exists $(1) 2>/dev/null && echo y)
 MISSING :=
@@ -39,18 +40,15 @@ ifneq ($(call havepc,hyprland),y)
 MISSING += hyprland-headers(hyprpm update / pacman:hyprland)
 endif
 ifeq ($(NSC_VAAPI),1)
-ifneq ($(call havepc,libva libva-drm),y)
-MISSING += libva(pacman:libva)
-endif
 ifneq ($(call havepc,gbm),y)
 MISSING += gbm(pacman:mesa)
 endif
 endif
 ifneq ($(strip $(MISSING)),)
-$(error noshare-cover: missing build dependencies: $(strip $(MISSING)). Arch: sudo pacman -S --needed rust pkgconf $(if $(NEED_NASM),nasm )libva mesa. Without VA-API: make NSC_VAAPI=0)
+$(error noshare-cover: missing build dependencies: $(strip $(MISSING)). Arch: sudo pacman -S --needed rust pkgconf $(if $(NEED_NASM),nasm )$(if $(filter 1,$(NSC_VAAPI)),mesa). Without VA-API: make NSC_VAAPI=0)
 endif
-HELPER   := $(TARGET)/release/libnoshare_cover_vaapi.so
-HELPER_SRC := Cargo.toml vaapi-helper/Cargo.toml vendor/cros-libva/Cargo.toml vendor/cros-libva/build.rs $(shell find vaapi-helper/src vendor/cros-libva/src -name '*.rs')
+HELPER     := $(TARGET)/release/libnoshare_cover_gpu.so
+HELPER_SRC := Cargo.toml gpu-helper/Cargo.toml vendor/cros-codecs/Cargo.toml vendor/cros-libva/Cargo.toml vendor/cros-libva/build.rs $(shell find gpu-helper/src vendor/cros-codecs/src vendor/cros-libva/src -name '*.rs')
 
 # No ffmpeg/cairo/libjpeg/giflib: all media handling lives in the Rust core.
 PKGS     := hyprland pixman-1 libdrm wayland-server egl hyprutils hyprgraphics aquamarine hyprlang
@@ -58,7 +56,7 @@ CXXFLAGS := -std=c++26 -fPIC -fno-gnu-unique -ffunction-sections -fdata-sections
 # the version Hyprland shows in `hyprctl plugin list` comes from Cargo.toml, so it can't drift
 VERSION  := $(shell sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
 INCLUDES := $(shell pkg-config --cflags $(PKGS)) -Iinclude
-# Rust std on Linux: pthread, dl, m. VA-API/dav1d/openh264 come with the decoders.
+# Rust std on Linux: pthread, dl, m. Vulkan/VA-API/dav1d/openh264 come with the decoders.
 LIBS     := -lpthread -ldl -lm
 # The whole Rust archive is hidden (--exclude-libs): its symbols aren't exported
 # and don't clash with other plugins. The plugin itself links like any C++ plugin:
@@ -66,17 +64,33 @@ LIBS     := -lpthread -ldl -lm
 # in the Hyprland binary, so a version script with `local: *` is not an option.
 LDFLAGS  := -shared -Wl,--exclude-libs,ALL -Wl,--gc-sections
 
+empty :=
+space := $(empty) $(empty)
+comma := ,
+HELPER_FEAT_LIST := $(strip $(if $(filter 1,$(NSC_VAAPI)),vaapi) $(if $(filter 1,$(NSC_VULKAN)),vulkan))
+HELPER_FEATS_CSV := $(subst $(space),$(comma),$(HELPER_FEAT_LIST))
+CORE_FEAT_LIST   := $(strip $(if $(filter 1,$(NSC_VULKAN)),vulkan) $(if $(filter 1,$(NSC_VAAPI)),vaapi) nvdec cpu-av1 cpu-h264 cpu-vpx)
+CORE_FEATS_CSV   := $(subst $(space),$(comma),$(CORE_FEAT_LIST))
+
 all: lib$(PLUGIN).so
 
-ifeq ($(NSC_VAAPI),1)
+ifneq ($(NEED_GPU_HELPER),)
+ifeq ($(NSC_VAAPI)$(NSC_VULKAN),11)
 $(HELPER): $(HELPER_SRC) Cargo.lock
-	$(CARGO) build --release --locked -p noshare-cover-vaapi
+	$(CARGO) build --release --locked -p noshare-cover-gpu
 
 $(RUST_LIB): $(RUST_SRC) $(HELPER)
-	NSC_VAAPI_HELPER=$(abspath $(HELPER)) $(CARGO) build --release --locked -p noshare-cover
+	NSC_GPU_HELPER=$(abspath $(HELPER)) $(CARGO) build --release --locked -p noshare-cover
+else
+$(HELPER): $(HELPER_SRC) Cargo.lock
+	$(CARGO) build --release --locked -p noshare-cover-gpu --no-default-features --features $(HELPER_FEATS_CSV)
+
+$(RUST_LIB): $(RUST_SRC) $(HELPER)
+	NSC_GPU_HELPER=$(abspath $(HELPER)) $(CARGO) build --release --locked -p noshare-cover --no-default-features --features $(CORE_FEATS_CSV)
+endif
 else
 $(RUST_LIB): $(RUST_SRC)
-	$(CARGO) build --release --locked -p noshare-cover --no-default-features --features nvdec,cpu-av1,cpu-h264,cpu-vpx
+	$(CARGO) build --release --locked -p noshare-cover --no-default-features --features $(CORE_FEATS_CSV)
 endif
 
 # The C++ shim: an object per shim/*.cpp in build/, compiled in parallel. The .d files make

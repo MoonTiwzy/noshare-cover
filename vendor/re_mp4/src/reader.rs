@@ -2,8 +2,8 @@ use std::collections::BTreeMap;
 use std::io::{Read, Seek};
 
 use crate::{
-    skip_box, BoxHeader, BoxType, EmsgBox, Error, FtypBox, MdhdBox, MoofBox, MoovBox, ReadBox,
-    Result, StsdBoxContent, TfhdBox, TrackId, TrackKind, TrakBox, TrunBox,
+    skip_box, BoxHeader, BoxType, ElstEntry, EmsgBox, Error, FourCC, FtypBox, MdhdBox, MoofBox,
+    MoovBox, ReadBox, Result, StsdBoxContent, TfhdBox, TrackId, TrackKind, TrakBox, TrunBox,
 };
 
 #[derive(Debug)]
@@ -133,6 +133,21 @@ impl Mp4 {
         &self.tracks
     }
 
+    /// Whether the file has any audio track (`hdlr == "soun"` or audio `stsd`), checked
+    /// from `moov` without walking audio sample tables.
+    pub fn has_audio_track(&self) -> bool {
+        const SOUN: FourCC = FourCC { value: *b"soun" };
+        self.moov.traks.iter().any(|trak| {
+            trak.mdia.hdlr.handler_type == SOUN
+                || trak.mdia.minf.stbl.stsd.kind() == Some(TrackKind::Audio)
+        })
+    }
+
+    /// Movie header (`mvhd`) timescale, in which `elst` `segment_duration` values are expressed.
+    pub fn movie_timescale(&self) -> u32 {
+        self.moov.mvhd.timescale
+    }
+
     /// The tracks, taken out of the file: their samples without a copy.
     pub fn into_tracks(self) -> BTreeMap<TrackId, Track> {
         self.tracks
@@ -157,6 +172,13 @@ impl Mp4 {
                 Default::default()
             };
 
+            let edits = trak
+                .edts
+                .as_ref()
+                .and_then(|edts| edts.elst.as_ref())
+                .map(|elst| elst.entries.clone())
+                .unwrap_or_default();
+
             tracks.insert(
                 trak.tkhd.track_id,
                 Track {
@@ -168,6 +190,7 @@ impl Mp4 {
                     timescale: trak.mdia.mdhd.timescale as u64,
                     duration: media_duration(&trak.mdia.mdhd),
                     kind: trak.mdia.minf.stbl.stsd.kind(),
+                    edits,
                     samples,
                 },
             );
@@ -701,6 +724,9 @@ pub struct Track {
 
     pub kind: Option<TrackKind>,
 
+    /// Parsed `edts`/`elst` edit list entries for this track (empty if absent).
+    pub edits: Vec<ElstEntry>,
+
     /// List of samples in the track.
     pub samples: Vec<Sample>,
 }
@@ -727,7 +753,9 @@ impl Track {
 
         match &sample_description.contents {
             StsdBoxContent::Av01(content) => Some(content.av1c.raw.clone()),
-            StsdBoxContent::Avc1(content) => Some(content.avcc.raw.clone()),
+            StsdBoxContent::Avc1(content) | StsdBoxContent::Avc3(content) => {
+                Some(content.avcc.raw.clone())
+            }
             StsdBoxContent::Hev1(content) | StsdBoxContent::Hvc1(content) => {
                 Some(content.hvcc.raw.clone())
             }
@@ -808,5 +836,277 @@ impl std::fmt::Debug for Sample {
             .field("composition_timestamp", &self.composition_timestamp)
             .field("duration", &self.duration)
             .finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mp4box::hevc::HevcDecoderConfigurationRecord;
+    use crate::mp4box::vpcc::VpccBox;
+    use std::io::Cursor;
+
+    fn bx(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(8 + body.len());
+        out.extend_from_slice(&(8 + body.len() as u32).to_be_bytes());
+        out.extend_from_slice(kind);
+        out.extend_from_slice(body);
+        out
+    }
+
+    fn full_box(kind: &[u8; 4], version: u8, flags: u32, body: &[u8]) -> Vec<u8> {
+        let mut head = flags.to_be_bytes();
+        head[0] = version;
+        let mut payload = Vec::with_capacity(4 + body.len());
+        payload.extend_from_slice(&head);
+        payload.extend_from_slice(body);
+        bx(kind, &payload)
+    }
+
+    fn visual_entry(kind: &[u8; 4], children: &[Vec<u8>]) -> Vec<u8> {
+        let mut body = vec![0u8; 78];
+        body[7] = 1; // data_reference_index
+        body[24..28].copy_from_slice(&[0x01, 0x40, 0x00, 0xb4]); // 320x180
+        for child in children {
+            body.extend_from_slice(child);
+        }
+        bx(kind, &body)
+    }
+
+    fn minimal_mp4(traks: &[Vec<u8>], mvhd_timescale: u32) -> Vec<u8> {
+        let ftyp = bx(b"ftyp", b"isom\0\0\0\0isom");
+        let mut mvhd = [0u8; 96];
+        mvhd[8..12].copy_from_slice(&mvhd_timescale.to_be_bytes());
+        let mut moov_body = full_box(b"mvhd", 0, 0, &mvhd);
+        for t in traks {
+            moov_body.extend_from_slice(t);
+        }
+        let mut file = ftyp;
+        file.extend_from_slice(&bx(b"moov", &moov_body));
+        file
+    }
+
+    fn minimal_trak(
+        id: u32,
+        hdlr_kind: &[u8; 4],
+        sample_entry: &[u8],
+        edts: Option<&[u8]>,
+    ) -> Vec<u8> {
+        let mut tkhd = [0u8; 80];
+        tkhd[8..12].copy_from_slice(&id.to_be_bytes());
+        tkhd[72..76].copy_from_slice(&(320u32 << 16).to_be_bytes());
+        tkhd[76..80].copy_from_slice(&(180u32 << 16).to_be_bytes());
+        let tkhd_box = full_box(b"tkhd", 0, 1, &tkhd);
+
+        let mut mdhd = [0u8; 20];
+        mdhd[8..12].copy_from_slice(&1000u32.to_be_bytes());
+        let mdhd_box = full_box(b"mdhd", 0, 0, &mdhd);
+
+        let mut hdlr = vec![0u8; 21];
+        hdlr[4..8].copy_from_slice(hdlr_kind);
+        let hdlr_box = full_box(b"hdlr", 0, 0, &hdlr);
+
+        let mut stsd_body = Vec::with_capacity(4 + sample_entry.len());
+        stsd_body.extend_from_slice(&1u32.to_be_bytes());
+        stsd_body.extend_from_slice(sample_entry);
+        let stsd = full_box(b"stsd", 0, 0, &stsd_body);
+
+        let empty_tbl = |k: &[u8; 4]| full_box(k, 0, 0, &0u32.to_be_bytes());
+        let stsz = full_box(b"stsz", 0, 0, &[0u8; 8]);
+        let mut stbl_body = stsd;
+        stbl_body.extend_from_slice(&empty_tbl(b"stts"));
+        stbl_body.extend_from_slice(&empty_tbl(b"stsc"));
+        stbl_body.extend_from_slice(&stsz);
+        stbl_body.extend_from_slice(&empty_tbl(b"stco"));
+        let stbl = bx(b"stbl", &stbl_body);
+        let url = full_box(b"url ", 0, 1, &[]);
+        let mut dref_body = 1u32.to_be_bytes().to_vec();
+        dref_body.extend_from_slice(&url);
+        let dinf = bx(b"dinf", &full_box(b"dref", 0, 0, &dref_body));
+        let mut minf_body = dinf;
+        minf_body.extend_from_slice(&stbl);
+        let minf = bx(b"minf", &minf_body);
+
+        let mut mdia_body = mdhd_box;
+        mdia_body.extend_from_slice(&hdlr_box);
+        mdia_body.extend_from_slice(&minf);
+        let mdia = bx(b"mdia", &mdia_body);
+
+        let mut trak_body = tkhd_box;
+        if let Some(edts) = edts {
+            trak_body.extend_from_slice(edts);
+        }
+        trak_body.extend_from_slice(&mdia);
+        bx(b"trak", &trak_body)
+    }
+
+    #[test]
+    fn colr_before_codec_config_in_visual_sample_entries() {
+        let colr = bx(b"colr", b"nclx\x00\x01\x00\x01\x00\x01\x00");
+        let pasp = bx(b"pasp", &[0, 0, 0, 1, 0, 0, 0, 1]);
+
+        let av1c_raw = vec![0x81, 0x04, 0x0c, 0x00, 0x0a, 0x02, 0x00, 0x00];
+        let av01 = visual_entry(
+            b"av01",
+            &[colr.clone(), pasp.clone(), bx(b"av1C", &av1c_raw)],
+        );
+
+        let mut hvcc_raw = vec![1u8];
+        hvcc_raw.extend_from_slice(&[0u8; 20]);
+        hvcc_raw.push(0x9f); // cfr=2, temporal_layers=3, nested=true, length_size_minus_one=3
+        hvcc_raw.push(0); // 0 arrays
+        let hvc1 = visual_entry(b"hvc1", &[colr.clone(), bx(b"hvcC", &hvcc_raw)]);
+
+        // vpcC: full box (version=1, flags=0), profile=2, level=31, bit_depth=10|chroma=1|full=1,
+        // primaries=9, transfer=16, matrix=9, init_size=0
+        let vpcc_payload = [2u8, 31, (10 << 4) | (1 << 1) | 1, 9, 16, 9, 0, 0];
+        let vpcc = full_box(b"vpcC", 1, 0, &vpcc_payload);
+        let vp09 = visual_entry(b"vp09", &[colr.clone(), pasp.clone(), vpcc.clone()]);
+        let vp08 = visual_entry(b"vp08", &[pasp, vpcc]);
+
+        let avcc_raw = vec![1, 0x64, 0, 0x1f, 0xff, 0xe0, 0]; // 0 SPS, 0 PPS (valid for avc3)
+        let avc3 = visual_entry(b"avc3", &[colr, bx(b"avcC", &avcc_raw)]);
+
+        for (label, entry, expected_cfg, expected_prefix) in [
+            ("av01", av01, av1c_raw.as_slice(), "av01."),
+            ("hvc1", hvc1, hvcc_raw.as_slice(), "hvc1."),
+            ("avc3", avc3, avcc_raw.as_slice(), "avc3."),
+        ] {
+            let file = minimal_mp4(&[minimal_trak(1, b"vide", &entry, None)], 1000);
+            let mp4 = Mp4::read_bytes(&file).expect(label);
+            let track = mp4.tracks().get(&1).expect("video track");
+            assert_eq!(track.kind, Some(TrackKind::Video), "{label}: track kind");
+            assert_eq!(
+                track.raw_codec_config(&mp4).as_deref(),
+                Some(expected_cfg),
+                "{label}: raw codec config"
+            );
+            assert!(
+                track
+                    .codec_string(&mp4)
+                    .is_some_and(|s| s.starts_with(expected_prefix)),
+                "{label}: codec string"
+            );
+        }
+
+        for (label, entry) in [("vp09", vp09), ("vp08", vp08)] {
+            let file = minimal_mp4(&[minimal_trak(1, b"vide", &entry, None)], 1000);
+            let mp4 = Mp4::read_bytes(&file).expect(label);
+            let track = mp4.tracks().get(&1).expect("vp track");
+            assert_eq!(track.kind, Some(TrackKind::Video), "{label}: kind");
+            let vpcc = match &track.trak(&mp4).mdia.minf.stbl.stsd.contents {
+                StsdBoxContent::Vp09(b) => &b.vpcc.contents,
+                StsdBoxContent::Vp08(b) => &b.vpcc.contents,
+                other => panic!("{label}: unexpected stsd {other:?}"),
+            };
+            assert_eq!(vpcc.profile, 2, "{label}: profile");
+            assert_eq!(vpcc.bit_depth, 10, "{label}: bit_depth");
+            assert_eq!(vpcc.chroma_subsampling, 1, "{label}: chroma_subsampling");
+            assert!(vpcc.video_full_range_flag, "{label}: full_range");
+            assert_eq!(vpcc.color_primaries, 9, "{label}: color_primaries");
+            assert_eq!(vpcc.transfer_characteristics, 16, "{label}: transfer");
+            assert_eq!(vpcc.matrix_coefficients, 9, "{label}: matrix");
+            assert_eq!(vpcc.codec_initialization_data_size, 0, "{label}: init_size");
+        }
+    }
+
+    #[test]
+    fn elst_negative_media_time_and_has_audio_track() {
+        // v0 elst: empty edit (media_time = -1) + normal edit (media_time = 1024)
+        let mut elst_v0 = Vec::new();
+        elst_v0.extend_from_slice(&2u32.to_be_bytes());
+        elst_v0.extend_from_slice(&500u32.to_be_bytes());
+        elst_v0.extend_from_slice(&(-1i32).to_be_bytes());
+        elst_v0.extend_from_slice(&1u16.to_be_bytes());
+        elst_v0.extend_from_slice(&0u16.to_be_bytes());
+        elst_v0.extend_from_slice(&4000u32.to_be_bytes());
+        elst_v0.extend_from_slice(&1024i32.to_be_bytes());
+        elst_v0.extend_from_slice(&1u16.to_be_bytes());
+        elst_v0.extend_from_slice(&0u16.to_be_bytes());
+        let edts_v0 = bx(b"edts", &full_box(b"elst", 0, 0, &elst_v0));
+
+        // v1 elst: 64-bit empty edit (media_time = -1)
+        let mut elst_v1 = Vec::new();
+        elst_v1.extend_from_slice(&1u32.to_be_bytes());
+        elst_v1.extend_from_slice(&90_000u64.to_be_bytes());
+        elst_v1.extend_from_slice(&(-1i64).to_be_bytes());
+        elst_v1.extend_from_slice(&1u16.to_be_bytes());
+        elst_v1.extend_from_slice(&0u16.to_be_bytes());
+        let edts_v1 = bx(b"edts", &full_box(b"elst", 1, 0, &elst_v1));
+
+        let avcc_raw = vec![1, 0x64, 0, 0x1f, 0xff, 0xe0, 0];
+        let v_entry = visual_entry(b"avc1", &[bx(b"avcC", &avcc_raw)]);
+        let opus_entry = bx(b"Opus", &[0u8; 28]);
+
+        // Video only -> no audio
+        let silent = minimal_mp4(
+            &[minimal_trak(1, b"vide", &v_entry, Some(&edts_v0))],
+            48_000,
+        );
+        let mp4 = Mp4::read_bytes(&silent).expect("silent mp4");
+        assert!(!mp4.has_audio_track(), "video-only file has no audio");
+        assert_eq!(mp4.movie_timescale(), 48_000, "movie timescale");
+        let edits = &mp4.tracks().get(&1).expect("track 1").edits;
+        assert_eq!(edits.len(), 2, "v0 elst entry count");
+        assert_eq!(edits[0].segment_duration, 500, "v0 empty segment duration");
+        assert_eq!(edits[0].media_time, -1, "v0 empty edit media_time");
+        assert_eq!(edits[1].media_time, 1024, "v0 normal edit media_time");
+
+        // Video + non-mp4a audio track (hdlr = "soun", stsd = Unknown("Opus")) -> has_audio_track
+        let with_audio = minimal_mp4(
+            &[
+                minimal_trak(1, b"vide", &v_entry, Some(&edts_v1)),
+                minimal_trak(2, b"soun", &opus_entry, None),
+            ],
+            1000,
+        );
+        let mp4 = Mp4::read_bytes(&with_audio).expect("audio mp4");
+        assert!(
+            mp4.has_audio_track(),
+            "hdlr=soun must report audio even when stsd is Unknown"
+        );
+        let edits_v1 = &mp4.tracks().get(&1).expect("track 1").edits;
+        assert_eq!(edits_v1.len(), 1, "v1 elst entry count");
+        assert_eq!(edits_v1[0].media_time, -1, "v1 empty edit media_time");
+    }
+
+    #[test]
+    fn hvcc_bitfields_and_vpcc_direct_read() {
+        let mut hvcc_body = vec![1u8];
+        hvcc_body.extend_from_slice(&[0u8; 20]);
+        hvcc_body.push(0b10_011_1_11); // cfr=2, temporal_layers=3, nested=true, len_minus_one=3
+        hvcc_body.push(0);
+        let hvcc_box = bx(b"hvcC", &hvcc_body);
+        let mut cursor = Cursor::new(&hvcc_box);
+        let hdr = BoxHeader::read(&mut cursor).expect("hvcc header");
+        let parsed = HevcDecoderConfigurationRecord::read_box(&mut cursor, hdr.size).expect("hvcc");
+        assert_eq!(parsed.constant_frame_rate, 2, "constant_frame_rate");
+        assert_eq!(parsed.num_temporal_layers, 3, "num_temporal_layers");
+        assert!(parsed.temporal_id_nested, "temporal_id_nested");
+        assert_eq!(parsed.length_size_minus_one, 3, "length_size_minus_one");
+
+        // Truncated hvcC claiming a 100-byte NALU must error instead of panicking
+        let mut bad_hvcc = vec![1u8];
+        bad_hvcc.extend_from_slice(&[0u8; 20]);
+        bad_hvcc.push(0x03);
+        bad_hvcc.push(1); // 1 array
+        bad_hvcc.push(32); // VPS
+        bad_hvcc.extend_from_slice(&1u16.to_be_bytes());
+        bad_hvcc.extend_from_slice(&100u16.to_be_bytes());
+        let bad_box = bx(b"hvcC", &bad_hvcc);
+        let mut bad_cursor = Cursor::new(&bad_box);
+        let bad_hdr = BoxHeader::read(&mut bad_cursor).expect("bad hvcc header");
+        assert!(
+            HevcDecoderConfigurationRecord::read_box(&mut bad_cursor, bad_hdr.size).is_err(),
+            "truncated hvcC must fail"
+        );
+
+        let vpcc_box = full_box(b"vpcC", 1, 0, &[0, 10, 0x80, 1, 1, 1, 0, 0]);
+        let mut vpcc_cursor = Cursor::new(&vpcc_box);
+        let vpcc_hdr = BoxHeader::read(&mut vpcc_cursor).expect("vpcc header");
+        let vpcc = VpccBox::read_box(&mut vpcc_cursor, vpcc_hdr.size).expect("vpcc");
+        assert_eq!(vpcc.color_primaries, 1, "vpcc primaries");
+        assert_eq!(vpcc.transfer_characteristics, 1, "vpcc transfer");
+        assert_eq!(vpcc.matrix_coefficients, 1, "vpcc matrix");
     }
 }

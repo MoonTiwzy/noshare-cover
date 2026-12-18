@@ -6,7 +6,7 @@ use std::io::{Read, Seek};
 #[cfg(feature = "json")]
 use crate::mp4box::value_u32;
 use crate::mp4box::{
-    box_start, skip_bytes, skip_bytes_to, BoxHeader, BoxType, Error, FixedPointU16,
+    box_start, skip_box, skip_bytes, skip_bytes_to, BoxHeader, BoxType, Error, FixedPointU16,
     Mp4Box, RawBox, ReadBox, Result, HEADER_SIZE,
 };
 
@@ -97,30 +97,39 @@ impl<R: Read + Seek> ReadBox<&mut R> for HevcBox {
         let depth = reader.read_u16::<BigEndian>()?;
         reader.read_i16::<BigEndian>()?; // pre-defined
 
-        let header = BoxHeader::read(reader)?;
-        let BoxHeader { name, size: s } = header;
-        if s > size {
-            return Err(Error::InvalidData(
+        let end = start + size;
+        loop {
+            let current = reader.stream_position()?;
+            if current >= end {
+                return Err(Error::InvalidData("hvcc not found"));
+            }
+            let header = BoxHeader::read(reader)?;
+            let BoxHeader { name, size: s } = header;
+            let child_end = box_start(reader)?.checked_add(s).ok_or(Error::InvalidData(
                 "hvc1 box contains a box with a larger size than it",
-            ));
-        }
-        if name == BoxType::HvcCBox {
-            let hvcc = RawBox::<HevcDecoderConfigurationRecord>::read_box(reader, s)?;
+            ))?;
+            if child_end > end {
+                return Err(Error::InvalidData(
+                    "hvc1 box contains a box with a larger size than it",
+                ));
+            }
+            if name == BoxType::HvcCBox {
+                let hvcc = RawBox::<HevcDecoderConfigurationRecord>::read_box(reader, s)?;
 
-            skip_bytes_to(reader, start + size)?;
+                skip_bytes_to(reader, end)?;
 
-            Ok(Self {
-                data_reference_index,
-                width,
-                height,
-                horizresolution,
-                vertresolution,
-                frame_count,
-                depth,
-                hvcc,
-            })
-        } else {
-            Err(Error::InvalidData("hvcc not found"))
+                return Ok(Self {
+                    data_reference_index,
+                    width,
+                    height,
+                    horizresolution,
+                    vertresolution,
+                    frame_count,
+                    depth,
+                    hvcc,
+                });
+            }
+            skip_box(reader, s)?;
         }
     }
 }
@@ -220,12 +229,17 @@ pub struct HvcCArray {
 }
 
 impl<R: Read + Seek> ReadBox<&mut R> for HevcDecoderConfigurationRecord {
-    fn read_box(reader: &mut R, _size: u64) -> Result<Self> {
+    fn read_box(reader: &mut R, size: u64) -> Result<Self> {
+        let start = box_start(reader)?;
+        let end = start
+            .checked_add(size)
+            .ok_or(Error::InvalidData("hvcC size overflow"))?;
+
         let configuration_version = reader.read_u8()?;
         let params = reader.read_u8()?;
         let general_profile_space = params >> 6;
-        let general_tier_flag = ((params & 0b00100000) >> 5) > 0;
-        let general_profile_idc = params & 0b00011111;
+        let general_tier_flag = ((params & 0b0010_0000) >> 5) > 0;
+        let general_profile_idc = params & 0b0001_1111;
 
         let general_profile_compatibility_flags = reader.read_u32::<BigEndian>()?;
         let general_constraint_indicator_flag = reader.read_u48::<BigEndian>()?;
@@ -238,10 +252,10 @@ impl<R: Read + Seek> ReadBox<&mut R> for HevcDecoderConfigurationRecord {
         let avg_frame_rate = reader.read_u16::<BigEndian>()?;
 
         let params = reader.read_u8()?;
-        let constant_frame_rate = params & 0b11000000 >> 6;
-        let num_temporal_layers = params & 0b00111000 >> 3;
-        let temporal_id_nested = (params & 0b00000100 >> 2) > 0;
-        let length_size_minus_one = params & 0b000011;
+        let constant_frame_rate = (params & 0b1100_0000) >> 6;
+        let num_temporal_layers = (params & 0b0011_1000) >> 3;
+        let temporal_id_nested = ((params & 0b0000_0100) >> 2) > 0;
+        let length_size_minus_one = params & 0b0000_0011;
 
         let num_of_arrays = reader.read_u8()?;
 
@@ -249,23 +263,39 @@ impl<R: Read + Seek> ReadBox<&mut R> for HevcDecoderConfigurationRecord {
         for _ in 0..num_of_arrays {
             let params = reader.read_u8()?;
             let num_nalus = reader.read_u16::<BigEndian>()?;
+            let remaining = end.saturating_sub(reader.stream_position()?);
+            if u64::from(num_nalus).saturating_mul(2) > remaining {
+                return Err(Error::InvalidData("hvcC arrays run past its end"));
+            }
             let mut nalus = Vec::with_capacity(num_nalus as usize);
 
             for _ in 0..num_nalus {
-                let size = reader.read_u16::<BigEndian>()?;
-                let mut data = vec![0; size as usize];
+                let nalu_size = reader.read_u16::<BigEndian>()?;
+                let pos = reader.stream_position()?;
+                if pos
+                    .checked_add(u64::from(nalu_size))
+                    .is_none_or(|p| p > end)
+                {
+                    return Err(Error::InvalidData("hvcC arrays run past its end"));
+                }
+                let mut data = vec![0; nalu_size as usize];
 
                 reader.read_exact(&mut data)?;
 
-                nalus.push(HvcCArrayNalu { size, data });
+                nalus.push(HvcCArrayNalu {
+                    size: nalu_size,
+                    data,
+                });
             }
 
             arrays.push(HvcCArray {
-                completeness: (params & 0b10000000) > 0,
-                nal_unit_type: params & 0b111111,
+                completeness: (params & 0b1000_0000) > 0,
+                nal_unit_type: params & 0b0011_1111,
                 nalus,
             });
         }
+
+        skip_bytes_to(reader, end)?;
 
         Ok(Self {
             configuration_version,
