@@ -3,6 +3,14 @@
 
 #include "shim.hpp"
 
+#include <ranges>
+#include <utility>
+
+#include "desktop/state/FadingOutState.hpp"
+#include "managers/eventLoop/EventLoopManager.hpp"
+#include "managers/eventLoop/EventLoopTimer.hpp"
+#include "render/Renderer.hpp"
+
 namespace nsc {
 
     namespace {
@@ -123,11 +131,11 @@ namespace nsc {
         // Warm up a cover asynchronously only while at least one monitor is being captured
         // (avoids opening decoders/threads/VRAM at boot or idle; single-shot captures rely on
         // the core's wait_first path on frame->m_isFirst).
-        void prewarm(const SRuleValues& rules) {
+        void prewarm(const SRuleValues& rules, const Vector2D& size = {}) {
             if (!anyBeingCaptured() || coverKind(rules).kind != SCoverKind::MEDIA)
                 return;
             pushSettings();
-            const auto req = playRequest(rules);
+            const auto req = playRequest(rules, size);
             nsc_prewarm(&req);
         }
 
@@ -439,7 +447,13 @@ namespace nsc {
         std::optional<SRuleValues> rules;
         if (hidden) {
             rules = ruleValuesFor(w);
-            prewarm(*rules);
+            Vector2D px{};
+            if (const auto mon = w->m_monitor.lock(); mon && w->mapped()) {
+                const auto sz = w->size(Desktop::View::IGeometric::GEOMETRIC_CURRENT);
+                if (sz.x >= 1 && sz.y >= 1)
+                    px = sz * mon->m_scale * zoomScale(mon);
+            }
+            prewarm(*rules, px);
         }
         if (w->mapped())
             track(w, hidden, std::chrono::steady_clock::now(), rules ? &*rules : nullptr);
@@ -453,7 +467,13 @@ namespace nsc {
         std::optional<SRuleValues> rules;
         if (hidden) {
             rules = ruleValuesFor(l);
-            prewarm(*rules);
+            Vector2D px{};
+            if (const auto mon = l->m_monitor.lock(); mon && viewVisible(l)) {
+                const auto sz = l->size(Desktop::View::IGeometric::GEOMETRIC_CURRENT);
+                if (sz.x >= 1 && sz.y >= 1)
+                    px = sz * mon->m_scale * zoomScale(mon);
+            }
+            prewarm(*rules, px);
         }
         track(l, hidden, std::chrono::steady_clock::now(), rules ? &*rules : nullptr);
     }

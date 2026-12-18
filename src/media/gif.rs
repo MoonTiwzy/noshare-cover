@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use gif::{ColorOutput, DecodeOptions, DisposalMethod};
 
+use super::video::yuv::{halve_bgra_into, halvings_for};
 use super::{Kind, MediaError, Source};
 use crate::clock::PlaybackClock;
 use crate::frame::{CpuFrame, Frame, FrameData};
@@ -53,6 +54,12 @@ pub struct GifSource {
     has_backup: bool,
     /// Two-slot output buffer pool: avoids allocating a new `Arc<[u8]>` on every frame.
     pool: Vec<Arc<[u8]>>,
+    /// Requested halvings for display-sized output (`canvas` always stays native for disposal).
+    want_n: u32,
+    /// Halvings of the last emitted frame.
+    last_n: u32,
+    /// Reused scratch for multi-step (`want_n >= 2`) BGRA halving.
+    half_scratch: [Vec<u8>; 2],
     /// Index of the last composited frame; `None` means a clean canvas.
     shown: Option<usize>,
     clock: PlaybackClock,
@@ -134,6 +141,9 @@ impl GifSource {
             backup: Vec::new(),
             has_backup: false,
             pool: Vec::with_capacity(2),
+            want_n: 0,
+            last_n: 0,
+            half_scratch: Default::default(),
             shown: None,
             clock: PlaybackClock::new(speed, looped),
             generation: 0,
@@ -258,37 +268,75 @@ impl Source for GifSource {
         self.clock.restart();
     }
 
+    fn set_target(&mut self, width: u32, height: u32) {
+        let n = halvings_for(self.width as usize, self.height as usize, (width, height));
+        if n != self.want_n {
+            self.want_n = n;
+            if n < 2 {
+                self.half_scratch = Default::default();
+            }
+            if self.sent.is_some() && n != self.last_n {
+                self.sent = None;
+            }
+        }
+    }
+
     fn poll(&mut self, now: Instant) -> Result<Option<Frame>, MediaError> {
         let pos = self.clock.position(now, Some(self.total));
         let target = self.frame_at(pos);
         self.show(target);
-        if self.sent == Some(target) {
+        if self.sent == Some(target) && self.last_n == self.want_n {
             return Ok(None);
         }
         self.sent = Some(target);
+        let n = self.want_n;
+        self.last_n = n;
         self.generation += 1;
-        let pixels = if let Some(slot) = self.pool.iter_mut().find(|b| Arc::strong_count(b) == 1) {
+        let (out_w, out_h) = (self.width >> n, self.height >> n);
+        let out_len = out_w as usize * out_h as usize * 4;
+        let Self {
+            canvas,
+            width,
+            height,
+            pool,
+            half_scratch,
+            ..
+        } = self;
+        pool.retain(|b| b.len() == out_len);
+        let pixels = if let Some(slot) = pool.iter_mut().find(|b| Arc::strong_count(b) == 1) {
             if let Some(dst) = Arc::get_mut(slot) {
-                dst.copy_from_slice(&self.canvas);
+                if n == 0 {
+                    dst.copy_from_slice(canvas);
+                } else {
+                    halve_bgra_into(canvas, *width, *height, n, half_scratch, dst);
+                }
             }
             Arc::clone(slot)
         } else {
-            let buf: Arc<[u8]> = self.canvas.as_slice().into();
-            if self.pool.len() < 2 {
-                self.pool.push(Arc::clone(&buf));
+            let buf: Arc<[u8]> = if n == 0 {
+                canvas.as_slice().into()
+            } else {
+                let mut b: Arc<[u8]> = std::iter::repeat_n(0u8, out_len).collect();
+                if let Some(dst) = Arc::get_mut(&mut b) {
+                    halve_bgra_into(canvas, *width, *height, n, half_scratch, dst);
+                }
+                b
+            };
+            if pool.len() < 2 {
+                pool.push(Arc::clone(&buf));
             }
             buf
         };
         Ok(Some(Frame {
             generation: self.generation,
-            data: FrameData::Cpu(CpuFrame::from_bgra(self.width, self.height, pixels)),
+            data: FrameData::Cpu(CpuFrame::from_bgra(out_w, out_h, pixels)),
         }))
     }
 
     fn next_frame_in(&mut self, now: Instant) -> Option<Duration> {
         let pos = self.clock.position(now, Some(self.total));
         let target = self.frame_at(pos);
-        if self.sent != Some(target) {
+        if self.sent != Some(target) || self.last_n != self.want_n {
             return Some(Duration::ZERO);
         }
         let last = target + 1 == self.frames.len();
@@ -512,6 +560,56 @@ mod tests {
         };
         assert_eq!(c2.pixels.as_ptr(), p0);
         drop(f1);
+        std::fs::remove_dir_all(p.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn gif_halves_output_to_target_without_breaking_canvas_disposal() {
+        let p = tmp("scaled");
+        let palette = [255, 0, 0, 0, 0, 255];
+        let mut f = std::fs::File::create(&p).unwrap();
+        let mut enc = Encoder::new(&mut f, 64, 48, &palette).unwrap();
+        enc.set_repeat(Repeat::Infinite).unwrap();
+        enc.write_frame(&GFrame {
+            width: 64,
+            height: 48,
+            delay: 50,
+            dispose: DisposalMethod::Keep,
+            buffer: std::borrow::Cow::Owned(vec![0u8; 64 * 48]),
+            ..GFrame::default()
+        })
+        .unwrap();
+        enc.write_frame(&GFrame {
+            width: 64,
+            height: 48,
+            delay: 50,
+            dispose: DisposalMethod::Keep,
+            buffer: std::borrow::Cow::Owned(vec![1u8; 64 * 48]),
+            ..GFrame::default()
+        })
+        .unwrap();
+        drop(enc);
+
+        let mut g = GifSource::open(&p, 1.0, true).unwrap();
+        let t0 = Instant::now();
+        g.set_target(10, 10);
+        let f0 = g.poll(t0).unwrap().expect("initial halved frame");
+        assert_eq!(f0.data.size(), (16, 12));
+        let FrameData::Cpu(c0) = &f0.data else {
+            panic!("cpu frame");
+        };
+        assert_eq!(&c0.pixels[..4], &[0, 0, 255, 255]); // red in BGRA
+        assert!(g.poll(t0 + ms(10)).unwrap().is_none());
+
+        // Growing target back to native re-emits immediately from the intact native canvas
+        g.set_target(64, 48);
+        assert_eq!(g.next_frame_in(t0 + ms(10)), Some(Duration::ZERO));
+        let f1 = g.poll(t0 + ms(10)).unwrap().expect("resized frame");
+        assert_eq!(f1.data.size(), (64, 48));
+        assert!(g.half_scratch.iter().all(Vec::is_empty));
+        assert!(g.pool.iter().all(|b| b.len() == 64 * 48 * 4));
+
+        drop((f0, f1));
         std::fs::remove_dir_all(p.parent().unwrap()).unwrap();
     }
 

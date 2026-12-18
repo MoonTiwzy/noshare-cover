@@ -18,17 +18,26 @@ pub enum Kind {
     Video,
 }
 
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug)]
 pub enum MediaError {
-    #[error("file not found: {0}")]
     Missing(String),
-    #[error("unsupported format {0}")]
     UnknownFormat(String),
-    #[error("failed to open {path}: {reason}")]
     Open { path: String, reason: String },
-    #[error("video {path}: {reason}")]
     Video { path: String, reason: String },
 }
+
+impl std::fmt::Display for MediaError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Missing(path) => write!(f, "file not found: {path}"),
+            Self::UnknownFormat(ext) => write!(f, "unsupported format {ext}"),
+            Self::Open { path, reason } => write!(f, "failed to open {path}: {reason}"),
+            Self::Video { path, reason } => write!(f, "video {path}: {reason}"),
+        }
+    }
+}
+
+impl std::error::Error for MediaError {}
 
 /// Common source interface.
 pub trait Source: Send {
@@ -48,6 +57,12 @@ pub trait Source: Send {
     /// The size the cover is drawn at, in pixels (0 = unknown). A source may hand out
     /// smaller frames then: nobody would see the pixels it leaves out.
     fn set_target(&mut self, _width: u32, _height: u32) {}
+
+    /// Whether a larger target size now requires reopening the file from disk (e.g. a
+    /// downscaled still cover whose full-resolution pixels were dropped).
+    fn needs_reopen(&self) -> bool {
+        false
+    }
 
     /// The compositor couldn't show a frame that came in video memory (its GPU driver
     /// didn't take the dma-buf): from now on frames have to come as pixels.

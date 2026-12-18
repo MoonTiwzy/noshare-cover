@@ -3,6 +3,36 @@
 
 #include "shim.hpp"
 
+#include <cerrno>
+#include <cstdlib>
+#include <cstring>
+#include <drm_fourcc.h>
+#include <filesystem>
+#include <format>
+#include <ranges>
+#include <stdexcept>
+#include <unistd.h>
+
+#include "config/ConfigValue.hpp"
+#include "desktop/state/LayerState.hpp"
+#include "desktop/state/WindowState.hpp"
+#include "managers/SessionLockManager.hpp"
+#include "managers/eventLoop/EventLoopManager.hpp"
+#include "managers/eventLoop/EventLoopTimer.hpp"
+#include "output/MonitorZoomController.hpp"
+#include "plugins/PluginAPI.hpp"
+#include "protocols/types/Buffer.hpp"
+#include "render/Renderer.hpp"
+
+#include <hyprutils/utils/ScopeGuard.hpp>
+
+// The screencast frame's m_session is private, and upstream offers no public event
+// for drawing into the screencast frame. Everything this header pulls in is already
+// included above, so `private public` only affects its own classes.
+#define private public
+#include "managers/screenshare/ScreenshareManager.hpp"
+#undef private
+
 namespace nsc {
 
     namespace {

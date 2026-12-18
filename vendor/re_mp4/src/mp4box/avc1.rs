@@ -1,22 +1,26 @@
 use byteorder::{BigEndian, ReadBytesExt};
+#[cfg(feature = "json")]
 use serde::Serialize;
 use std::io::{Read, Seek};
 
+#[cfg(feature = "json")]
+use crate::mp4box::value_u32;
 use crate::mp4box::{
-    box_start, skip_bytes, skip_bytes_to, value_u32, BoxHeader, BoxType, Error, FixedPointU16,
+    box_start, skip_bytes, skip_bytes_to, BoxHeader, BoxType, Error, FixedPointU16,
     Mp4Box, RawBox, ReadBox, Result, HEADER_SIZE,
 };
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "json", derive(Serialize))]
 pub struct Avc1Box {
     pub data_reference_index: u16,
     pub width: u16,
     pub height: u16,
 
-    #[serde(with = "value_u32")]
+    #[cfg_attr(feature = "json", serde(with = "value_u32"))]
     pub horizresolution: FixedPointU16,
 
-    #[serde(with = "value_u32")]
+    #[cfg_attr(feature = "json", serde(with = "value_u32"))]
     pub vertresolution: FixedPointU16,
     pub frame_count: u16,
     pub depth: u16, // This is usually 24, even for HDR with bit_depth=10
@@ -57,6 +61,7 @@ impl Mp4Box for Avc1Box {
         self.get_size()
     }
 
+    #[cfg(feature = "json")]
     fn to_json(&self) -> Result<String> {
         Ok(serde_json::to_string(&self).expect("Failed to convert to JSON"))
     }
@@ -126,7 +131,8 @@ impl<R: Read + Seek> ReadBox<&mut R> for Avc1Box {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "json", derive(Serialize))]
 pub struct AvcCBox {
     pub configuration_version: u8,
     pub avc_profile_indication: u8,
@@ -169,6 +175,7 @@ impl Mp4Box for AvcCBox {
         size
     }
 
+    #[cfg(feature = "json")]
     fn to_json(&self) -> Result<String> {
         Ok(serde_json::to_string(&self).expect("Failed to convert to JSON"))
     }
@@ -224,7 +231,8 @@ impl<R: Read + Seek> ReadBox<&mut R> for AvcCBox {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "json", derive(Serialize))]
 pub struct NalUnit {
     pub bytes: Vec<u8>,
 }

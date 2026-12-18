@@ -1,3 +1,4 @@
+#[cfg(feature = "json")]
 use serde::Serialize;
 use std::io::{Read, Seek};
 
@@ -7,14 +8,15 @@ use crate::mp4box::{
 };
 use crate::mp4box::{mfhd::MfhdBox, traf::TrafBox};
 
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "json", derive(Serialize))]
 pub struct MoofBox {
     /// The start position of the box in the stream.
     pub start: u64,
 
     pub mfhd: MfhdBox,
 
-    #[serde(rename = "traf")]
+    #[cfg_attr(feature = "json", serde(rename = "traf"))]
     pub trafs: Vec<TrafBox>,
 }
 
@@ -41,6 +43,7 @@ impl Mp4Box for MoofBox {
         self.get_size()
     }
 
+    #[cfg(feature = "json")]
     fn to_json(&self) -> Result<String> {
         Ok(serde_json::to_string(&self).expect("Failed to convert to JSON"))
     }

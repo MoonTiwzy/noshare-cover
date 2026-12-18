@@ -1,14 +1,25 @@
-//! PNG and JPEG: decoded once, the frame never changes after that.
+//! PNG and JPEG: decoded once and downscaled to the cover's display size so large
+//! images don't keep full-resolution textures in compositor VRAM or system RAM.
 
 use std::path::Path;
-use std::sync::Arc;
-use std::time::Instant;
+use std::sync::{Arc, Weak};
+use std::time::{Duration, Instant};
 
+use super::video::yuv::{halve_bgra_n, halvings_for};
 use super::{Kind, MediaError, Source};
 use crate::frame::{CpuFrame, Frame, FrameData, premul};
 
 pub struct StillSource {
-    frame: Option<Frame>,
+    orig_size: (u32, u32),
+    served_n: Option<u32>,
+    want_n: u32,
+    generation: u64,
+    /// Decoded full-res frame, consumed and dropped on the first `poll()`.
+    pending: Option<CpuFrame>,
+    /// Weak handle to the last emitted pixels (kept alive by `Cover.current`), allowing
+    /// further downscaling in memory with zero extra RAM and zero disk I/O.
+    last_pixels: Option<Weak<[u8]>>,
+    last_size: (u32, u32),
 }
 
 impl StillSource {
@@ -16,12 +27,27 @@ impl StillSource {
         let bytes = std::fs::read(path).map_err(|e| open_err(path, e))?;
         let cpu = decode_bgra(&bytes).map_err(|e| open_err(path, e))?;
         drop(bytes);
+        let orig_size = (cpu.width, cpu.height);
         Ok(Self {
-            frame: Some(Frame {
-                generation: 1,
-                data: FrameData::Cpu(cpu),
-            }),
+            orig_size,
+            served_n: None,
+            want_n: 0,
+            generation: 0,
+            pending: Some(cpu),
+            last_pixels: None,
+            last_size: (0, 0),
         })
+    }
+
+    fn emit(&mut self, cpu: CpuFrame, n: u32) -> Frame {
+        self.served_n = Some(n);
+        self.last_pixels = Some(Arc::downgrade(&cpu.pixels));
+        self.last_size = (cpu.width, cpu.height);
+        self.generation += 1;
+        Frame {
+            generation: self.generation,
+            data: FrameData::Cpu(cpu),
+        }
     }
 }
 
@@ -130,9 +156,53 @@ impl Source for StillSource {
         Kind::Still
     }
 
+    fn set_target(&mut self, width: u32, height: u32) {
+        self.want_n = halvings_for(
+            self.orig_size.0 as usize,
+            self.orig_size.1 as usize,
+            (width, height),
+        );
+    }
+
+    fn needs_reopen(&self) -> bool {
+        self.served_n.is_some_and(|served| self.want_n < served)
+    }
+
     fn poll(&mut self, _now: Instant) -> Result<Option<Frame>, MediaError> {
-        // hand out the frame once: the shim keeps the texture
-        Ok(self.frame.take())
+        if let Some(cpu) = self.pending.take() {
+            let n = self.want_n;
+            let out = if n == 0 {
+                cpu
+            } else {
+                let (w, h, pixels) = halve_bgra_n(&cpu.pixels, cpu.width, cpu.height, n);
+                CpuFrame::from_bgra(w, h, pixels)
+            };
+            return Ok(Some(self.emit(out, n)));
+        }
+        if let Some(served) = self.served_n
+            && self.want_n > served
+            && let Some(prev) = self.last_pixels.as_ref().and_then(Weak::upgrade)
+        {
+            let steps = self.want_n - served;
+            let (w, h, pixels) = halve_bgra_n(&prev, self.last_size.0, self.last_size.1, steps);
+            drop(prev);
+            return Ok(Some(
+                self.emit(CpuFrame::from_bgra(w, h, pixels), self.want_n),
+            ));
+        }
+        Ok(None)
+    }
+
+    fn next_frame_in(&mut self, _now: Instant) -> Option<Duration> {
+        let ready = self.pending.is_some()
+            || self.served_n.is_some_and(|served| {
+                self.want_n > served
+                    && self
+                        .last_pixels
+                        .as_ref()
+                        .is_some_and(|w| w.strong_count() > 0)
+            });
+        ready.then_some(Duration::ZERO)
     }
 }
 
@@ -277,6 +347,56 @@ mod tests {
                 Err(MediaError::Open { .. })
             ));
         }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn still_downscales_on_target_shrinks_in_memory_and_requests_reopen_on_grow() {
+        let dir = std::env::temp_dir().join(format!("nsc-still-scale-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("big.png");
+        // 64x48 solid red RGBA (premul BGRA [0, 0, 255, 255])
+        write_png(&p, 64, 48, &[255, 0, 0, 255].repeat(64 * 48));
+
+        // Initial target before first poll halves off-thread before handing out frame 1
+        let mut s = StillSource::open(&p).unwrap();
+        s.set_target(30, 20);
+        let f1 = s
+            .poll(Instant::now())
+            .unwrap()
+            .expect("initial halved frame");
+        assert_eq!(f1.generation, 1);
+        assert_eq!(f1.data.size(), (32, 24));
+        assert!(!s.needs_reopen());
+        assert!(s.poll(Instant::now()).unwrap().is_none());
+
+        // Shrink: halves in memory via Weak handle to f1 (zero disk I/O)
+        s.set_target(10, 10);
+        assert!(!s.needs_reopen());
+        assert_eq!(s.next_frame_in(Instant::now()), Some(Duration::ZERO));
+        let f2 = s.poll(Instant::now()).unwrap().expect("shrunk in memory");
+        assert_eq!(f2.generation, 2);
+        assert_eq!(f2.data.size(), (16, 12));
+        let FrameData::Cpu(c2) = &f2.data else {
+            panic!("cpu frame");
+        };
+        assert_eq!(&c2.pixels[..4], &[0, 0, 255, 255]);
+        drop(f1);
+
+        // Grow beyond served resolution: requests async reopen from disk
+        s.set_target(64, 48);
+        assert!(s.needs_reopen());
+        assert!(s.poll(Instant::now()).unwrap().is_none());
+
+        // Dropping target back down cancels the reopen request
+        s.set_target(10, 10);
+        assert!(!s.needs_reopen());
+
+        // Target (0, 0) means native resolution -> needs reopen
+        s.set_target(0, 0);
+        assert!(s.needs_reopen());
+
+        drop(f2);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

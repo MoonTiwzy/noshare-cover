@@ -2,6 +2,16 @@
 
 #include "shim.hpp"
 
+#include <array>
+#include <cstdlib>
+#include <stdexcept>
+#include <utility>
+
+#include "desktop/state/LayerState.hpp"
+#include "desktop/state/WindowState.hpp"
+#include "event/EventBus.hpp"
+#include "plugins/PluginAPI.hpp"
+
 namespace nsc {
 
     namespace {
@@ -79,10 +89,8 @@ namespace nsc {
             g_onLayerRules       = Event::bus()->m_events.layer.updateRules.listen(onLayer);
             g_onScreenshareState = Event::bus()->m_events.screenshare.state.listen([](bool started, uint8_t, const std::string&) { onScreenshareState(started); });
             g_onMonitorRemoved   = Event::bus()->m_events.monitor.removed.listen([](PHLMONITOR mon) {
-                if (mon) {
+                if (mon)
                     onMonitorRemoved(mon);
-                    onMonitorRemovedPaint(mon->m_id);
-                }
             });
             // windows already open when the plugin loads (hyprpm reload, config reload)
             for (const auto& w : Desktop::windowState()->windows())

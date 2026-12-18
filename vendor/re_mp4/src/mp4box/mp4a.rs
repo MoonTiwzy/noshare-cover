@@ -1,19 +1,23 @@
 use byteorder::{BigEndian, ReadBytesExt};
+#[cfg(feature = "json")]
 use serde::Serialize;
 use std::io::{Read, Seek};
 
+#[cfg(feature = "json")]
+use crate::mp4box::value_u32;
 use crate::mp4box::{
-    box_start, read_box_header_ext, skip_bytes, skip_bytes_to, value_u32, AacConfig, BoxHeader,
+    box_start, read_box_header_ext, skip_bytes, skip_bytes_to, AacConfig, BoxHeader,
     BoxType, Error, FixedPointU16, Mp4Box, ReadBox, Result, HEADER_EXT_SIZE, HEADER_SIZE,
 };
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "json", derive(Serialize))]
 pub struct Mp4aBox {
     pub data_reference_index: u16,
     pub channelcount: u16,
     pub samplesize: u16,
 
-    #[serde(with = "value_u32")]
+    #[cfg_attr(feature = "json", serde(with = "value_u32"))]
     pub samplerate: FixedPointU16,
     pub esds: Option<EsdsBox>,
 }
@@ -63,6 +67,7 @@ impl Mp4Box for Mp4aBox {
         self.get_size()
     }
 
+    #[cfg(feature = "json")]
     fn to_json(&self) -> Result<String> {
         Ok(serde_json::to_string(&self).expect("Failed to convert to JSON"))
     }
@@ -138,7 +143,8 @@ impl<R: Read + Seek> ReadBox<&mut R> for Mp4aBox {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "json", derive(Serialize))]
 pub struct EsdsBox {
     pub version: u8,
     pub flags: u32,
@@ -168,6 +174,7 @@ impl Mp4Box for EsdsBox {
             + ESDescriptor::desc_size() as u64
     }
 
+    #[cfg(feature = "json")]
     fn to_json(&self) -> Result<String> {
         Ok(serde_json::to_string(&self).expect("Failed to convert to JSON"))
     }
@@ -246,7 +253,8 @@ fn size_of_length(size: u32) -> u32 {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "json", derive(Serialize))]
 pub struct ESDescriptor {
     pub es_id: u16,
 
@@ -315,7 +323,8 @@ impl<R: Read + Seek> ReadDesc<&mut R> for ESDescriptor {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "json", derive(Serialize))]
 pub struct DecoderConfigDescriptor {
     pub object_type_indication: u8,
     pub stream_type: u8,
@@ -394,7 +403,8 @@ impl<R: Read + Seek> ReadDesc<&mut R> for DecoderConfigDescriptor {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "json", derive(Serialize))]
 pub struct DecoderSpecificDescriptor {
     pub profile: u8,
     pub freq_index: u8,
@@ -474,7 +484,8 @@ impl<R: Read + Seek> ReadDesc<&mut R> for DecoderSpecificDescriptor {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "json", derive(Serialize))]
 pub struct SLConfigDescriptor {}
 
 impl SLConfigDescriptor {

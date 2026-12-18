@@ -67,6 +67,14 @@ fn in_memory(f: &Frame) -> bool {
     matches!(f.data, FrameData::Cpu(_))
 }
 
+fn normalize_target(size: (u32, u32)) -> (u32, u32) {
+    if size.0 > 0 && size.1 > 0 {
+        size
+    } else {
+        (0, 0)
+    }
+}
+
 type Loaded = Result<(Box<dyn Source>, Option<Frame>), MediaError>;
 
 /// Opens a source and prepares its first frame on a separate thread.
@@ -77,14 +85,19 @@ struct Loader {
 }
 
 impl Loader {
-    fn spawn(opener: Opener, play: PlayParams, settings: Settings) -> Self {
+    fn spawn(
+        opener: Opener,
+        play: PlayParams,
+        settings: Settings,
+        initial_target: (u32, u32),
+    ) -> Self {
         let (tx, rx) = mpsc::sync_channel(1);
         let cancel = Arc::new(AtomicBool::new(false));
         let stop = Arc::clone(&cancel);
         let job = move || {
             // a panic in a decoder must not take down the compositor
             let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                load(opener, &play, &settings, &stop)
+                load(opener, &play, &settings, initial_target, &stop)
             }))
             .unwrap_or_else(|_| {
                 Err(MediaError::Open {
@@ -124,8 +137,17 @@ impl Drop for Loader {
     }
 }
 
-fn load(opener: Opener, play: &PlayParams, settings: &Settings, cancel: &AtomicBool) -> Loaded {
+fn load(
+    opener: Opener,
+    play: &PlayParams,
+    settings: &Settings,
+    initial_target: (u32, u32),
+    cancel: &AtomicBool,
+) -> Loaded {
     let mut src = opener(play, settings)?;
+    if initial_target.0 > 0 && initial_target.1 > 0 {
+        src.set_target(initial_target.0, initial_target.1);
+    }
     let deadline = Instant::now() + FIRST_FRAME_WAIT;
     loop {
         if let Some(frame) = src.poll(Instant::now())? {
@@ -140,10 +162,12 @@ fn load(opener: Opener, play: &PlayParams, settings: &Settings, cancel: &AtomicB
 
 enum State {
     /// Being opened on a loader thread. `retry` is set when this is a reopen of
-    /// a file that was missing (its absence was already reported).
+    /// a file that was missing (its absence was already reported). `loaded_target`
+    /// is the target size told to the source before its first poll.
     Opening {
         loader: Loader,
         retry: bool,
+        loaded_target: (u32, u32),
     },
     Ready(Box<dyn Source>),
     Missing,
@@ -450,7 +474,7 @@ impl Registry {
         }
         if !self.covers.contains_key(&self.default_play) {
             let play = self.default_play.clone();
-            self.start(&play, now);
+            self.start(&play, size, now);
         }
         if self
             .covers
@@ -465,6 +489,8 @@ impl Registry {
             &mut self.retired,
             &mut self.notifier,
             &mut self.next_id,
+            self.opener,
+            self.settings.as_ref(),
             self.frame_no,
             self.wait_first,
             &mut self.wait_deadline,
@@ -485,7 +511,7 @@ impl Registry {
             return Err(0);
         }
         if !self.covers.contains_key(play) {
-            self.start(play, now);
+            self.start(play, size, now);
         }
         self.look(play, now);
         finish_resolve(
@@ -493,6 +519,8 @@ impl Registry {
             &mut self.retired,
             &mut self.notifier,
             &mut self.next_id,
+            self.opener,
+            self.settings.as_ref(),
             self.frame_no,
             self.wait_first,
             &mut self.wait_deadline,
@@ -545,12 +573,21 @@ impl Registry {
             cover.target = (0, 0);
             false
         };
+        let initial_target = normalize_target(cover.want.target());
         let loader = Loader::spawn(
             self.opener,
             play.clone(),
             self.settings.clone().unwrap_or_default(),
+            initial_target,
         );
-        let old = std::mem::replace(&mut cover.state, State::Opening { loader, retry });
+        let old = std::mem::replace(
+            &mut cover.state,
+            State::Opening {
+                loader,
+                retry,
+                loaded_target: initial_target,
+            },
+        );
         self.retired.state(old);
     }
 
@@ -558,21 +595,29 @@ impl Registry {
     /// so by the first capture (a single screenshot has no second frame to
     /// catch up in) the frame is already there. No-op if the cover exists.
     pub fn warm(&mut self, play: &PlayParams, now: Instant) {
+        self.warm_sized(play, (0, 0), now);
+    }
+
+    /// Like [`Self::warm`], hinting the pixel size the cover will be drawn at so
+    /// oversized still/GIF/video covers open at display size right away.
+    pub fn warm_sized(&mut self, play: &PlayParams, size: (u32, u32), now: Instant) {
         if play.path.as_os_str().is_empty() || self.covers.contains_key(play) {
             return;
         }
-        self.start(play, now);
+        self.start(play, size, now);
     }
 
-    fn start(&mut self, play: &PlayParams, now: Instant) {
+    fn start(&mut self, play: &PlayParams, size: (u32, u32), now: Instant) {
         let id = self.next_id;
         self.next_id += 1;
         let settings = self.settings.clone().unwrap_or_default();
         // the file as it is before the loader thread can read it (see `Cover::written_over`)
         let stamp = stamp_of(&play.path);
+        let initial_target = normalize_target(size);
         let state = State::Opening {
-            loader: Loader::spawn(self.opener, play.clone(), settings),
+            loader: Loader::spawn(self.opener, play.clone(), settings, initial_target),
             retry: false,
+            loaded_target: initial_target,
         };
         self.covers.insert(
             play.clone(),
@@ -715,6 +760,8 @@ fn finish_resolve<'a>(
     retired: &mut Retired,
     notifier: &mut Notifier,
     next_id: &mut u64,
+    opener: Opener,
+    settings: Option<&Settings>,
     frame_no: u64,
     wait_first: bool,
     wait_deadline: &mut Option<Instant>,
@@ -728,8 +775,13 @@ fn finish_resolve<'a>(
     cover.last_used = now;
     cover.want.add(size, now);
 
-    if let State::Opening { loader, retry } = &cover.state {
-        let retry = *retry;
+    if let State::Opening {
+        loader,
+        retry,
+        loaded_target,
+    } = &cover.state
+    {
+        let (retry, loaded_target) = (*retry, *loaded_target);
         let received = if wait_first {
             let deadline = *wait_deadline.get_or_insert_with(|| Instant::now() + COLD_OPEN_WAIT);
             let left = deadline.saturating_duration_since(Instant::now());
@@ -753,6 +805,7 @@ fn finish_resolve<'a>(
                 // first time on screen: restart its timeline and poll it
                 // right below, so the clock starts with this frame
                 src.shown();
+                cover.target = loaded_target;
                 // The shim keeps textures by id and frame generation, and a new source
                 // counts its generations (and its video memory buffers) from the start:
                 // after an earlier one it gets a new id. The id changes only here, with
@@ -804,12 +857,47 @@ fn finish_resolve<'a>(
         }
     }
 
+    let mut reopen_target = None;
     if let State::Ready(src) = &mut cover.state {
         let target = cover.want.target();
         if target != cover.target {
             cover.target = target;
             src.set_target(target.0, target.1);
+            if src.needs_reopen() {
+                reopen_target = Some(target);
+            }
         }
+    }
+    if let Some(target) = reopen_target
+        && let Some(seen) = stamp_of(&play.path)
+    {
+        // Reopen asynchronously at higher resolution while keeping the current CPU frame
+        // visible (zero render-thread disk I/O, zero black flash). If the file was deleted
+        // since opening (`stamp_of` is `None`), keep showing the existing lower-res frame.
+        cover.stamp = Some(seen);
+        cover.changed = None;
+        cover.look_at = now + LOOK_EVERY;
+        if !cover.current.as_ref().is_some_and(in_memory) {
+            cover.current = None;
+        }
+        let loader = Loader::spawn(
+            opener,
+            play.clone(),
+            settings.cloned().unwrap_or_default(),
+            target,
+        );
+        let old = std::mem::replace(
+            &mut cover.state,
+            State::Opening {
+                loader,
+                retry: false,
+                loaded_target: target,
+            },
+        );
+        retired.state(old);
+    }
+
+    if let State::Ready(src) = &mut cover.state {
         // a cover shown in several windows is polled once per frame
         if cover.polled_in != frame_no {
             cover.polled_in = frame_no;
@@ -2030,5 +2118,126 @@ mod tests {
         assert_eq!(opens("/missing-backoff"), 1);
         assert!(r.notifier().pop().is_some(), "missing file reported once");
         assert!(r.notifier().pop().is_none());
+    }
+
+    #[test]
+    fn still_cover_opens_at_display_size_shrinks_in_memory_and_reopens_on_grow() {
+        let dir = scratch("still-sized");
+        let file = dir.join("cover.png");
+        crate::media::still::write_png(&file, 64, 48, &[0, 200, 100, 255].repeat(64 * 48));
+        let p = play(file.to_str().unwrap());
+
+        let mut r = Registry::default();
+        r.set_settings(Settings::default(), None);
+        let t0 = Instant::now();
+
+        // Cold open at 30x20: first frame arrives already halved to 32x24
+        r.set_wait_first(true);
+        r.begin_frame();
+        let v1 = r.resolve(&p, (30, 20), t0).expect("cold still ready");
+        let id1 = v1.id;
+        let gen1 = v1.frame.generation;
+        assert_eq!(v1.frame.data.size(), (32, 24));
+        r.end_frame(t0);
+
+        // Shrink after Want forgets the larger stretch: halves in memory without reopening
+        let t1 = t0 + Want::STRETCH * 3;
+        r.begin_frame();
+        let v2 = r.resolve(&p, (10, 10), t1).expect("shrunk in memory");
+        assert_eq!(v2.id, id1, "in-memory shrink keeps cover id");
+        assert!(v2.frame.generation > gen1, "generation bumped on shrink");
+        assert_eq!(v2.frame.data.size(), (16, 12));
+        r.end_frame(t1);
+
+        // Grow to full size: keeps old 16x12 frame visible while async reopen runs
+        let t2 = t1 + Duration::from_millis(10);
+        r.begin_frame();
+        let v3 = r
+            .resolve(&p, (64, 48), t2)
+            .expect("old lower-res frame stays visible during reopen");
+        assert_eq!(v3.id, id1);
+        assert_eq!(v3.frame.data.size(), (16, 12));
+        r.end_frame(t2);
+
+        assert!(loaded(&r, &p), "async grow loader finished");
+        assert_eq!(
+            r.next_frame_in(id1, t2),
+            Some(Duration::ZERO),
+            "ready to repaint with sharper frame"
+        );
+        r.begin_frame();
+        let v4 = r.resolve(&p, (64, 48), t2).expect("sharper frame landed");
+        assert_ne!(v4.id, id1, "reopened source gets a fresh cover id");
+        assert_eq!(v4.frame.data.size(), (64, 48));
+        assert!(r.notifier().pop().is_none());
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn growing_a_still_cover_whose_file_was_deleted_keeps_existing_frame() {
+        let dir = scratch("still-deleted-grow");
+        let file = dir.join("cover.png");
+        crate::media::still::write_png(&file, 64, 48, &[255, 128, 0, 255].repeat(64 * 48));
+        let p = play(file.to_str().unwrap());
+
+        let mut r = Registry::default();
+        r.set_settings(Settings::default(), None);
+        let t0 = Instant::now();
+        r.set_wait_first(true);
+        r.begin_frame();
+        let v1 = r.resolve(&p, (10, 10), t0).expect("halved frame ready");
+        assert_eq!(v1.frame.data.size(), (16, 12));
+        let id1 = v1.id;
+        r.end_frame(t0);
+
+        // File disappears on disk, then window maximizes
+        std::fs::remove_file(&file).unwrap();
+        let t1 = t0 + Duration::from_millis(10);
+        r.begin_frame();
+        let v2 = r
+            .resolve(&p, (64, 48), t1)
+            .expect("existing frame stays up when file is gone");
+        assert_eq!(v2.id, id1);
+        assert_eq!(v2.frame.data.size(), (16, 12));
+        assert!(r.notifier().pop().is_none(), "no spurious missing error");
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn warm_sized_opens_at_hinted_size_and_upgrades_if_larger_window_resolves() {
+        let dir = scratch("warm-sized");
+        let file = dir.join("cover.png");
+        crate::media::still::write_png(&file, 64, 48, &[10, 20, 30, 255].repeat(64 * 48));
+        let p = play(file.to_str().unwrap());
+
+        let mut r = Registry::default();
+        r.set_settings(Settings::default(), None);
+        let t0 = Instant::now();
+        r.warm_sized(&p, (10, 10), t0);
+        assert!(loaded(&r, &p));
+
+        // First resolve at same small size immediately gets the prewarmed 16x12 frame
+        r.begin_frame();
+        let v1 = r.resolve(&p, (10, 10), t0).expect("prewarmed frame ready");
+        assert_eq!(v1.frame.data.size(), (16, 12));
+        let id1 = v1.id;
+
+        // Second larger window in the same frame triggers async upgrade without black flash
+        let v2 = r
+            .resolve(&p, (64, 48), t0)
+            .expect("existing frame shown while upgrading");
+        assert_eq!(v2.id, id1);
+        assert_eq!(v2.frame.data.size(), (16, 12));
+        r.end_frame(t0);
+
+        assert!(loaded(&r, &p));
+        r.begin_frame();
+        let v3 = r.resolve(&p, (64, 48), t0).expect("upgraded frame");
+        assert_ne!(v3.id, id1);
+        assert_eq!(v3.frame.data.size(), (64, 48));
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

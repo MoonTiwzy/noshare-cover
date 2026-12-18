@@ -1,5 +1,6 @@
 use std::io::{Read, Seek};
 
+#[cfg(feature = "json")]
 use serde::Serialize;
 
 use crate::mp4box::hdlr::HdlrBox;
@@ -9,21 +10,22 @@ use crate::mp4box::{
     ReadBytesExt, Result, SeekFrom, HEADER_EXT_SIZE, HEADER_SIZE,
 };
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(tag = "hdlr")]
-#[serde(rename_all = "lowercase")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "json", derive(Serialize))]
+#[cfg_attr(feature = "json", serde(tag = "hdlr"))]
+#[cfg_attr(feature = "json", serde(rename_all = "lowercase"))]
 pub enum MetaBox {
     Mdir {
-        #[serde(skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "json", serde(skip_serializing_if = "Option::is_none"))]
         ilst: Option<IlstBox>,
     },
 
-    #[serde(skip)]
+    #[cfg_attr(feature = "json", serde(skip))]
     Unknown {
-        #[serde(skip)]
+        #[cfg_attr(feature = "json", serde(skip))]
         hdlr: HdlrBox,
 
-        #[serde(skip)]
+        #[cfg_attr(feature = "json", serde(skip))]
         data: Vec<(BoxType, Vec<u8>)>,
     },
 }
@@ -65,6 +67,7 @@ impl Mp4Box for MetaBox {
         self.get_size()
     }
 
+    #[cfg(feature = "json")]
     fn to_json(&self) -> Result<String> {
         Ok(serde_json::to_string(&self).expect("Failed to convert to JSON"))
     }

@@ -51,14 +51,16 @@ version = "1.1.0"
 
 [dependencies.num-rational]
 version = "0.4.0"
-features = ["serde"]
+default-features = false
 
 [dependencies.serde]
 version = "1.0"
 features = ["derive"]
+optional = true
 
 [dependencies.serde_json]
 version = "1.0"
+optional = true
 
 [dependencies.thiserror]
 version = "^1.0"
@@ -67,6 +69,7 @@ version = "^1.0"
 
 [features]
 default = []
+json = ["dep:serde", "dep:serde_json", "num-rational/serde"]
 
 [lints.clippy]
 as_ptr_cast_mut = "warn"

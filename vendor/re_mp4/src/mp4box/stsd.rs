@@ -1,4 +1,5 @@
 use byteorder::{BigEndian, ReadBytesExt};
+#[cfg(feature = "json")]
 use serde::Serialize;
 use std::io::{Read, Seek};
 
@@ -9,7 +10,8 @@ use crate::mp4box::{
 };
 
 /// Codec dependent contents of the stsd box.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "json", derive(Serialize))]
 pub enum StsdBoxContent {
     /// AV1 video codec
     Av01(Av01Box),
@@ -171,7 +173,8 @@ fn hevc_codec_details(hvcc: &crate::hevc::HevcDecoderConfigurationRecord) -> Str
 }
 
 /// Information about the video codec.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "json", derive(Serialize))]
 pub struct StsdBox {
     pub version: u8,
     pub flags: u32,
@@ -225,6 +228,7 @@ impl Mp4Box for StsdBox {
         self.get_size()
     }
 
+    #[cfg(feature = "json")]
     fn to_json(&self) -> Result<String> {
         Ok(serde_json::to_string(&self).expect("Failed to convert to JSON"))
     }

@@ -1,23 +1,27 @@
 use byteorder::{BigEndian, ReadBytesExt};
+#[cfg(feature = "json")]
 use serde::Serialize;
 use std::io::{Read, Seek};
 
+#[cfg(feature = "json")]
+use crate::mp4box::value_u32;
 use crate::mp4box::{
-    box_start, skip_bytes, skip_bytes_to, value_u32, BoxHeader, BoxType, Error, FixedPointU16,
+    box_start, skip_bytes, skip_bytes_to, BoxHeader, BoxType, Error, FixedPointU16,
     Mp4Box, RawBox, ReadBox, Result, HEADER_SIZE,
 };
 
 /// HEVC/H.265 box found for both `avc1` and `hvc1`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "json", derive(Serialize))]
 pub struct HevcBox {
     pub data_reference_index: u16,
     pub width: u16,
     pub height: u16,
 
-    #[serde(with = "value_u32")]
+    #[cfg_attr(feature = "json", serde(with = "value_u32"))]
     pub horizresolution: FixedPointU16,
 
-    #[serde(with = "value_u32")]
+    #[cfg_attr(feature = "json", serde(with = "value_u32"))]
     pub vertresolution: FixedPointU16,
     pub frame_count: u16,
     pub depth: u16, // This is usually 24, even for HDR with bit_depth=10
@@ -58,6 +62,7 @@ impl Mp4Box for HevcBox {
         self.get_size()
     }
 
+    #[cfg(feature = "json")]
     fn to_json(&self) -> Result<String> {
         Ok(serde_json::to_string(&self).expect("Failed to convert to JSON"))
     }
@@ -124,7 +129,8 @@ impl<R: Read + Seek> ReadBox<&mut R> for HevcBox {
 // Hvcc box but in fact it is shared by 'hvc1' and 'hev1'.
 // Going with what ffmpeg does here and be more explicit.
 // https://ffmpeg.org/doxygen/6.0/structHEVCDecoderConfigurationRecord.html
-#[derive(Default, Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Default, Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "json", derive(Serialize))]
 pub struct HevcDecoderConfigurationRecord {
     pub configuration_version: u8,
     pub general_profile_space: u8,
@@ -170,6 +176,7 @@ impl Mp4Box for HevcDecoderConfigurationRecord {
                 .sum::<u64>()
     }
 
+    #[cfg(feature = "json")]
     fn to_json(&self) -> Result<String> {
         Ok(serde_json::to_string(&self).expect("Failed to convert to JSON"))
     }
@@ -197,13 +204,15 @@ impl Mp4Box for HevcDecoderConfigurationRecord {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "json", derive(Serialize))]
 pub struct HvcCArrayNalu {
     pub size: u16,
     pub data: Vec<u8>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "json", derive(Serialize))]
 pub struct HvcCArray {
     pub completeness: bool,
     pub nal_unit_type: u8,

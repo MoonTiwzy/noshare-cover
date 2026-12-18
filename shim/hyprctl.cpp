@@ -3,6 +3,23 @@
 
 #include "shim.hpp"
 
+#include <functional>
+#include <memory>
+#include <utility>
+#include <variant>
+
+#include "desktop/state/FocusState.hpp"
+#include "desktop/state/WindowState.hpp"
+
+// The hyprctl socket keeps its commands private, and a command can't be registered over
+// an existing one. What the header includes comes first, so that `private public` only
+// affects its own classes.
+#include "helpers/defer/Promise.hpp"
+#include "helpers/memory/Memory.hpp"
+#define private public
+#include "ipc/s1/S1.hpp"
+#undef private
+
 namespace nsc {
 
     namespace {

@@ -374,8 +374,8 @@ mod avx2 {
         unsafe { _mm256_storeu_si256(dst.as_mut_ptr().cast(), px) };
     }
 
-    /// One row of `halve` for a single-channel plane, 32 output pixels at a time. Returns
-    /// how many it wrote; the rest of the row is the caller's.
+    /// One row of `halve` for a single-channel plane, 32 output bytes at a time. Returns
+    /// how many bytes it wrote; the rest of the row is the caller's.
     #[target_feature(enable = "avx2")]
     pub(super) fn halve_row(top: &[u8], bottom: &[u8], out: &mut [u8]) -> usize {
         let ones = _mm256_set1_epi8(1);
@@ -406,6 +406,90 @@ mod avx2 {
             // the pack works on each 128-bit half: put the four quarters back in order
             let px = _mm256_packus_epi16(avg(t0, b0), avg(t1, b1));
             store(o, _mm256_permute4x64_epi64(px, 0b11_01_10_00));
+        }
+        done
+    }
+
+    /// One row of `halve` for an interleaved multi-channel plane: `shuf` brings horizontally
+    /// adjacent samples of the same channel next to each other before `pmaddubsw`.
+    #[target_feature(enable = "avx2")]
+    fn halve_row_shuffled(top: &[u8], bottom: &[u8], out: &mut [u8], shuf: __m256i) -> usize {
+        let ones = _mm256_set1_epi8(1);
+        let two = _mm256_set1_epi16(2);
+        let avg = |t: __m256i, b: __m256i| {
+            let t = _mm256_shuffle_epi8(t, shuf);
+            let b = _mm256_shuffle_epi8(b, shuf);
+            let sum =
+                _mm256_add_epi16(_mm256_maddubs_epi16(t, ones), _mm256_maddubs_epi16(b, ones));
+            _mm256_srli_epi16(_mm256_add_epi16(sum, two), 2)
+        };
+        let rows = top
+            .as_chunks::<64>()
+            .0
+            .iter()
+            .zip(bottom.as_chunks::<64>().0);
+        let blocks = out.as_chunks_mut::<32>().0;
+        let done = blocks.len().min(top.len() / 64).min(bottom.len() / 64) * 32;
+        for (o, (t, b)) in blocks.iter_mut().zip(rows) {
+            // SAFETY: unaligned loads of 32 bytes from each half of 64 bytes.
+            let (t0, t1, b0, b1) = unsafe {
+                (
+                    _mm256_loadu_si256(t.as_ptr().cast()),
+                    _mm256_loadu_si256(t.as_ptr().add(32).cast()),
+                    _mm256_loadu_si256(b.as_ptr().cast()),
+                    _mm256_loadu_si256(b.as_ptr().add(32).cast()),
+                )
+            };
+            let px = _mm256_packus_epi16(avg(t0, b0), avg(t1, b1));
+            store(o, _mm256_permute4x64_epi64(px, 0b11_01_10_00));
+        }
+        done
+    }
+
+    /// One row of `halve` for interleaved 2-channel UV (NV12), 16 UV pairs (32 bytes) at a time.
+    #[target_feature(enable = "avx2")]
+    pub(super) fn halve_row_uv(top: &[u8], bottom: &[u8], out: &mut [u8]) -> usize {
+        // [U0, V0, U1, V1] -> [U0, U1, V0, V1] in each 4-byte group
+        let shuf = _mm256_setr_epi8(
+            0, 2, 1, 3, 4, 6, 5, 7, 8, 10, 9, 11, 12, 14, 13, 15, 0, 2, 1, 3, 4, 6, 5, 7, 8, 10, 9,
+            11, 12, 14, 13, 15,
+        );
+        halve_row_shuffled(top, bottom, out, shuf)
+    }
+
+    /// One row of `halve` for interleaved 4-channel BGRA, 8 pixels (32 bytes) at a time.
+    #[target_feature(enable = "avx2")]
+    pub(super) fn halve_row_bgra(top: &[u8], bottom: &[u8], out: &mut [u8]) -> usize {
+        // [B0, G0, R0, A0, B1, G1, R1, A1] -> [B0, B1, G0, G1, R0, R1, A0, A1]
+        let shuf = _mm256_setr_epi8(
+            0, 4, 1, 5, 2, 6, 3, 7, 8, 12, 9, 13, 10, 14, 11, 15, 0, 4, 1, 5, 2, 6, 3, 7, 8, 12, 9,
+            13, 10, 14, 11, 15,
+        );
+        halve_row_shuffled(top, bottom, out, shuf)
+    }
+
+    /// One row of 16-bit -> 8-bit reduction (`(u16 >> shift).min(255)`), 32 samples at a time.
+    /// Requires `1 <= shift < 16` so every shifted lane is in `0..=32767` (non-negative `i16`),
+    /// making `_mm256_packus_epi16` bit-exact with unsigned clamping to 255.
+    #[target_feature(enable = "avx2")]
+    pub(super) fn reduce_row(row: &[u8], out: &mut [u8], shift: u32) -> usize {
+        debug_assert!((1..16).contains(&shift));
+        let count = _mm_cvtsi32_si128(shift as i32);
+        let src_blocks = row.as_chunks::<64>().0;
+        let dst_blocks = out.as_chunks_mut::<32>().0;
+        let done = dst_blocks.len().min(src_blocks.len()) * 32;
+        for (o, s) in dst_blocks.iter_mut().zip(src_blocks) {
+            // SAFETY: unaligned loads of 32 bytes from each half of 64 bytes.
+            let (v0, v1) = unsafe {
+                (
+                    _mm256_loadu_si256(s.as_ptr().cast()),
+                    _mm256_loadu_si256(s.as_ptr().add(32).cast()),
+                )
+            };
+            let s0 = _mm256_srl_epi16(v0, count);
+            let s1 = _mm256_srl_epi16(v1, count);
+            let packed = _mm256_packus_epi16(s0, s1);
+            store(o, _mm256_permute4x64_epi64(packed, 0b11_01_10_00));
         }
         done
     }
@@ -512,14 +596,31 @@ fn convert8(img: &Image8<'_>, c: &Coefs, out: &mut [u8], simd: bool) {
 }
 
 /// `rows` rows of `n` 16-bit samples -> 8 bit, rows packed.
-fn reduce(src: &Plane<'_>, n: usize, rows: usize, shift: u32, dst: &mut Vec<u8>) {
+fn reduce(src: &Plane<'_>, n: usize, rows: usize, shift: u32, dst: &mut Vec<u8>, simd: bool) {
     dst.resize(n * rows, 0);
     if n == 0 {
         return;
     }
+    let use_simd = simd && (1..16).contains(&shift);
     for (r, out) in dst.chunks_exact_mut(n).enumerate() {
         let row = &src.data[r * src.stride..][..n * 2];
-        for (o, s) in out.iter_mut().zip(row.as_chunks::<2>().0) {
+        #[cfg(target_arch = "x86_64")]
+        let done = if use_simd {
+            // SAFETY: `simd` is only set after AVX2 was detected (has_simd),
+            // and `use_simd` ensures `1 <= shift < 16`.
+            unsafe { avx2::reduce_row(row, out, shift) }
+        } else {
+            0
+        };
+        #[cfg(not(target_arch = "x86_64"))]
+        let done = {
+            let _ = use_simd;
+            0
+        };
+        for (o, s) in out[done..]
+            .iter_mut()
+            .zip(row[done * 2..].as_chunks::<2>().0)
+        {
             *o = (u16::from_le_bytes(*s) >> shift).min(255) as u8;
         }
     }
@@ -530,45 +631,182 @@ fn avg4(a: u8, b: u8, c: u8, d: u8) -> u8 {
     ((u16::from(a) + u16::from(b) + u16::from(c) + u16::from(d) + 2) >> 2) as u8
 }
 
-/// Half the size: every output pixel is the average of 2x2. `ch`: interleaved channels
-/// per pixel (1, or 2 for a UV plane). An odd last column or row is dropped.
-fn halve(src: &[u8], stride: usize, w: usize, h: usize, ch: usize, dst: &mut Vec<u8>, simd: bool) {
+/// Half the size into a pre-sized output slice of `(w / 2) * (h / 2) * ch` bytes.
+/// `ch`: interleaved channels per pixel (1, 2 for UV, or 4 for BGRA).
+fn halve_into(
+    src: &[u8],
+    stride: usize,
+    w: usize,
+    h: usize,
+    ch: usize,
+    dst: &mut [u8],
+    simd: bool,
+) {
     let (ow, oh) = (w / 2, h / 2);
-    dst.resize(ow * oh * ch, 0);
     if ow == 0 || oh == 0 {
         return;
     }
+    debug_assert_eq!(dst.len(), ow * oh * ch);
     for (r, out) in dst.chunks_exact_mut(ow * ch).enumerate() {
         let top = &src[2 * r * stride..][..ow * 2 * ch];
         let bottom = &src[(2 * r + 1) * stride..][..ow * 2 * ch];
-        if ch == 1 {
-            #[cfg(target_arch = "x86_64")]
-            let done = if simd {
-                // SAFETY: `simd` is only set after AVX2 was detected (has_simd).
-                unsafe { avx2::halve_row(top, bottom, out) }
-            } else {
-                0
-            };
-            #[cfg(not(target_arch = "x86_64"))]
-            let done = {
-                let _ = simd;
-                0
-            };
-            let pairs = top[done * 2..]
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .zip(bottom[done * 2..].as_chunks::<2>().0);
-            for (o, (t, b)) in out[done..].iter_mut().zip(pairs) {
-                *o = avg4(t[0], t[1], b[0], b[1]);
+        match ch {
+            1 => {
+                #[cfg(target_arch = "x86_64")]
+                let done = if simd {
+                    // SAFETY: `simd` is only set after AVX2 was detected (has_simd).
+                    unsafe { avx2::halve_row(top, bottom, out) }
+                } else {
+                    0
+                };
+                #[cfg(not(target_arch = "x86_64"))]
+                let done = {
+                    let _ = simd;
+                    0
+                };
+                let pairs = top[done * 2..]
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .zip(bottom[done * 2..].as_chunks::<2>().0);
+                for (o, (t, b)) in out[done..].iter_mut().zip(pairs) {
+                    *o = avg4(t[0], t[1], b[0], b[1]);
+                }
             }
-        } else {
-            let quads = top.as_chunks::<4>().0.iter().zip(bottom.as_chunks::<4>().0);
-            for (o, (t, b)) in out.as_chunks_mut::<2>().0.iter_mut().zip(quads) {
-                *o = [avg4(t[0], t[2], b[0], b[2]), avg4(t[1], t[3], b[1], b[3])];
+            2 => {
+                #[cfg(target_arch = "x86_64")]
+                let done = if simd {
+                    // SAFETY: `simd` is only set after AVX2 was detected (has_simd).
+                    unsafe { avx2::halve_row_uv(top, bottom, out) }
+                } else {
+                    0
+                };
+                #[cfg(not(target_arch = "x86_64"))]
+                let done = {
+                    let _ = simd;
+                    0
+                };
+                let quads = top[done * 2..]
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(bottom[done * 2..].as_chunks::<4>().0);
+                for (o, (t, b)) in out[done..].as_chunks_mut::<2>().0.iter_mut().zip(quads) {
+                    *o = [avg4(t[0], t[2], b[0], b[2]), avg4(t[1], t[3], b[1], b[3])];
+                }
             }
+            4 => {
+                #[cfg(target_arch = "x86_64")]
+                let done = if simd {
+                    // SAFETY: `simd` is only set after AVX2 was detected (has_simd).
+                    unsafe { avx2::halve_row_bgra(top, bottom, out) }
+                } else {
+                    0
+                };
+                #[cfg(not(target_arch = "x86_64"))]
+                let done = {
+                    let _ = simd;
+                    0
+                };
+                let pairs = top[done * 2..]
+                    .as_chunks::<8>()
+                    .0
+                    .iter()
+                    .zip(bottom[done * 2..].as_chunks::<8>().0);
+                for (o, (t, b)) in out[done..].as_chunks_mut::<4>().0.iter_mut().zip(pairs) {
+                    *o = [
+                        avg4(t[0], t[4], b[0], b[4]),
+                        avg4(t[1], t[5], b[1], b[5]),
+                        avg4(t[2], t[6], b[2], b[6]),
+                        avg4(t[3], t[7], b[3], b[7]),
+                    ];
+                }
+            }
+            _ => unreachable!("unsupported channel count {ch}"),
         }
     }
+}
+
+/// Half the size: every output pixel is the average of 2x2. `ch`: interleaved channels
+/// per pixel (1, 2 for UV, or 4 for BGRA). An odd last column or row is dropped.
+fn halve(src: &[u8], stride: usize, w: usize, h: usize, ch: usize, dst: &mut Vec<u8>, simd: bool) {
+    let (ow, oh) = (w / 2, h / 2);
+    dst.resize(ow * oh * ch, 0);
+    halve_into(src, stride, w, h, ch, dst, simd);
+}
+
+/// How many 2x2 halvings keep an image of `(w, h)` covering `target` without upscaling.
+/// Returns 0 when either target side is 0 ("at its own size").
+pub(crate) fn halvings_for(w: usize, h: usize, target: (u32, u32)) -> u32 {
+    if target.0 == 0 || target.1 == 0 {
+        return 0;
+    }
+    let (tw, th) = (target.0 as usize, target.1 as usize);
+    let mut n = 0;
+    while n < MAX_HALVINGS && (w >> (n + 1)) >= tw && (h >> (n + 1)) >= th {
+        n += 1;
+    }
+    n
+}
+
+fn halve_bgra_into_with(
+    src: &[u8],
+    w: u32,
+    h: u32,
+    n: u32,
+    scratch: &mut [Vec<u8>; 2],
+    dst: &mut [u8],
+    simd: bool,
+) {
+    debug_assert!(n >= 1);
+    let (mut cw, mut ch) = (w as usize, h as usize);
+    if n == 1 {
+        halve_into(src, cw * 4, cw, ch, 4, dst, simd);
+        return;
+    }
+    let [a, b] = scratch;
+    halve(src, cw * 4, cw, ch, 4, a, simd);
+    let mut cur = 0;
+    for _ in 1..n - 1 {
+        (cw, ch) = (cw / 2, ch / 2);
+        if cur == 0 {
+            halve(a, cw * 4, cw, ch, 4, b, simd);
+        } else {
+            halve(b, cw * 4, cw, ch, 4, a, simd);
+        }
+        cur ^= 1;
+    }
+    (cw, ch) = (cw / 2, ch / 2);
+    let last = if cur == 0 { a.as_slice() } else { b.as_slice() };
+    halve_into(last, cw * 4, cw, ch, 4, dst, simd);
+}
+
+/// Halves packed premultiplied BGRA `n >= 1` times directly into `dst`
+/// (`(w >> n) * (h >> n) * 4` bytes), reusing `scratch` only when `n >= 2`.
+pub(crate) fn halve_bgra_into(
+    src: &[u8],
+    w: u32,
+    h: u32,
+    n: u32,
+    scratch: &mut [Vec<u8>; 2],
+    dst: &mut [u8],
+) {
+    halve_bgra_into_with(src, w, h, n, scratch, dst, has_simd());
+}
+
+/// Halves packed premultiplied BGRA `n` times into a newly allocated `Arc<[u8]>`.
+pub(crate) fn halve_bgra_n(src: &[u8], w: u32, h: u32, n: u32) -> (u32, u32, Arc<[u8]>) {
+    if n == 0 {
+        return (w, h, src.into());
+    }
+    let (ow, oh) = (w >> n, h >> n);
+    let len = ow as usize * oh as usize * 4;
+    let mut out: Arc<[u8]> = std::iter::repeat_n(0u8, len).collect();
+    let mut scratch: [Vec<u8>; 2] = Default::default();
+    if let Some(dst) = Arc::get_mut(&mut out) {
+        halve_bgra_into(src, w, h, n, &mut scratch, dst);
+    }
+    (ow, oh, out)
 }
 
 /// `src` halved `n >= 1` times, back and forth between the two buffers. Returns the one
@@ -657,15 +895,7 @@ impl Converter {
     }
 
     fn halvings(&self, w: usize, h: usize) -> u32 {
-        let Some((tw, th)) = self.target else {
-            return 0;
-        };
-        let (tw, th) = (tw as usize, th as usize);
-        let mut n = 0;
-        while n < MAX_HALVINGS && (w >> (n + 1)) >= tw && (h >> (n + 1)) >= th {
-            n += 1;
-        }
-        n
+        self.target.map_or(0, |t| halvings_for(w, h, t))
     }
 
     /// Conversion. `None` means invalid plane sizes.
@@ -703,10 +933,9 @@ impl Converter {
             ChromaPlanes::None => return None,
         };
         let mut y = img.y;
-        let n = if img.chroma == Chroma::Sub420 {
-            self.halvings(w, h)
-        } else {
-            0
+        let n = match img.chroma {
+            Chroma::Sub420 | Chroma::Full | Chroma::Mono => self.halvings(w, h),
+            Chroma::Sub422 => 0,
         };
         let Self {
             pool,
@@ -720,15 +949,15 @@ impl Converter {
         // samples above 8 bit: only their top 8 bits are used
         if bpp == 2 {
             let [dy, du, dv] = deep;
-            reduce(&y, w, h, down, dy);
+            reduce(&y, w, h, down, dy, simd);
             y = Plane {
                 data: dy,
                 stride: w,
             };
             uv = match uv {
                 ChromaPlanes::Planar { u, v } => {
-                    reduce(&u, cw, ch, down, du);
-                    reduce(&v, cw, ch, down, dv);
+                    reduce(&u, cw, ch, down, du, simd);
+                    reduce(&v, cw, ch, down, dv, simd);
                     ChromaPlanes::Planar {
                         u: Plane {
                             data: du,
@@ -741,7 +970,7 @@ impl Converter {
                     }
                 }
                 ChromaPlanes::Interleaved(p) => {
-                    reduce(&p, cw * 2, ch, down, du);
+                    reduce(&p, cw * 2, ch, down, du, simd);
                     ChromaPlanes::Interleaved(Plane {
                         data: du,
                         stride: cw * 2,
@@ -752,7 +981,7 @@ impl Converter {
         }
 
         // Shown smaller than it is: halve the luma n times. 4:2:0 chroma is half the size
-        // already, so it needs one halving less and then has a sample for every pixel.
+        // already, so it needs one halving less; 4:4:4 chroma is full size and needs all n.
         let (mut ow, mut oh, mut sub) = (w, h, (sx == 1, sy == 1));
         if n > 0 {
             let i = halve_n(&y, (w, h), 1, n, half_y, simd);
@@ -761,12 +990,17 @@ impl Converter {
                 data: &half_y[i],
                 stride: ow,
             };
-            if n > 1 {
-                let cs = cw >> (n - 1);
+            let uv_n = if img.chroma == Chroma::Sub420 {
+                n - 1
+            } else {
+                n
+            };
+            if uv_n > 0 {
+                let cs = cw >> uv_n;
                 uv = match uv {
                     ChromaPlanes::Planar { u, v } => {
-                        let iu = halve_n(&u, (cw, ch), 1, n - 1, half_u, simd);
-                        let iv = halve_n(&v, (cw, ch), 1, n - 1, half_v, simd);
+                        let iu = halve_n(&u, (cw, ch), 1, uv_n, half_u, simd);
+                        let iv = halve_n(&v, (cw, ch), 1, uv_n, half_v, simd);
                         ChromaPlanes::Planar {
                             u: Plane {
                                 data: &half_u[iu],
@@ -779,7 +1013,7 @@ impl Converter {
                         }
                     }
                     ChromaPlanes::Interleaved(p) => {
-                        let i = halve_n(&p, (cw, ch), 2, n - 1, half_u, simd);
+                        let i = halve_n(&p, (cw, ch), 2, uv_n, half_u, simd);
                         ChromaPlanes::Interleaved(Plane {
                             data: &half_u[i],
                             stride: cs * 2,
@@ -1384,5 +1618,169 @@ mod tests {
         drop((b, c));
         conv.idle();
         assert!(conv.pool.bufs.is_empty(), "idle gives the buffers back");
+    }
+
+    #[test]
+    fn halve_uv_and_bgra_are_bit_exact_with_simd() {
+        if !has_simd() {
+            return;
+        }
+        // Widths cover sub-block, exact-block (32B out = 16 UV pairs / 8 BGRA px), and tails,
+        // plus non-packed strides and odd dimensions.
+        for (w, h) in [
+            (2, 2),
+            (3, 3),
+            (15, 5),
+            (16, 4),
+            (17, 5),
+            (31, 4),
+            (32, 4),
+            (33, 7),
+            (64, 4),
+            (65, 5),
+            (131, 11),
+        ] {
+            for ch in [1usize, 2, 4] {
+                let stride = w * ch + 7;
+                let src = noise(stride * h, (w * 97 + h * 13 + ch) as u32);
+                let (mut scalar, mut simd) = (Vec::new(), Vec::new());
+                halve(&src, stride, w, h, ch, &mut scalar, false);
+                halve(&src, stride, w, h, ch, &mut simd, true);
+                assert_eq!(scalar, simd, "ch={ch} {w}x{h} stride={stride}");
+            }
+        }
+        // Regression guard against biased vpavgb: avg4(1, 0, 0, 0) must be 0, not 1.
+        let mut src = vec![0u8; 64 * 2 * 4];
+        for i in (0..64 * 4).step_by(8) {
+            src[i] = 1;
+        }
+        let (mut scalar, mut simd) = (Vec::new(), Vec::new());
+        halve(&src, 64 * 4, 64, 2, 4, &mut scalar, false);
+        halve(&src, 64 * 4, 64, 2, 4, &mut simd, true);
+        assert!(scalar.iter().all(|&b| b == 0));
+        assert_eq!(scalar, simd);
+    }
+
+    #[test]
+    fn halve_bgra_multi_step_preserves_premul_and_matches_scalar() {
+        for (w, h) in [(64u32, 48u32), (131, 71), (33, 19)] {
+            let mut src = noise(w as usize * h as usize * 4, w * 31 + h);
+            // Make every pixel valid premultiplied BGRA (B, G, R <= A).
+            for px in src.as_chunks_mut::<4>().0 {
+                let a = px[3];
+                px[0] = px[0].min(a);
+                px[1] = px[1].min(a);
+                px[2] = px[2].min(a);
+            }
+            for n in 1..=3 {
+                let (ow, oh) = (w >> n, h >> n);
+                let len = ow as usize * oh as usize * 4;
+                let (mut out_scalar, mut out_simd) = (vec![0u8; len], vec![0u8; len]);
+                let (mut s0, mut s1) = ([Vec::new(), Vec::new()], [Vec::new(), Vec::new()]);
+                halve_bgra_into_with(&src, w, h, n, &mut s0, &mut out_scalar, false);
+                halve_bgra_into_with(&src, w, h, n, &mut s1, &mut out_simd, has_simd());
+                assert_eq!(out_scalar, out_simd, "{w}x{h} n={n}");
+                for px in out_simd.as_chunks::<4>().0 {
+                    assert!(
+                        px[0] <= px[3] && px[1] <= px[3] && px[2] <= px[3],
+                        "premul invariant broken: {px:?}"
+                    );
+                }
+                let (nw, nh, arc) = halve_bgra_n(&src, w, h, n);
+                assert_eq!((nw, nh), (ow, oh));
+                assert_eq!(&*arc, &out_simd[..]);
+            }
+        }
+    }
+
+    #[test]
+    fn reduce_is_bit_exact_with_simd_across_shifts_and_extremes() {
+        if !has_simd() {
+            return;
+        }
+        let extremes: [u16; 12] = [
+            0, 1, 254, 255, 256, 511, 1023, 1024, 32767, 32768, 65534, 65535,
+        ];
+        for shift in 0..=8 {
+            for n in [0usize, 1, 31, 32, 33, 63, 64, 65, 131] {
+                let rows = 3;
+                let stride = n * 2 + 5;
+                let mut data = noise(stride * rows, (n * 19 + shift as usize) as u32);
+                // Seed row 0 with boundary u16 values (including bit-15 set >= 32768).
+                for (i, &val) in extremes.iter().enumerate().take(n) {
+                    let bytes = val.to_le_bytes();
+                    data[i * 2] = bytes[0];
+                    data[i * 2 + 1] = bytes[1];
+                }
+                let plane = Plane {
+                    data: &data,
+                    stride,
+                };
+                let (mut scalar, mut simd) = (Vec::new(), Vec::new());
+                reduce(&plane, n, rows, shift, &mut scalar, false);
+                reduce(&plane, n, rows, shift, &mut simd, true);
+                assert_eq!(scalar, simd, "shift={shift} n={n}");
+            }
+        }
+    }
+
+    #[test]
+    fn full_444_and_mono_frames_are_halved_bit_exactly() {
+        for (w, h) in [(64usize, 48usize), (131, 71)] {
+            for (chroma, interleaved, matrix) in [
+                (Chroma::Full, false, Matrix::Bt709),
+                (Chroma::Full, true, Matrix::Bt709),
+                (Chroma::Full, false, Matrix::Identity),
+                (Chroma::Mono, false, Matrix::Bt709),
+            ] {
+                let yp = noise(w * h, (w * 7) as u32);
+                let up = noise(w * h, (w * 11) as u32);
+                let vp = noise(w * h, (w * 13) as u32);
+                let uvp = noise(w * h * 2, (w * 17) as u32);
+                let uv = match (chroma, interleaved) {
+                    (Chroma::Mono, _) => ChromaPlanes::None,
+                    (_, true) => ChromaPlanes::Interleaved(Plane {
+                        data: &uvp,
+                        stride: w * 2,
+                    }),
+                    (_, false) => ChromaPlanes::Planar {
+                        u: Plane {
+                            data: &up,
+                            stride: w,
+                        },
+                        v: Plane {
+                            data: &vp,
+                            stride: w,
+                        },
+                    },
+                };
+                let img = YuvImage {
+                    width: w as u32,
+                    height: h as u32,
+                    bit_depth: 8,
+                    chroma,
+                    matrix,
+                    full_range: false,
+                    y: Plane {
+                        data: &yp,
+                        stride: w,
+                    },
+                    uv,
+                };
+                for target in [(w as u32 / 3, h as u32 / 3), (w as u32 / 5, h as u32 / 5)] {
+                    let (mut a, mut b) = (Converter::default(), Converter::default());
+                    a.set_target(target.0, target.1);
+                    b.set_target(target.0, target.1);
+                    let fa = a.convert_with(&img, false).unwrap();
+                    let fb = b.convert_with(&img, has_simd()).unwrap();
+                    assert!(fa.width < w as u32 && fa.height < h as u32);
+                    assert_eq!((fa.width, fa.height), (fb.width, fb.height));
+                    assert_eq!(
+                        &*fa.pixels, &*fb.pixels,
+                        "{w}x{h} {chroma:?} interleaved={interleaved} {matrix:?} target={target:?}"
+                    );
+                }
+            }
+        }
     }
 }

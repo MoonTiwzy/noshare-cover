@@ -1,5 +1,6 @@
 use std::io::{Read, Seek};
 
+#[cfg(feature = "json")]
 use serde::Serialize;
 
 use crate::mp4box::meta::MetaBox;
@@ -8,9 +9,10 @@ use crate::mp4box::{
     HEADER_SIZE,
 };
 
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "json", derive(Serialize))]
 pub struct UdtaBox {
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "json", serde(skip_serializing_if = "Option::is_none"))]
     pub meta: Option<MetaBox>,
 }
 
@@ -37,6 +39,7 @@ impl Mp4Box for UdtaBox {
         self.get_size()
     }
 
+    #[cfg(feature = "json")]
     fn to_json(&self) -> Result<String> {
         Ok(serde_json::to_string(&self).expect("Failed to convert to JSON"))
     }

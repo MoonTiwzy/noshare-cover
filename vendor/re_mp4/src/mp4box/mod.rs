@@ -56,6 +56,7 @@
 //! ```
 
 use byteorder::{BigEndian, ReadBytesExt};
+#[cfg(feature = "json")]
 use serde::Serialize;
 use std::convert::TryInto;
 use std::io::{Read, Seek, SeekFrom};
@@ -256,6 +257,7 @@ boxtype! {
 pub trait Mp4Box: Sized {
     fn box_type(&self) -> BoxType;
     fn box_size(&self) -> u64;
+    #[cfg(feature = "json")]
     fn to_json(&self) -> Result<String>;
     fn summary(&self) -> Result<String>;
 }
@@ -358,7 +360,8 @@ pub fn skip_box<S: Seek>(seeker: &mut S, size: u64) -> Result<()> {
     Ok(())
 }
 
-#[derive(Default, Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Default, Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "json", derive(Serialize))]
 pub struct RawBox<T> {
     pub contents: T,
     pub raw: Vec<u8>,
@@ -393,6 +396,7 @@ impl<T> std::ops::DerefMut for RawBox<T> {
     }
 }
 
+#[cfg(feature = "json")]
 mod value_u32 {
     use crate::types::FixedPointU16;
     use serde::{self, Serializer};
@@ -405,6 +409,7 @@ mod value_u32 {
     }
 }
 
+#[cfg(feature = "json")]
 mod value_i16 {
     use crate::types::FixedPointI8;
     use serde::{self, Serializer};
@@ -417,6 +422,7 @@ mod value_i16 {
     }
 }
 
+#[cfg(feature = "json")]
 mod value_u8 {
     use crate::types::FixedPointU8;
     use serde::{self, Serializer};

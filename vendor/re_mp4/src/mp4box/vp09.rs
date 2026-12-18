@@ -4,10 +4,12 @@ use crate::mp4box::{
     Read, ReadBox, ReadBytesExt, Result, Seek,
 };
 use crate::Mp4Box;
+#[cfg(feature = "json")]
 use serde::Serialize;
 
 /// Note: `Vp08Box` is identical to `Vp09Box`
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "json", derive(Serialize))]
 pub struct Vp09Box {
     pub version: u8,
     pub flags: u32,
@@ -35,6 +37,7 @@ impl Mp4Box for Vp09Box {
         0x6A
     }
 
+    #[cfg(feature = "json")]
     fn to_json(&self) -> Result<String> {
         Ok(serde_json::to_string(&self).expect("Failed to convert to JSON"))
     }

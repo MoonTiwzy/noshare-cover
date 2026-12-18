@@ -16,115 +16,34 @@
 
 #include "../include/noshare_cover.h"
 
-#include <drm_fourcc.h>
-
 #include <algorithm>
-#include <any>
-#include <array>
-#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
-#include <cerrno>
-#include <cstdlib>
-#include <cstring>
-#include <deque>
-#include <expected>
-#include <filesystem>
-#include <format>
-#include <functional>
-#include <list>
-#include <map>
-#include <memory>
-#include <mutex>
-#include <numeric>
 #include <optional>
-#include <ranges>
-#include <set>
-#include <span>
-#include <stdexcept>
-#include <sstream>
 #include <string>
 #include <string_view>
-#include <thread>
-#include <tuple>
-#include <sys/stat.h>
-#include <unistd.h>
-
-#ifndef NSC_VERSION // set by the Makefile from Cargo.toml
-#define NSC_VERSION "unknown"
-#endif
 #include <unordered_map>
 #include <unordered_set>
-#include <variant>
 #include <vector>
 
-// The hyprctl socket keeps its commands private, and a command can't be registered over
-// an existing one (see hyprctl.cpp). What the header includes comes first, so that
-// `private public` only affects its own classes.
-#include "helpers/defer/Promise.hpp"
-#include "helpers/memory/Memory.hpp"
-#define private public
-#include "ipc/s1/S1.hpp"
-#undef private
+#ifndef NSC_VERSION // set by the Makefile for main.cpp from Cargo.toml
+#define NSC_VERSION "unknown"
+#endif
 
-#include "Compositor.hpp"
-#include "config/ConfigValue.hpp"
 #include "config/values/ConfigValues.hpp"
-#include "desktop/rule/Engine.hpp"
-#include "desktop/rule/layerRule/LayerRule.hpp"
-#include "desktop/rule/windowRule/WindowRule.hpp"
-#include "desktop/state/FadingOutState.hpp"
-#include "desktop/state/FocusState.hpp"
-#include "desktop/state/LayerState.hpp"
+#include "desktop/state/Fadeout.hpp"
 #include "desktop/view/LayerSurface.hpp"
-#include "desktop/view/Popup.hpp"
-#include "desktop/view/WLSurface.hpp"
-#include "desktop/state/WindowState.hpp"
 #include "desktop/view/window/Window.hpp"
 #include "desktop/view/window/WindowPresentation.hpp"
-#include "event/EventBus.hpp"
-#include "managers/eventLoop/EventLoopManager.hpp"
-#include "managers/eventLoop/EventLoopTimer.hpp"
-#include "managers/fullscreen/FullscreenController.hpp"
 #include "output/Monitor.hpp"
-#include "output/MonitorZoomController.hpp"
-#include "plugins/PluginAPI.hpp"
-#include "protocols/XDGShell.hpp"
-#include "protocols/core/Compositor.hpp"
-#include "protocols/types/Buffer.hpp"
-#include "render/Framebuffer.hpp"
-#include "render/Renderer.hpp"
-#include "managers/SessionLockManager.hpp"
-#include "pointer/PointerManager.hpp"
 #include "render/Context.hpp"
+#include "render/Framebuffer.hpp"
 #include "render/WindowRenderPresentation.hpp"
-#include "render/transformer/TransformerList.hpp"
-#include "desktop/view/window/WindowEffectsController.hpp"
-#include "render/scene/MonitorScene.hpp"
-#include "render/pass/ClearPassElement.hpp"
-#include "render/pass/RectPassElement.hpp"
-#include "render/pass/TexPassElement.hpp"
 
-#include <hyprutils/utils/ScopeGuard.hpp>
-
-#include <aquamarine/buffer/Buffer.hpp>
-
-// The screencast frame's m_session is private, and upstream offers no public event
-// for drawing into the screencast frame. Everything this header pulls in is already
-// included above, so `private public` only affects its own classes.
-#define private public
-#include "managers/screenshare/ScreenshareManager.hpp"
-#undef private
-
-// A window's border is drawn again over a cover below it (see paint.cpp) in the colours it
-// has at that moment, which its decoration keeps private. What the header pulls in comes
-// first, so `private public` only affects its own class.
-#include "render/decorations/AnimatedDecorationGradient.hpp"
-#include "render/decorations/IHyprWindowDecoration.hpp"
-#define private public
-#include "render/decorations/CHyprBorderDecoration.hpp"
-#undef private
+namespace Screenshare {
+    class CScreenshareFrame;
+}
 
 // Hidden: these are the plugin's own symbols, not an API (that is main.cpp's extern "C").
 // Only this namespace: Hyprland's inline globals must stay bound to the compositor's copy.
@@ -377,8 +296,8 @@ namespace nsc {
     };
 
     // main.cpp
-    extern HANDLE g_handle;
-    void          notify(const std::string& msg, float time = 4000);
+    extern void* g_handle;
+    void         notify(const std::string& msg, float time = 4000);
     // NOSHARE_COVER_DEBUG=<file>: step-by-step trace (for debugging on someone else's machine)
     extern FILE* g_trace;
     void               drainNotifications();
@@ -433,7 +352,6 @@ namespace nsc {
     void pruneTexturesNow();
     bool hasCachedPaintResources();
     void onCaptureIdle();
-    void onMonitorRemovedPaint(MONITORID id);
     void releasePaint();
 
     // closing.cpp

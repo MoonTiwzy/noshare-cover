@@ -1,18 +1,22 @@
 use byteorder::{BigEndian, ReadBytesExt};
+#[cfg(feature = "json")]
 use serde::Serialize;
 use std::io::{Read, Seek};
 
+#[cfg(feature = "json")]
+use crate::mp4box::value_i16;
 use crate::mp4box::{
-    box_start, read_box_header_ext, skip_bytes_to, value_i16, BoxType, FixedPointI8, Mp4Box,
+    box_start, read_box_header_ext, skip_bytes_to, BoxType, FixedPointI8, Mp4Box,
     ReadBox, Result, HEADER_EXT_SIZE, HEADER_SIZE,
 };
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "json", derive(Serialize))]
 pub struct SmhdBox {
     pub version: u8,
     pub flags: u32,
 
-    #[serde(with = "value_i16")]
+    #[cfg_attr(feature = "json", serde(with = "value_i16"))]
     pub balance: FixedPointI8,
 }
 
@@ -45,6 +49,7 @@ impl Mp4Box for SmhdBox {
         self.get_size()
     }
 
+    #[cfg(feature = "json")]
     fn to_json(&self) -> Result<String> {
         Ok(serde_json::to_string(&self).expect("Failed to convert to JSON"))
     }

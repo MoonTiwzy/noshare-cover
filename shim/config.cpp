@@ -2,6 +2,18 @@
 
 #include "shim.hpp"
 
+#include <array>
+#include <charconv>
+#include <sys/stat.h>
+#include <tuple>
+#include <utility>
+
+#include "Compositor.hpp"
+#include "desktop/rule/Engine.hpp"
+#include "desktop/rule/layerRule/LayerRule.hpp"
+#include "desktop/rule/windowRule/WindowRule.hpp"
+#include "plugins/PluginAPI.hpp"
+
 namespace nsc {
 
     namespace {

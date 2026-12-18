@@ -3,6 +3,7 @@ use std::{
     io::{Read, Seek},
 };
 
+#[cfg(feature = "json")]
 use serde::Serialize;
 
 use crate::mp4box::{
@@ -10,7 +11,8 @@ use crate::mp4box::{
     HEADER_SIZE,
 };
 
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "json", derive(Serialize))]
 pub struct DataBox {
     pub data: Vec<u8>,
     pub data_type: DataType,
@@ -39,6 +41,7 @@ impl Mp4Box for DataBox {
         self.get_size()
     }
 
+    #[cfg(feature = "json")]
     fn to_json(&self) -> Result<String> {
         Ok(serde_json::to_string(&self).expect("Failed to convert to JSON"))
     }

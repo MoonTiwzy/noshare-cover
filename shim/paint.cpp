@@ -3,6 +3,42 @@
 
 #include "shim.hpp"
 
+#include <array>
+#include <drm_fourcc.h>
+#include <numeric>
+#include <ranges>
+#include <utility>
+
+#include "config/ConfigValue.hpp"
+#include "desktop/state/LayerState.hpp"
+#include "desktop/state/WindowState.hpp"
+#include "desktop/view/Popup.hpp"
+#include "desktop/view/WLSurface.hpp"
+#include "desktop/view/window/WindowEffectsController.hpp"
+#include "managers/eventLoop/EventLoopTimer.hpp"
+#include "managers/fullscreen/FullscreenController.hpp"
+#include "protocols/core/Compositor.hpp"
+#include "protocols/types/Buffer.hpp"
+#include "render/Renderer.hpp"
+#include "render/transformer/TransformerList.hpp"
+
+#include <aquamarine/buffer/Buffer.hpp>
+#include <hyprutils/utils/ScopeGuard.hpp>
+
+// The screencast frame's m_session is private (see capture.cpp).
+#define private public
+#include "managers/screenshare/ScreenshareManager.hpp"
+#undef private
+
+// A window's border is drawn again over a cover below it in the colours it has at that
+// moment, which its decoration keeps private. What the header pulls in comes first, so
+// `private public` only affects its own class.
+#include "render/decorations/AnimatedDecorationGradient.hpp"
+#include "render/decorations/IHyprWindowDecoration.hpp"
+#define private public
+#include "render/decorations/CHyprBorderDecoration.hpp"
+#undef private
+
 namespace nsc {
 
     namespace {
@@ -101,64 +137,32 @@ namespace nsc {
             g_pHyprRenderer->draw(ctx, CRectPassElement::SRectData{.box = box, .color = CHyprColor{0.F, 0.F, 0.F, 1.F}, .round = round, .roundingPower = roundingPower}, area);
         }
 
-        // drawEffect's intermediate buffers by size, per monitor, dropped after a while unused
-        // (fxBuffer, pruneTexturesNow) or immediately when capture stops (onCaptureIdle).
-        struct SFxBuffer {
-            SP<Render::IFramebuffer>              fb;
-            std::chrono::steady_clock::time_point usedAt{};
-            uintptr_t                             stream      = 0; // the capture stream that used it last
-            uint64_t                              streamFrame = 0; // that stream's frame then
-        };
-
-        // Capture streams (a client's session on a monitor) take turns, at their own rates
-        // and each with the hidden windows it sees as they are (revealFor), so each needs
-        // sizes the others may not: a buffer ages only by the frames of the stream that used
-        // it last, never by another monitor's or another client's.
-        struct SFxStream {
-            uint64_t                              frames = 0; // its capture frames so far
-            std::chrono::steady_clock::time_point seenAt{};
-        };
-
-        struct SMonitorFx {
-            std::unordered_map<uintptr_t, SFxStream> streams; // by session (see paintCovers)
-            std::map<std::pair<int, int>, SFxBuffer> buffers;
-        };
-
-        std::unordered_map<MONITORID, SMonitorFx> g_fx;
-        uintptr_t                                 g_fxStream = 0; // the stream being drawn
-        constexpr size_t                          MAX_FX_BUFFERS = 12;
-
-        SP<Render::IFramebuffer> fxBuffer(const PHLMONITOR& mon, const Vector2D& size, const SP<Render::ITexture>& like) {
-            auto& fx = g_fx[mon ? mon->m_id : MONITOR_INVALID];
-            // a box that changes size every frame (an animation, a resize) asks for new sizes
-            // every frame: don't keep those the stream that used them last has drawn a frame
-            // without since
-            if (fx.buffers.size() > MAX_FX_BUFFERS)
-                std::erase_if(fx.buffers, [&](const auto& kv) {
-                    const auto s = fx.streams.find(kv.second.stream);
-                    return s == fx.streams.end() || kv.second.streamFrame + 1 < s->second.frames;
-                });
-            auto& b = fx.buffers[{int(size.x), int(size.y)}];
-            if (!b.fb)
-                b.fb = g_pHyprRenderer->createFB("noshare-cover effect");
-            if (!b.fb || !b.fb->alloc(int(size.x), int(size.y)))
-                return nullptr;
-            b.fb->setImageDescription(like->m_imageDescription);
-            b.usedAt      = std::chrono::steady_clock::now();
-            b.stream      = g_fxStream;
-            b.streamFrame = fx.streams[g_fxStream].frames;
-            return b.fb;
-        }
-
         // Blur or pixelate what the frame shows at box, taken from the image Hyprland draws the
         // frame from (see renderMonitorWithCovers), and draw it back there, only within clip.
         // The picture is halved with linear filtering, which averages 2x2 pixels, until one
         // pixel stands for `amount`; pixelate scales that up with nearest neighbour (blocks),
         // blur goes back up through the same sizes with linear filtering (smooth).
+        // Intermediate FBOs are borrowed from Hyprland's compositor-wide m_sizedWorkBuffers pool
+        // (shared across the monitor, auto-expired after 5s idle) so the plugin keeps 0 FBO caches.
         bool drawEffect(Render::CRenderContext& ctx, const SP<Render::ITexture>& image, const SCoverKind& kind, const CBox& box, const Vector2D& capturePos, int round, float roundingPower,
                         const CRegion& clip) {
             if (!image || box.w < 1 || box.h < 1 || image->m_size.x < 1 || image->m_size.y < 1)
                 return false;
+            const auto mon = ctx.m_data.pMonitor.lock();
+            const auto res = mon ? mon->resources() : WP<Monitor::CMonitorResources>{};
+            if (res.expired())
+                return false;
+            // CMonitorResources::getUnusedWorkBuffer returns nullptr if imageDescription is expired.
+            auto desc = image->m_imageDescription;
+            if (desc.expired() && ctx.m_data.currentFB)
+                desc = ctx.m_data.currentFB->imageDescription();
+            if (desc.expired())
+                desc = mon->m_imageDescription;
+            if (desc.expired())
+                desc = g_pHyprRenderer->workBufferImageDescription(ctx);
+            if (desc.expired())
+                return false;
+
             const CBox src = box.copy().translate(capturePos); // in the image
             // Never a buffer larger than the image, which the GPU has already taken: a zoomed box
             // is several times the screen, and a buffer past the GPU's texture limit takes the
@@ -180,9 +184,12 @@ namespace nsc {
                 for (int i = 1; i <= k; ++i)
                     steps[stepCount++] = target * double(1 << i);
 
-            SP<Render::ITexture> tex  = image;
-            CBox                 from = src; // the part of tex that is wanted
-            const auto           mon  = ctx.m_data.pMonitor.lock();
+            // Keep srcFB pinned alongside tex through the loop and the final draw below:
+            // SP<ITexture> does not keep IFramebuffer's refcount >= 2, and CWorkBufferPool
+            // treats any entry with strongRef == 1 as free to reuse or reallocate.
+            SP<Render::ITexture>     tex = image;
+            SP<Render::IFramebuffer> srcFB;
+            CBox                     from = src; // the part of tex that is wanted
             {
                 const auto                          viewport = ctx.m_data.fbSize;
                 const Hyprutils::Utils::CScopeGuard restoreViewport{[&] { g_pHyprRenderer->setViewport(0, 0, viewport.x, viewport.y); }};
@@ -191,8 +198,8 @@ namespace nsc {
                 ctx.m_data.useNearestNeighbor             = false;
                 for (size_t si = 0; si < stepCount; ++si) {
                     const auto& size = steps[si];
-                    const auto  fb   = fxBuffer(mon, size, image);
-                    if (!fb)
+                    const auto  fb   = res->getUnusedWorkBuffer(DRM_FORMAT_ARGB8888, desc, size);
+                    if (!fb || fb->m_size != size)
                         return false;
                     const auto    bound = g_pHyprRenderer->bindTempFB(ctx, fb);
                     const CRegion all{CBox{{}, size}};
@@ -202,11 +209,12 @@ namespace nsc {
                     const double sx = size.x / from.w, sy = size.y / from.h;
                     g_pHyprRenderer->draw(ctx, CClearPassElement::SClearData{{0.F, 0.F, 0.F, 1.F}}, all); // beyond the image (off screen)
                     g_pHyprRenderer->draw(ctx, CTexPassElement::SRenderData{.tex = tex, .box = {-from.x * sx, -from.y * sy, tex->m_size.x * sx, tex->m_size.y * sy}}, all);
-                    tex  = fb->getTexture();
-                    from = CBox{{}, size};
+                    tex   = fb->getTexture();
+                    srcFB = fb;
+                    from  = CBox{{}, size};
                 }
             }
-            const bool nearest            = std::exchange(ctx.m_data.useNearestNeighbor, kind.kind == SCoverKind::PIXELATE);
+            const bool                          nearest = std::exchange(ctx.m_data.useNearestNeighbor, kind.kind == SCoverKind::PIXELATE);
             const Hyprutils::Utils::CScopeGuard restoreFilter{[&] { ctx.m_data.useNearestNeighbor = nearest; }};
             g_pHyprRenderer->draw(ctx, CTexPassElement::SRenderData{.tex = tex, .box = box, .round = round, .roundingPower = roundingPower}, clip);
             return true;
@@ -324,8 +332,7 @@ namespace nsc {
                 nullptr);
         }
 
-        // Every couple of seconds, drop textures of covers the core has already closed, and
-        // effect buffers that weren't used in that time.
+        // Every couple of seconds, drop textures of covers the core has already closed.
         void pruneTextures(std::chrono::steady_clock::time_point now) {
             if (g_lastPrune != std::chrono::steady_clock::time_point{} && now - g_lastPrune < PRUNE_EVERY)
                 return;
@@ -334,7 +341,8 @@ namespace nsc {
 
         // Rects from other plugins (noshare_cover_api.h): an overview's tiles of hidden windows.
         // revealed: hidden windows this client sees as they are (see revealFor), tiles too.
-        void paintExtraRects(Render::CRenderContext& ctx, const PHLMONITOR& mon, const Vector2D& capturePos, const CBox& captureRect, const std::unordered_set<uintptr_t>& revealed) {
+        void paintExtraRects(Render::CRenderContext& ctx, const PHLMONITOR& mon, const Vector2D& capturePos, const CBox& captureRect, const std::unordered_set<uintptr_t>& revealed,
+                             uintptr_t session) {
             if (!nsc_has_extra_rects())
                 return;
             std::array<nsc_extra_rect, 16> stackRects;
@@ -363,7 +371,7 @@ namespace nsc {
                     // a video plays on the tile, and a cover still being opened shows up there,
                     // also on a still screen: the pump repaints the tile as for the window
                     if (cover)
-                        g_animBoxes.push_back({mon, global, cover, g_fxStream});
+                        g_animBoxes.push_back({mon, global, cover, session});
                     if (tex) {
                         drawBlack(ctx, box, round); // under the cover's transparent pixels
                         g_pHyprRenderer->draw(ctx, CTexPassElement::SRenderData{.tex = tex, .box = box, .round = round}, box);
@@ -702,12 +710,7 @@ namespace nsc {
         nsc_begin_frame();
         nsc_set_wait_first(frame->m_isFirst);
         // the session is owned by the manager: its weak pointer is only read (see captureClient)
-        g_fxStream = reinterpret_cast<uintptr_t>(frame->m_session.get());
-        {
-            auto& s = g_fx[mon->m_id].streams[g_fxStream];
-            ++s.frames;
-            s.seenAt = now;
-        }
+        const uintptr_t session = reinterpret_cast<uintptr_t>(frame->m_session.get());
         // Rebuild this session's covers on this monitor (see SAnimBox), drop those of sessions
         // that don't capture it any more, leave the rest alone: a screenshot from a show_to
         // client draws none of a stream's video covers, and the stream's video would freeze.
@@ -715,7 +718,7 @@ namespace nsc {
         for (const auto& a : g_animBoxes)
             if (a.mon.lock() == mon)
                 asked.insert(a.cover);
-        std::erase_if(g_animBoxes, [&](const SAnimBox& a) { return a.mon.expired() || (a.mon.lock() == mon && (a.owner == g_fxStream || !capturedBy(mon, a.owner))); });
+        std::erase_if(g_animBoxes, [&](const SAnimBox& a) { return a.mon.expired() || (a.mon.lock() == mon && (a.owner == session || !capturedBy(mon, a.owner))); });
         NSC_TRACE("frame: monitor %s\n", mon->m_name.c_str());
 
         // What is covered here, for the closing covers (trackClosed) and the hold. Kept for
@@ -889,7 +892,7 @@ namespace nsc {
                 const CBox full{pos.x, pos.y, size.x, size.y};
                 const CBox dmg = geo.bent ? full : visibleDamageBox(mon, capturePos, clip, full);
                 if (!dmg.empty())
-                    g_animBoxes.push_back({mon, dmg, cover, g_fxStream});
+                    g_animBoxes.push_back({mon, dmg, cover, session});
             }
             drawn.emplace_back(i, clip);
         }
@@ -960,7 +963,7 @@ namespace nsc {
             const auto        pos  = c.l->position(Desktop::View::IGeometric::GEOMETRIC_CURRENT);
             const std::string what = g_trace ? "layer " + c.l->m_namespace : std::string{};
             if (const auto cover = paintCover(ctx, image, what, c.rules, c.box, capturePos, 0, 2.F))
-                g_animBoxes.push_back({mon, CBox{pos, c.l->size(Desktop::View::IGeometric::GEOMETRIC_CURRENT)}, cover, g_fxStream});
+                g_animBoxes.push_back({mon, CBox{pos, c.l->size(Desktop::View::IGeometric::GEOMETRIC_CURRENT)}, cover, session});
             coverArea.add(c.box);
         };
         for (uint32_t level = 0; level < mon->m_layerSurfaceLayers.size(); ++level) {
@@ -1000,7 +1003,7 @@ namespace nsc {
             paintPopupBoxes(ctx, l, l->position(Desktop::View::IGeometric::GEOMETRIC_CURRENT) - l->m_geometry.pos(), mon, capturePos, captureRect, image,
                             coverKind(layerCovers.at(reinterpret_cast<uintptr_t>(l.get())).rules));
 
-        paintExtraRects(ctx, mon, capturePos, captureRect, revealed);
+        paintExtraRects(ctx, mon, capturePos, captureRect, revealed, session);
         nsc_end_frame();
         // a cover the pump hasn't asked about yet: soon, it may be a video still loading
         const bool fresh = std::ranges::any_of(g_animBoxes, [&](const SAnimBox& a) { return !asked.contains(a.cover) && a.mon.lock() == mon; });
@@ -1013,32 +1016,20 @@ namespace nsc {
     }
 
     void pruneTexturesNow() {
-        const auto now = std::chrono::steady_clock::now();
-        g_lastPrune    = now;
+        g_lastPrune = std::chrono::steady_clock::now();
         std::erase_if(g_textures, [](const auto& kv) { return !nsc_cover_alive(kv.first); });
-        for (auto& [id, fx] : g_fx) {
-            std::erase_if(fx.buffers, [&](const auto& kv) { return now - kv.second.usedAt >= PRUNE_EVERY; });
-            std::erase_if(fx.streams, [&](const auto& kv) { return now - kv.second.seenAt >= PRUNE_EVERY; });
-        }
-        std::erase_if(g_fx, [](const auto& kv) { return kv.second.buffers.empty() && kv.second.streams.empty(); });
     }
 
     bool hasCachedPaintResources() {
-        return !g_textures.empty() || !g_fx.empty();
+        return !g_textures.empty();
     }
 
     void onCaptureIdle() {
-        g_fx.clear();
         g_textures.clear();
         g_lastPrune = {};
     }
 
-    void onMonitorRemovedPaint(MONITORID id) {
-        g_fx.erase(id);
-    }
-
     void releasePaint() {
-        g_fx.clear();
         g_textures.clear();
         g_lastPrune = {};
     }

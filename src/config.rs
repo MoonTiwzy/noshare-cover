@@ -76,11 +76,25 @@ pub struct RawSettings<'a> {
 }
 
 /// Config error: shown to the user, defaults are used instead.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConfigError {
-    #[error("noshare-cover: unknown backend \"{0}\", expected auto, gpu or cpu")]
     UnknownBackend(String),
 }
+
+impl std::fmt::Display for ConfigError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::UnknownBackend(b) => {
+                write!(
+                    f,
+                    "noshare-cover: unknown backend \"{b}\", expected auto, gpu or cpu"
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for ConfigError {}
 
 impl Settings {
     pub fn from_raw(raw: &RawSettings<'_>) -> (Self, Option<ConfigError>) {

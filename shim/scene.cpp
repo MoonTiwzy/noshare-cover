@@ -2,6 +2,16 @@
 
 #include "shim.hpp"
 
+#include <ranges>
+#include <utility>
+
+#include "desktop/state/LayerState.hpp"
+#include "desktop/state/WindowState.hpp"
+#include "managers/SessionLockManager.hpp"
+#include "pointer/PointerManager.hpp"
+#include "render/Renderer.hpp"
+#include "render/scene/MonitorScene.hpp"
+
 namespace nsc {
 
     namespace {

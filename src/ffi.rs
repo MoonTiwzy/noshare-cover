@@ -215,7 +215,7 @@ pub unsafe extern "C" fn nsc_prewarm(req: *const NscPlayRequest) {
             unsafe { opt_str(req.rule_speed) },
             unsafe { opt_str(req.rule_loop) },
         );
-        reg.warm(&play, Instant::now());
+        reg.warm_sized(&play, (req.width, req.height), Instant::now());
     })
 }
 
