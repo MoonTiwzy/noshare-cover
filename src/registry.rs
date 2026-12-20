@@ -27,6 +27,7 @@
 //! soon as it lands. Closing doesn't happen there either (see `Retired`).
 
 use std::collections::{HashMap, VecDeque};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, TryRecvError};
@@ -34,12 +35,16 @@ use std::time::{Duration, Instant};
 
 use crate::config::{ConfigError, GlUuids, PlayParams, Settings};
 use crate::frame::{DRM_FORMAT_NV12, Frame, FrameData};
+use crate::media::video::optimize::{
+    OptHandle, OptKey, OptResult, OptimizePool, OptimizedMedia, effective_opt_fps, optimize_bucket,
+};
 use crate::media::{self, Kind, MediaError, Source};
 use crate::notify::Notifier;
 use crate::worker::Worker;
 
 /// Opens a source for the given parameters (replaced in tests).
 pub type Opener = fn(&PlayParams, &Settings) -> Result<Box<dyn Source>, MediaError>;
+type OptOpener = fn(&OptimizedMedia, &PlayParams, &Settings) -> Result<Box<dyn Source>, MediaError>;
 
 /// How often the file of a shown cover is looked at (see `Registry::look`).
 const LOOK_EVERY: Duration = Duration::from_secs(1);
@@ -53,6 +58,11 @@ const FIRST_FRAME_WAIT: Duration = Duration::from_secs(2);
 const FIRST_FRAME_STEP: Duration = Duration::from_millis(4);
 /// How soon to look again at a cover that is still being opened.
 const OPENING_STEP: Duration = Duration::from_millis(8);
+/// How often `next_frame_in` polls while a background optimization transcode is in flight
+/// (only caps wait when the cover itself isn't already animating faster, e.g. failed or static).
+const OPT_POLL_STEP: Duration = Duration::from_millis(50);
+/// Sustained upward tier crossing required before re-transcoding a live cover on resize.
+const UPGRADE_RESIZE_DEBOUNCE: Duration = Duration::from_millis(750);
 /// Per-frame budget that the first capture frame (`wait_first`) may spend waiting
 /// for a cold cover so single-shot screenshots don't see a black box.
 const COLD_OPEN_WAIT: Duration = Duration::from_millis(120);
@@ -110,6 +120,175 @@ fn normalize_target(size: (u32, u32)) -> (u32, u32) {
     }
 }
 
+fn open_optimized_media(
+    media: &OptimizedMedia,
+    play: &PlayParams,
+    settings: &Settings,
+) -> Result<Box<dyn Source>, MediaError> {
+    let file = media.open_file().map_err(|e| MediaError::Open {
+        path: play.path.display().to_string(),
+        reason: e.to_string(),
+    })?;
+    media::open_video_file(file, play, settings)
+}
+
+fn make_opt_key(
+    play: &PlayParams,
+    stamp: Option<Stamp>,
+    target: (u32, u32),
+    settings: &Settings,
+) -> Option<OptKey> {
+    if !settings.optimize || media::kind_for(&play.path) != Some(Kind::Video) {
+        return None;
+    }
+    let stamp = stamp?;
+    Some(OptKey {
+        path: play.path.clone(),
+        stamp,
+        bucket: optimize_bucket(target),
+        effective_fps: effective_opt_fps(play.max_fps, play.speed),
+    })
+}
+
+fn bucket_covers(done: (u32, u32), wanted: (u32, u32)) -> bool {
+    wanted.0 <= done.0 && wanted.1 <= done.1
+}
+
+#[cfg(test)]
+trait MockOptHandle: Send {
+    fn try_recv(&mut self) -> Option<OptResult>;
+    fn cancel(&mut self);
+}
+
+#[cfg(test)]
+trait MockOptPool: Send {
+    fn lookup(&self, key: &OptKey, cache_dir: Option<&Path>) -> Option<OptimizedMedia>;
+    fn submit(&self, key: OptKey, cache_dir: Option<PathBuf>) -> Box<dyn MockOptHandle>;
+    fn clear_ram_cache(&self);
+    fn cancel_all(&self);
+    fn is_busy(&self) -> bool;
+    fn shutdown(&mut self);
+}
+
+enum OptJobInner {
+    Real(OptHandle),
+    #[cfg(test)]
+    Mock(Box<dyn MockOptHandle>),
+}
+
+/// Wrapper around `OptHandle` with a 1-slot peek cache so `next_frame_in()` can return
+/// `Duration::ZERO` the instant a background optimization finishes on a static monitor
+/// without losing the `OptResult` before `poll_upgrade()` runs on the next render frame.
+struct OptJob {
+    inner: OptJobInner,
+    peeked: Option<OptResult>,
+}
+
+impl OptJob {
+    fn real(h: OptHandle) -> Self {
+        Self {
+            inner: OptJobInner::Real(h),
+            peeked: None,
+        }
+    }
+
+    #[cfg(test)]
+    fn mock(h: Box<dyn MockOptHandle>) -> Self {
+        Self {
+            inner: OptJobInner::Mock(h),
+            peeked: None,
+        }
+    }
+
+    fn has_result(&mut self) -> bool {
+        if self.peeked.is_some() {
+            return true;
+        }
+        self.peeked = match &mut self.inner {
+            OptJobInner::Real(h) => h.try_recv(),
+            #[cfg(test)]
+            OptJobInner::Mock(h) => h.try_recv(),
+        };
+        self.peeked.is_some()
+    }
+
+    fn try_recv(&mut self) -> Option<OptResult> {
+        if let Some(res) = self.peeked.take() {
+            return Some(res);
+        }
+        match &mut self.inner {
+            OptJobInner::Real(h) => h.try_recv(),
+            #[cfg(test)]
+            OptJobInner::Mock(h) => h.try_recv(),
+        }
+    }
+
+    fn cancel(&mut self) {
+        self.peeked = None;
+        match &mut self.inner {
+            OptJobInner::Real(h) => h.cancel(),
+            #[cfg(test)]
+            OptJobInner::Mock(h) => h.cancel(),
+        }
+    }
+}
+
+enum OptEngine {
+    Real(OptimizePool),
+    #[cfg(test)]
+    Mock(Box<dyn MockOptPool>),
+}
+
+impl OptEngine {
+    fn lookup(&self, key: &OptKey, cache_dir: Option<&Path>) -> Option<OptimizedMedia> {
+        match self {
+            Self::Real(p) => p.lookup(key, cache_dir),
+            #[cfg(test)]
+            Self::Mock(p) => p.lookup(key, cache_dir),
+        }
+    }
+
+    fn submit(&self, key: OptKey, cache_dir: Option<PathBuf>) -> OptJob {
+        match self {
+            Self::Real(p) => OptJob::real(p.submit(key, cache_dir)),
+            #[cfg(test)]
+            Self::Mock(p) => OptJob::mock(p.submit(key, cache_dir)),
+        }
+    }
+
+    fn clear_ram_cache(&self) {
+        match self {
+            Self::Real(p) => p.clear_ram_cache(),
+            #[cfg(test)]
+            Self::Mock(p) => p.clear_ram_cache(),
+        }
+    }
+
+    fn cancel_all(&self) {
+        match self {
+            Self::Real(p) => p.cancel_all(),
+            #[cfg(test)]
+            Self::Mock(p) => p.cancel_all(),
+        }
+    }
+
+    fn is_busy(&self) -> bool {
+        match self {
+            Self::Real(p) => p.is_busy(),
+            #[cfg(test)]
+            Self::Mock(p) => p.is_busy(),
+        }
+    }
+
+    fn shutdown(&mut self) {
+        match self {
+            Self::Real(p) => p.shutdown(),
+            #[cfg(test)]
+            Self::Mock(p) => p.shutdown(),
+        }
+    }
+}
+
 type Loaded = Result<(Box<dyn Source>, Option<Frame>), MediaError>;
 
 /// Opens a source and prepares its first frame on a separate thread.
@@ -126,17 +305,38 @@ impl Loader {
         settings: Settings,
         initial_target: (u32, u32),
     ) -> Self {
+        Self::spawn_with(play.path.display().to_string(), initial_target, move || {
+            opener(&play, &settings)
+        })
+    }
+
+    fn spawn_optimized(
+        opt_opener: OptOpener,
+        media: OptimizedMedia,
+        play: PlayParams,
+        settings: Settings,
+        initial_target: (u32, u32),
+    ) -> Self {
+        Self::spawn_with(play.path.display().to_string(), initial_target, move || {
+            opt_opener(&media, &play, &settings)
+        })
+    }
+
+    fn spawn_with<F>(display_path: String, initial_target: (u32, u32), open: F) -> Self
+    where
+        F: FnOnce() -> Result<Box<dyn Source>, MediaError> + Send + 'static,
+    {
         let (tx, rx) = mpsc::sync_channel(1);
         let cancel = Arc::new(AtomicBool::new(false));
         let stop = Arc::clone(&cancel);
         let job = move || {
             // a panic in a decoder must not take down the compositor
             let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                load(opener, &play, &settings, initial_target, &stop)
+                load(open, &display_path, initial_target, &stop)
             }))
             .unwrap_or_else(|_| {
                 Err(MediaError::Open {
-                    path: play.path.display().to_string(),
+                    path: display_path,
                     reason: "loader crashed".into(),
                 })
             });
@@ -172,21 +372,18 @@ impl Drop for Loader {
     }
 }
 
-fn load(
-    opener: Opener,
-    play: &PlayParams,
-    settings: &Settings,
-    initial_target: (u32, u32),
-    cancel: &AtomicBool,
-) -> Loaded {
+fn load<F>(open: F, display_path: &str, initial_target: (u32, u32), cancel: &AtomicBool) -> Loaded
+where
+    F: FnOnce() -> Result<Box<dyn Source>, MediaError>,
+{
     let cancelled = || MediaError::Open {
-        path: play.path.display().to_string(),
+        path: display_path.to_owned(),
         reason: "cancelled".into(),
     };
     if cancel.load(Ordering::Relaxed) {
         return Err(cancelled());
     }
-    let mut src = opener(play, settings)?;
+    let mut src = open()?;
     // Drop on this loader thread if already cancelled so `Retired` won't spawn a
     // second `noshare-close` thread just to drop it.
     if cancel.load(Ordering::Relaxed) {
@@ -216,20 +413,117 @@ enum State {
     /// Being opened on a loader thread. `retry` is set when this is a reopen of
     /// a file that was missing (its absence was already reported). `loaded_target`
     /// is the target size told to the source before its first poll.
+    /// `from_optimized` is set when a `0 ms` cache hit opened the optimized media
+    /// directly so an unexpected error falls back cleanly to the original path.
     Opening {
         loader: Loader,
         retry: bool,
         loaded_target: (u32, u32),
+        from_optimized: bool,
     },
     Ready(Box<dyn Source>),
     Missing,
     /// Open or runtime decode failed. `waiting == true` means the file was changing on
     /// disk (`written_over`), so `next_frame_in` keeps checking once per second until it
     /// settles; `waiting == false` is a permanent failure on an unchanged file (`next_frame_in`
-    /// returns `None` so the compositor pump stops polling it).
+    /// returns `None` so the compositor pump stops polling it, unless a background
+    /// optimization upgrade is still running).
     Failed {
         waiting: bool,
     },
+}
+
+/// Background optimization + async open running orthogonally to `State` so the original
+/// cover plays with zero interruption until Frame 0 of the optimized source is ready.
+enum Upgrade {
+    Optimizing {
+        key: OptKey,
+        handle: OptJob,
+        target: (u32, u32),
+    },
+    Loading {
+        key: OptKey,
+        loader: Loader,
+        loaded_target: (u32, u32),
+        media: OptimizedMedia,
+    },
+}
+
+impl Upgrade {
+    fn key(&self) -> &OptKey {
+        match self {
+            Self::Optimizing { key, .. } | Self::Loading { key, .. } => key,
+        }
+    }
+}
+
+fn retire_upgrade(upgrade: Option<Upgrade>, retired: &mut Retired) {
+    match upgrade {
+        Some(Upgrade::Optimizing { mut handle, .. }) => {
+            handle.cancel();
+        }
+        Some(Upgrade::Loading { loader, .. }) => {
+            retired.loader(loader);
+        }
+        None => {}
+    }
+}
+
+struct OpenedPlan {
+    loader: Loader,
+    from_optimized: bool,
+    upgrade: Option<Upgrade>,
+    opt_done: Option<OptKey>,
+    opt_media: Option<OptimizedMedia>,
+}
+
+fn plan_open(
+    opener: Opener,
+    opt_opener: OptOpener,
+    opt: Option<&OptEngine>,
+    play: &PlayParams,
+    settings: Settings,
+    stamp: Option<Stamp>,
+    initial_target: (u32, u32),
+) -> OpenedPlan {
+    if let (Some(opt), Some(key)) = (opt, make_opt_key(play, stamp, initial_target, &settings)) {
+        if let Some(media) = opt.lookup(&key, settings.optimize_cache_dir.as_deref()) {
+            let loader = Loader::spawn_optimized(
+                opt_opener,
+                media.clone(),
+                play.clone(),
+                settings,
+                initial_target,
+            );
+            return OpenedPlan {
+                loader,
+                from_optimized: true,
+                upgrade: None,
+                opt_done: Some(key),
+                opt_media: Some(media),
+            };
+        }
+        let handle = opt.submit(key.clone(), settings.optimize_cache_dir.clone());
+        let loader = Loader::spawn(opener, play.clone(), settings, initial_target);
+        return OpenedPlan {
+            loader,
+            from_optimized: false,
+            upgrade: Some(Upgrade::Optimizing {
+                key,
+                handle,
+                target: initial_target,
+            }),
+            opt_done: None,
+            opt_media: None,
+        };
+    }
+    OpenedPlan {
+        loader: Loader::spawn(opener, play.clone(), settings, initial_target),
+        from_optimized: false,
+        upgrade: None,
+        opt_done: None,
+        opt_media: None,
+    }
 }
 
 /// What goes away with a cover or its source, and can take a while: a loader nobody
@@ -351,8 +645,20 @@ impl Want {
 struct Cover {
     id: u64,
     state: State,
+    /// Orthogonal background optimization and async open of the optimized stream.
+    upgrade: Option<Upgrade>,
+    /// Key already completed (`Ready`/`NotNeeded`/`Skipped`) or loaded from cache so we do
+    /// not re-probe/re-transcode unless the file changes or a larger bucket persists.
+    opt_done: Option<OptKey>,
+    /// Pins `Arc<OwnedFd>` (or disk path) while the cover is live even if RAM LRU evicts it.
+    opt_media: Option<OptimizedMedia>,
+    /// Original failure message held while `upgrade` is still attempting to rescue the cover.
+    pending_error: Option<String>,
+    /// Upward tier crossing waiting `UPGRADE_RESIZE_DEBOUNCE` before launching a new job.
+    resize_debounce: Option<((u32, u32), Instant)>,
     current: Option<Frame>,
     polled_in: u64,
+    upgrade_polled_in: u64,
     pinned_in: u64,
     pinned_id: u64,
     pinned_gen: u64,
@@ -475,12 +781,40 @@ pub struct Registry {
     wait_deadline: Option<Instant>,
     notifier: Notifier,
     opener: Opener,
+    opt_opener: OptOpener,
+    opt: Option<OptEngine>,
     retired: Retired,
 }
 
 impl Default for Registry {
     fn default() -> Self {
-        Self::with_opener(media::open)
+        let mut reg = Self::with_opener(media::open);
+        reg.opt = Some(OptEngine::Real(OptimizePool::new()));
+        reg
+    }
+}
+
+impl Drop for Registry {
+    fn drop(&mut self) {
+        if let Some(opt) = self.opt.as_ref() {
+            opt.cancel_all();
+        }
+        for cover in self.covers.values_mut() {
+            if let State::Opening { loader, .. } = &cover.state {
+                loader.cancel();
+            }
+            match &mut cover.upgrade {
+                Some(Upgrade::Optimizing { handle, .. }) => handle.cancel(),
+                Some(Upgrade::Loading { loader, .. }) => loader.cancel(),
+                None => {}
+            }
+        }
+        self.frame_pins.clear();
+        self.covers.clear();
+        if let Some(opt) = self.opt.as_mut() {
+            opt.shutdown();
+        }
+        self.retired = Retired::default();
     }
 }
 
@@ -502,8 +836,22 @@ impl Registry {
             wait_deadline: None,
             notifier: Notifier::default(),
             opener,
+            opt_opener: open_optimized_media,
+            opt: None,
             retired: Retired::default(),
         }
+    }
+
+    #[cfg(test)]
+    fn with_test_optimizer(
+        opener: Opener,
+        opt_opener: OptOpener,
+        opt: Box<dyn MockOptPool>,
+    ) -> Self {
+        let mut reg = Self::with_opener(opener);
+        reg.opt_opener = opt_opener;
+        reg.opt = Some(OptEngine::Mock(opt));
+        reg
     }
 
     pub fn epoch(&self) -> u64 {
@@ -568,14 +916,23 @@ impl Registry {
         if self.settings.as_ref() == Some(&settings) {
             return;
         }
+        let opt_changed = self.settings.as_ref().is_some_and(|prev| {
+            prev.optimize != settings.optimize
+                || prev.optimize_cache_dir != settings.optimize_cache_dir
+        });
         // sources are closed and loaders parked off the render path (see `Retired`)
         for (_, mut cover) in std::mem::take(&mut self.covers) {
+            retire_upgrade(cover.upgrade, &mut self.retired);
             retire_cover_state(
                 cover.state,
                 &mut cover.dmabuf_ids,
                 &mut self.retired,
                 &mut self.evicted_buffers,
             );
+        }
+        if opt_changed && let Some(opt) = self.opt.as_ref() {
+            opt.cancel_all();
+            opt.clear_ram_cache();
         }
         self.rule_cache.clear();
         self.default_play = settings.default_play();
@@ -675,6 +1032,8 @@ impl Registry {
             &mut self.frame_pins,
             &mut self.evicted_buffers,
             self.opener,
+            self.opt_opener,
+            self.opt.as_ref(),
             self.settings.as_ref(),
             &self.nv12_mods,
             self.gl_uuids.as_ref(),
@@ -722,6 +1081,8 @@ impl Registry {
             &mut self.frame_pins,
             &mut self.evicted_buffers,
             self.opener,
+            self.opt_opener,
+            self.opt.as_ref(),
             self.settings.as_ref(),
             &self.nv12_mods,
             self.gl_uuids.as_ref(),
@@ -756,6 +1117,8 @@ impl Registry {
             &mut self.frame_pins,
             &mut self.evicted_buffers,
             self.opener,
+            self.opt_opener,
+            self.opt.as_ref(),
             self.settings.as_ref(),
             &self.nv12_mods,
             self.gl_uuids.as_ref(),
@@ -785,14 +1148,14 @@ impl Registry {
             return;
         }
         cover.look_at = now + LOOK_EVERY;
-        let retry = if matches!(cover.state, State::Missing) {
+        let (retry, seen) = if matches!(cover.state, State::Missing) {
             let seen = stamp_of(&play.path);
             if seen.is_none() || seen != cover.changed {
                 cover.changed = seen;
                 return;
             }
             (cover.changed, cover.stamp) = (None, seen);
-            true
+            (true, seen)
         } else {
             let seen = stamp_of(&play.path);
             if seen.is_none() || seen == cover.stamp {
@@ -809,18 +1172,33 @@ impl Registry {
                 cover.current = None;
             }
             cover.target = (0, 0);
-            false
+            (false, seen)
         };
         let initial_target = normalize_target(cover.want.target());
         let open_settings = self.effective_settings();
-        let loader = Loader::spawn(self.opener, play.clone(), open_settings, initial_target);
+        let plan = plan_open(
+            self.opener,
+            self.opt_opener,
+            self.opt.as_ref(),
+            play,
+            open_settings,
+            seen,
+            initial_target,
+        );
         if let Some(cover) = self.covers.get_mut(play) {
+            retire_upgrade(cover.upgrade.take(), &mut self.retired);
+            cover.upgrade = plan.upgrade;
+            cover.opt_done = plan.opt_done;
+            cover.opt_media = plan.opt_media;
+            cover.pending_error = None;
+            cover.resize_debounce = None;
             let old = std::mem::replace(
                 &mut cover.state,
                 State::Opening {
-                    loader,
+                    loader: plan.loader,
                     retry,
                     loaded_target: initial_target,
+                    from_optimized: plan.from_optimized,
                 },
             );
             retire_cover_state(
@@ -855,18 +1233,34 @@ impl Registry {
         // the file as it is before the loader thread can read it (see `Cover::written_over`)
         let stamp = stamp_of(&play.path);
         let initial_target = normalize_target(size);
+        let plan = plan_open(
+            self.opener,
+            self.opt_opener,
+            self.opt.as_ref(),
+            play,
+            settings,
+            stamp,
+            initial_target,
+        );
         let state = State::Opening {
-            loader: Loader::spawn(self.opener, play.clone(), settings, initial_target),
+            loader: plan.loader,
             retry: false,
             loaded_target: initial_target,
+            from_optimized: plan.from_optimized,
         };
         self.covers.insert(
             play.clone(),
             Cover {
                 id,
                 state,
+                upgrade: plan.upgrade,
+                opt_done: plan.opt_done,
+                opt_media: plan.opt_media,
+                pending_error: None,
+                resize_debounce: None,
                 current: None,
                 polled_in: 0,
+                upgrade_polled_in: 0,
                 pinned_in: 0,
                 pinned_id: 0,
                 pinned_gen: 0,
@@ -960,7 +1354,23 @@ impl Registry {
             return Some(Duration::ZERO);
         }
         let look = cover.look_at.saturating_duration_since(now);
-        match &mut cover.state {
+        let upgrade_wait = match &mut cover.upgrade {
+            Some(Upgrade::Optimizing { handle, .. }) => Some(if handle.has_result() {
+                Duration::ZERO
+            } else {
+                OPT_POLL_STEP
+            }),
+            Some(Upgrade::Loading { loader, .. }) => Some(if loader.finished() {
+                Duration::ZERO
+            } else {
+                OPENING_STEP
+            }),
+            None => None,
+        };
+        let debounce_wait = cover
+            .resize_debounce
+            .map(|(_, since)| (since + UPGRADE_RESIZE_DEBOUNCE).saturating_duration_since(now));
+        let base = match &mut cover.state {
             // picked up by the next resolve; until then look again shortly
             State::Opening { loader, .. } => Some(if loader.finished() {
                 Duration::ZERO
@@ -970,9 +1380,20 @@ impl Registry {
             State::Ready(src) => Some(src.next_frame_in(now).map_or(look, |next| next.min(look))),
             State::Missing | State::Failed { waiting: true } => Some(look),
             // Permanent open/decode failure on an unchanged file: tell the pump to stop
-            // polling so failed covers never spin Hyprland's render loop.
+            // polling so failed covers never spin Hyprland's render loop (unless a
+            // background optimization upgrade is still attempting to rescue the cover).
             State::Failed { waiting: false } => None,
+        };
+        let mut best = base;
+        if let Some(u) = upgrade_wait {
+            best = Some(best.map_or(u, |b| b.min(u)));
         }
+        if let Some(d) = debounce_wait
+            && matches!(cover.state, State::Ready(_))
+        {
+            best = Some(best.map_or(d, |b| b.min(d)));
+        }
+        best
     }
 
     /// End of frame: release frame pins, reset first-frame wait, soft-idle off-workspace
@@ -1010,6 +1431,7 @@ impl Registry {
         }
         for play in stale {
             if let Some(mut cover) = self.covers.remove(&play) {
+                retire_upgrade(cover.upgrade, &mut self.retired);
                 retire_cover_state(
                     cover.state,
                     &mut cover.dmabuf_ids,
@@ -1022,12 +1444,13 @@ impl Registry {
 
     /// Reap finished background workers and evict stale covers (or all covers when `force`
     /// is true, e.g. once screen capture has ended). Returns `true` while any covers or
-    /// background load/close workers still remain.
+    /// background load/close/optimize workers still remain.
     pub fn gc(&mut self, force: bool, now: Instant) -> bool {
         if force {
             self.frame_pins.clear();
             if !self.covers.is_empty() {
                 for (_, mut cover) in std::mem::take(&mut self.covers) {
+                    retire_upgrade(cover.upgrade, &mut self.retired);
                     retire_cover_state(
                         cover.state,
                         &mut cover.dmabuf_ids,
@@ -1037,11 +1460,17 @@ impl Registry {
                 }
                 self.epoch += 1;
             }
+            if let Some(opt) = self.opt.as_ref() {
+                opt.cancel_all();
+                opt.clear_ram_cache();
+            }
         } else {
             self.evict_stale(now);
         }
         self.retired.reap();
-        !self.covers.is_empty() || !self.retired.is_empty()
+        !self.covers.is_empty()
+            || !self.retired.is_empty()
+            || self.opt.as_ref().is_some_and(OptEngine::is_busy)
     }
 
     /// Live cover ids (the shim frees textures for ids not listed here).
@@ -1059,6 +1488,217 @@ impl Registry {
 }
 
 #[allow(clippy::too_many_arguments)]
+fn poll_upgrade(
+    cover: &mut Cover,
+    play: &PlayParams,
+    frame_no: u64,
+    opt_opener: OptOpener,
+    settings: Option<&Settings>,
+    nv12_mods: &[u64],
+    gl_uuids: Option<&GlUuids>,
+    next_id: &mut u64,
+    retired: &mut Retired,
+    notifier: &mut Notifier,
+    evicted_buffers: &mut VecDeque<u64>,
+) {
+    let flush_pending_if_failed = |cover: &mut Cover, notifier: &mut Notifier| {
+        if matches!(cover.state, State::Failed { waiting: false })
+            && let Some(msg) = cover.pending_error.take()
+        {
+            notifier.push(msg);
+        }
+    };
+
+    match cover.upgrade.as_mut() {
+        Some(Upgrade::Optimizing { handle, .. }) => {
+            let Some(result) = handle.try_recv() else {
+                return;
+            };
+            let Some(Upgrade::Optimizing { key, target, .. }) = cover.upgrade.take() else {
+                return;
+            };
+            match result {
+                OptResult::Ready(media) => {
+                    if cover.stamp != Some(key.stamp) || stamp_of(&play.path) != Some(key.stamp) {
+                        return;
+                    }
+                    let load_target = match normalize_target(cover.want.target()) {
+                        (0, 0) => target,
+                        t => t,
+                    };
+                    let open_settings = effective_settings_from(settings, nv12_mods, gl_uuids);
+                    let loader = Loader::spawn_optimized(
+                        opt_opener,
+                        media.clone(),
+                        play.clone(),
+                        open_settings,
+                        load_target,
+                    );
+                    cover.upgrade = Some(Upgrade::Loading {
+                        key,
+                        loader,
+                        loaded_target: load_target,
+                        media,
+                    });
+                }
+                OptResult::NotNeeded | OptResult::Skipped => {
+                    cover.opt_done = Some(key);
+                    flush_pending_if_failed(cover, notifier);
+                }
+            }
+        }
+        Some(Upgrade::Loading { loader, .. }) => {
+            let received = match loader.rx.try_recv() {
+                Err(TryRecvError::Empty) => return,
+                Ok(res) => Some(res),
+                Err(TryRecvError::Disconnected) => None,
+            };
+            let Some(Upgrade::Loading {
+                key,
+                loader,
+                loaded_target,
+                media,
+            }) = cover.upgrade.take()
+            else {
+                return;
+            };
+            retired.loader(loader);
+            match received {
+                Some(Ok((mut new_src, Some(first_frame)))) => {
+                    if cover.stamp != Some(key.stamp) || stamp_of(&play.path) != Some(key.stamp) {
+                        retired.source(new_src);
+                        return;
+                    }
+                    new_src.shown();
+                    cover.target = loaded_target;
+                    cover.pending_error = None;
+                    if cover.had_source {
+                        if cover.prev_ids.len() >= MAX_PREV_IDS {
+                            cover.prev_ids.remove(0);
+                        }
+                        cover.prev_ids.push(cover.id);
+                        cover.id = *next_id;
+                        *next_id += 1;
+                    }
+                    cover.had_source = true;
+                    cover.opt_done = Some(key);
+                    cover.opt_media = Some(media);
+                    // Retire old state (and drain its tracked DMA-BUF ids) before recording
+                    // `first_frame` so the new source's DMA-BUF buffer id is never evicted.
+                    let old = std::mem::replace(&mut cover.state, State::Ready(new_src));
+                    retire_cover_state(old, &mut cover.dmabuf_ids, retired, evicted_buffers);
+                    cover.set_current(first_frame);
+                    cover.polled_in = frame_no;
+                }
+                Some(Ok((new_src, None))) => {
+                    retired.source(new_src);
+                    cover.opt_done = Some(key);
+                    flush_pending_if_failed(cover, notifier);
+                }
+                Some(Err(_)) | None => {
+                    cover.opt_done = Some(key);
+                    flush_pending_if_failed(cover, notifier);
+                }
+            }
+        }
+        None => {}
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_resize_upgrade(
+    cover: &mut Cover,
+    play: &PlayParams,
+    now: Instant,
+    opt: Option<&OptEngine>,
+    opt_opener: OptOpener,
+    settings: Option<&Settings>,
+    nv12_mods: &[u64],
+    gl_uuids: Option<&GlUuids>,
+    retired: &mut Retired,
+) {
+    let Some(opt) = opt else {
+        return;
+    };
+    if !settings.is_none_or(|s| s.optimize)
+        || media::kind_for(&play.path) != Some(Kind::Video)
+        || matches!(
+            cover.state,
+            State::Missing | State::Failed { waiting: true }
+        )
+    {
+        cover.resize_debounce = None;
+        return;
+    }
+    let Some(stamp) = cover.stamp else {
+        cover.resize_debounce = None;
+        return;
+    };
+    let want_target = normalize_target(cover.want.target());
+    if want_target == (0, 0) {
+        return;
+    }
+    let wanted_bucket = optimize_bucket(want_target);
+    let effective_fps = effective_opt_fps(play.max_fps, play.speed);
+    let covered = cover
+        .upgrade
+        .as_ref()
+        .map(Upgrade::key)
+        .or(cover.opt_done.as_ref())
+        .is_some_and(|k| {
+            k.stamp == stamp
+                && k.effective_fps == effective_fps
+                && bucket_covers(k.bucket, wanted_bucket)
+        });
+    if covered {
+        cover.resize_debounce = None;
+        return;
+    }
+    match cover.resize_debounce {
+        Some((deb_bucket, since)) if deb_bucket == wanted_bucket => {
+            if now.saturating_duration_since(since) < UPGRADE_RESIZE_DEBOUNCE {
+                return;
+            }
+            cover.resize_debounce = None;
+            let new_key = OptKey {
+                path: play.path.clone(),
+                stamp,
+                bucket: wanted_bucket,
+                effective_fps,
+            };
+            retire_upgrade(cover.upgrade.take(), retired);
+            let cache_dir = settings.and_then(|s| s.optimize_cache_dir.as_deref());
+            if let Some(media) = opt.lookup(&new_key, cache_dir) {
+                let open_settings = effective_settings_from(settings, nv12_mods, gl_uuids);
+                let loader = Loader::spawn_optimized(
+                    opt_opener,
+                    media.clone(),
+                    play.clone(),
+                    open_settings,
+                    want_target,
+                );
+                cover.upgrade = Some(Upgrade::Loading {
+                    key: new_key,
+                    loader,
+                    loaded_target: want_target,
+                    media,
+                });
+            } else {
+                let handle = opt.submit(new_key.clone(), cache_dir.map(Path::to_path_buf));
+                cover.upgrade = Some(Upgrade::Optimizing {
+                    key: new_key,
+                    handle,
+                    target: want_target,
+                });
+            }
+        }
+        _ => {
+            cover.resize_debounce = Some((wanted_bucket, now));
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn finish_resolve<'a>(
     covers: &'a mut HashMap<PlayParams, Cover>,
     retired: &mut Retired,
@@ -1067,6 +1707,8 @@ fn finish_resolve<'a>(
     frame_pins: &mut Vec<Frame>,
     evicted_buffers: &mut VecDeque<u64>,
     opener: Opener,
+    opt_opener: OptOpener,
+    opt: Option<&OptEngine>,
     settings: Option<&Settings>,
     nv12_mods: &[u64],
     gl_uuids: Option<&GlUuids>,
@@ -1088,9 +1730,10 @@ fn finish_resolve<'a>(
         loader,
         retry,
         loaded_target,
+        from_optimized,
     } = &cover.state
     {
-        let (retry, loaded_target) = (*retry, *loaded_target);
+        let (retry, loaded_target, from_optimized) = (*retry, *loaded_target, *from_optimized);
         let received = if wait_first {
             let deadline = *wait_deadline.get_or_insert_with(|| Instant::now() + COLD_OPEN_WAIT);
             let left = deadline.saturating_duration_since(Instant::now());
@@ -1115,6 +1758,7 @@ fn finish_resolve<'a>(
                 // right below, so the clock starts with this frame
                 src.shown();
                 cover.target = loaded_target;
+                cover.pending_error = None;
                 // The shim keeps textures by id and frame generation, and a new source
                 // counts its generations (and its video memory buffers) from the start:
                 // after an earlier one it gets a new id. The id changes only here, with
@@ -1138,7 +1782,23 @@ fn finish_resolve<'a>(
                 }
                 Some(State::Ready(src))
             }
+            // A 0 ms cache hit opened an optimized file that disappeared or became
+            // unreadable: fall back seamlessly to the original path without notifying.
+            Ok(Err(_)) if from_optimized => {
+                cover.opt_media = None;
+                let open_settings = effective_settings_from(settings, nv12_mods, gl_uuids);
+                let loader = Loader::spawn(opener, play.clone(), open_settings, loaded_target);
+                Some(State::Opening {
+                    loader,
+                    retry,
+                    loaded_target,
+                    from_optimized: false,
+                })
+            }
             Ok(Err(MediaError::Missing(p))) => {
+                retire_upgrade(cover.upgrade.take(), retired);
+                cover.resize_debounce = None;
+                cover.pending_error = None;
                 if !retry {
                     notifier.push(format!("noshare-cover: file not found: {p}"));
                 }
@@ -1149,19 +1809,30 @@ fn finish_resolve<'a>(
             // Opened while it was still being written: a cover is opened at once when
             // it is first asked for, and a file may change again while it is opened.
             Ok(Err(_)) if cover.written_over(&play.path) => {
+                retire_upgrade(cover.upgrade.take(), retired);
+                cover.resize_debounce = None;
+                cover.pending_error = None;
                 cover.wait_for_the_file(now);
                 Some(State::Failed { waiting: true })
             }
             Ok(Err(e)) => {
-                notifier.push(format!("noshare-cover: {e}"));
+                let msg = format!("noshare-cover: {e}");
+                if cover.upgrade.is_some() {
+                    cover.pending_error = Some(msg);
+                } else {
+                    notifier.push(msg);
+                }
                 cover.current = None; // of the file's earlier version
                 cover.look_at = now + LOOK_EVERY;
                 Some(State::Failed { waiting: false })
             }
             Err(RecvTimeoutError::Disconnected) => {
-                notifier.push(String::from(
-                    "noshare-cover: failed to start the cover loader",
-                ));
+                let msg = String::from("noshare-cover: failed to start the cover loader");
+                if cover.upgrade.is_some() {
+                    cover.pending_error = Some(msg);
+                } else {
+                    notifier.push(msg);
+                }
                 cover.current = None;
                 cover.look_at = now + LOOK_EVERY;
                 Some(State::Failed { waiting: false })
@@ -1173,6 +1844,23 @@ fn finish_resolve<'a>(
             let old = std::mem::replace(&mut cover.state, state);
             retired.state(old);
         }
+    }
+
+    if cover.upgrade_polled_in != frame_no {
+        cover.upgrade_polled_in = frame_no;
+        poll_upgrade(
+            cover,
+            play,
+            frame_no,
+            opt_opener,
+            settings,
+            nv12_mods,
+            gl_uuids,
+            next_id,
+            retired,
+            notifier,
+            evicted_buffers,
+        );
     }
 
     let mut reopen_target = None;
@@ -1192,6 +1880,8 @@ fn finish_resolve<'a>(
         // Reopen asynchronously at higher resolution while keeping the current CPU frame
         // visible (zero render-thread disk I/O, zero black flash). If the file was deleted
         // since opening (`stamp_of` is `None`), keep showing the existing lower-res frame.
+        retire_upgrade(cover.upgrade.take(), retired);
+        cover.resize_debounce = None;
         cover.stamp = Some(seen);
         cover.changed = None;
         cover.look_at = now + LOOK_EVERY;
@@ -1206,10 +1896,15 @@ fn finish_resolve<'a>(
                 loader,
                 retry: false,
                 loaded_target: target,
+                from_optimized: false,
             },
         );
         retire_cover_state(old, &mut cover.dmabuf_ids, retired, evicted_buffers);
     }
+
+    check_resize_upgrade(
+        cover, play, now, opt, opt_opener, settings, nv12_mods, gl_uuids, retired,
+    );
 
     if let State::Ready(src) = &mut cover.state {
         // a cover shown in several windows is polled once per frame
@@ -1225,9 +1920,17 @@ fn finish_resolve<'a>(
                     let old = std::mem::replace(&mut cover.state, State::Failed { waiting });
                     retire_cover_state(old, &mut cover.dmabuf_ids, retired, evicted_buffers);
                     if waiting {
+                        retire_upgrade(cover.upgrade.take(), retired);
+                        cover.resize_debounce = None;
+                        cover.pending_error = None;
                         cover.wait_for_the_file(now);
                     } else {
-                        notifier.push(format!("noshare-cover: {e}"));
+                        let msg = format!("noshare-cover: {e}");
+                        if cover.upgrade.is_some() {
+                            cover.pending_error = Some(msg);
+                        } else {
+                            notifier.push(msg);
+                        }
                         cover.current = None;
                         cover.look_at = now + LOOK_EVERY;
                     }
@@ -2877,5 +3580,500 @@ mod tests {
         assert!(r2.resolve(&fails, (0, 0), now).is_none());
         let fails_id = r2.id_of(&fails).unwrap();
         assert_eq!(r2.next_frame_in(fails_id, now), None);
+    }
+
+    mod opt_tests {
+        use super::*;
+
+        static ORIG_OPENS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+        static OPT_OPENS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+        static SLOW_DROPS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+        fn count_path(log: &Mutex<Vec<PathBuf>>, path: &Path) -> usize {
+            log.lock().unwrap().iter().filter(|p| p == &path).count()
+        }
+
+        fn pixel_value(view: &CoverView<'_>) -> u8 {
+            match &view.frame.data {
+                FrameData::Cpu(c) => c.pixels[0],
+                #[cfg(target_os = "linux")]
+                FrameData::DmaBuf(_) => 0,
+            }
+        }
+
+        struct ConstVideo {
+            value: u8,
+            frame_gen: u64,
+        }
+        impl Source for ConstVideo {
+            fn kind(&self) -> Kind {
+                Kind::Video
+            }
+            fn poll(&mut self, _: Instant) -> Result<Option<Frame>, MediaError> {
+                self.frame_gen += 1;
+                Ok(Some(pixel(self.frame_gen, self.value)))
+            }
+            fn next_frame_in(&mut self, _: Instant) -> Option<Duration> {
+                Some(Duration::from_millis(16))
+            }
+        }
+
+        struct SlowDropVideo {
+            path: PathBuf,
+            value: u8,
+            frame_gen: u64,
+        }
+        impl Source for SlowDropVideo {
+            fn kind(&self) -> Kind {
+                Kind::Video
+            }
+            fn poll(&mut self, _: Instant) -> Result<Option<Frame>, MediaError> {
+                self.frame_gen += 1;
+                Ok(Some(pixel(self.frame_gen, self.value)))
+            }
+            fn next_frame_in(&mut self, _: Instant) -> Option<Duration> {
+                Some(Duration::from_millis(16))
+            }
+        }
+        impl Drop for SlowDropVideo {
+            fn drop(&mut self) {
+                std::thread::sleep(Duration::from_millis(80));
+                SLOW_DROPS.lock().unwrap().push(self.path.clone());
+            }
+        }
+
+        fn fake_orig_opener(
+            play: &PlayParams,
+            _: &Settings,
+        ) -> Result<Box<dyn Source>, MediaError> {
+            ORIG_OPENS.lock().unwrap().push(play.path.clone());
+            let name = play.path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if name.starts_with("fail_") {
+                return Err(MediaError::Video {
+                    path: play.path.display().to_string(),
+                    reason: "unsupported 4:4:4".into(),
+                });
+            }
+            if name.starts_with("slow_") {
+                return Ok(Box::new(SlowDropVideo {
+                    path: play.path.clone(),
+                    value: 11,
+                    frame_gen: 0,
+                }));
+            }
+            Ok(Box::new(ConstVideo {
+                value: 11,
+                frame_gen: 0,
+            }))
+        }
+
+        fn fake_opt_opener(
+            media: &OptimizedMedia,
+            play: &PlayParams,
+            _: &Settings,
+        ) -> Result<Box<dyn Source>, MediaError> {
+            OPT_OPENS.lock().unwrap().push(play.path.clone());
+            if let OptimizedMedia::DiskPath(p) = media
+                && p == Path::new("opt-fail")
+            {
+                return Err(MediaError::Open {
+                    path: play.path.display().to_string(),
+                    reason: "corrupt cached file".into(),
+                });
+            }
+            Ok(Box::new(ConstVideo {
+                value: 99,
+                frame_gen: 0,
+            }))
+        }
+
+        #[derive(Default)]
+        struct FakeOptState {
+            lookup_hit: Option<OptimizedMedia>,
+            submitted: Vec<OptKey>,
+            senders: VecDeque<mpsc::SyncSender<OptResult>>,
+            cancels: usize,
+            cancel_all_calls: usize,
+            clear_ram_calls: usize,
+            shutdown_calls: usize,
+            busy: bool,
+        }
+
+        struct FakeHandle {
+            rx: Receiver<OptResult>,
+            cancelled: bool,
+            state: Arc<Mutex<FakeOptState>>,
+        }
+
+        impl MockOptHandle for FakeHandle {
+            fn try_recv(&mut self) -> Option<OptResult> {
+                self.rx.try_recv().ok()
+            }
+            fn cancel(&mut self) {
+                if !self.cancelled {
+                    self.cancelled = true;
+                    self.state.lock().unwrap().cancels += 1;
+                }
+            }
+        }
+
+        impl Drop for FakeHandle {
+            fn drop(&mut self) {
+                self.cancel();
+            }
+        }
+
+        struct FakePool(Arc<Mutex<FakeOptState>>);
+
+        impl MockOptPool for FakePool {
+            fn lookup(&self, _key: &OptKey, _cache_dir: Option<&Path>) -> Option<OptimizedMedia> {
+                self.0.lock().unwrap().lookup_hit.clone()
+            }
+            fn submit(&self, key: OptKey, _cache_dir: Option<PathBuf>) -> Box<dyn MockOptHandle> {
+                let (tx, rx) = mpsc::sync_channel(1);
+                let mut st = self.0.lock().unwrap();
+                st.submitted.push(key);
+                st.senders.push_back(tx);
+                Box::new(FakeHandle {
+                    rx,
+                    cancelled: false,
+                    state: Arc::clone(&self.0),
+                })
+            }
+            fn clear_ram_cache(&self) {
+                self.0.lock().unwrap().clear_ram_calls += 1;
+            }
+            fn cancel_all(&self) {
+                self.0.lock().unwrap().cancel_all_calls += 1;
+            }
+            fn is_busy(&self) -> bool {
+                self.0.lock().unwrap().busy
+            }
+            fn shutdown(&mut self) {
+                self.0.lock().unwrap().shutdown_calls += 1;
+            }
+        }
+
+        fn make_opt_registry() -> (Registry, Arc<Mutex<FakeOptState>>) {
+            let state = Arc::new(Mutex::new(FakeOptState::default()));
+            let mut r = Registry::with_test_optimizer(
+                fake_orig_opener,
+                fake_opt_opener,
+                Box::new(FakePool(Arc::clone(&state))),
+            );
+            r.set_settings(defaults(), None);
+            (r, state)
+        }
+
+        fn wait_pixel(
+            r: &mut Registry,
+            p: &PlayParams,
+            size: (u32, u32),
+            want: u8,
+            must_never_be_none: bool,
+        ) -> u64 {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            loop {
+                let now = Instant::now();
+                r.begin_frame();
+                let res = r.resolve(p, size, now);
+                if let Some(v) = res {
+                    let id = v.id;
+                    let px = pixel_value(&v);
+                    r.end_frame(now);
+                    if px == want {
+                        return id;
+                    }
+                } else {
+                    assert!(!must_never_be_none, "black frame observed during hot-swap");
+                    r.end_frame(now);
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for pixel {want}"
+                );
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+
+        #[test]
+        fn optimize_hot_swap_zero_black_frame_and_off_thread_retire() {
+            let dir = scratch("opt-hotswap");
+            let file = dir.join("slow_clip.mp4");
+            std::fs::write(&file, b"video-bytes").unwrap();
+            let p = play(file.to_str().unwrap());
+
+            let (mut r, st) = make_opt_registry();
+            let id_orig = wait_pixel(&mut r, &p, (1920, 1080), 11, false);
+            assert_eq!(st.lock().unwrap().submitted.len(), 1);
+            assert_eq!(st.lock().unwrap().submitted[0].bucket, (1920, 1080));
+
+            // Deliver optimized media and verify seamless swap with 0 black frames.
+            let tx = st.lock().unwrap().senders.pop_front().unwrap();
+            tx.send(OptResult::Ready(OptimizedMedia::DiskPath("opt-ok".into())))
+                .unwrap();
+            let t_swap = Instant::now();
+            let id_opt = wait_pixel(&mut r, &p, (1920, 1080), 99, true);
+            assert_ne!(id_opt, id_orig);
+            // Hot-swap retired SlowDropVideo off-thread instead of stalling resolve.
+            assert!(
+                t_swap.elapsed() < Duration::from_secs(1),
+                "hot-swap stalled render loop"
+            );
+            // Earlier id wakes immediately so other monitors & closing animations refresh.
+            assert_eq!(
+                r.next_frame_in(id_orig, Instant::now()),
+                Some(Duration::ZERO)
+            );
+            // Reap retired off-thread closer and confirm old heavy source was dropped.
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while count_path(&SLOW_DROPS, &file) == 0 {
+                r.gc(false, Instant::now());
+                assert!(Instant::now() < deadline, "retired source never dropped");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn optimize_zero_ms_cache_hit_and_broken_cache_fallback() {
+            let dir = scratch("opt-cache-hit");
+            let file_hit = dir.join("hit.mp4");
+            let file_bad = dir.join("badcache.mp4");
+            std::fs::write(&file_hit, b"hit-bytes").unwrap();
+            std::fs::write(&file_bad, b"bad-bytes").unwrap();
+
+            let (mut r, st) = make_opt_registry();
+            st.lock().unwrap().lookup_hit = Some(OptimizedMedia::DiskPath("opt-ok".into()));
+            let p_hit = play(file_hit.to_str().unwrap());
+            wait_pixel(&mut r, &p_hit, (1920, 1080), 99, false);
+            assert_eq!(
+                count_path(&ORIG_OPENS, &file_hit),
+                0,
+                "0 ms cache hit must never open original file"
+            );
+            assert!(st.lock().unwrap().submitted.is_empty());
+
+            // Corrupted cached file silently falls back to original without notifying.
+            st.lock().unwrap().lookup_hit = Some(OptimizedMedia::DiskPath("opt-fail".into()));
+            let p_bad = play(file_bad.to_str().unwrap());
+            wait_pixel(&mut r, &p_bad, (1920, 1080), 11, false);
+            assert_eq!(count_path(&ORIG_OPENS, &file_bad), 1);
+            assert!(r.notifier().pop().is_none());
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn optimize_rescues_failed_original_and_flushes_error_if_skipped() {
+            let dir = scratch("opt-rescue");
+            let f_ok = dir.join("fail_rescued.mp4");
+            let f_skip = dir.join("fail_skipped.mp4");
+            std::fs::write(&f_ok, b"444-bytes").unwrap();
+            std::fs::write(&f_skip, b"444-bytes-2").unwrap();
+
+            let (mut r, st) = make_opt_registry();
+            let p_ok = play(f_ok.to_str().unwrap());
+            let now = Instant::now();
+            r.warm_sized(&p_ok, (1920, 1080), now);
+            assert!(loaded(&r, &p_ok));
+            r.begin_frame();
+            assert!(r.resolve(&p_ok, (1920, 1080), now).is_none());
+            r.end_frame(now);
+            let id_ok = r.id_of(&p_ok).unwrap();
+            // Original failed, but upgrade is in flight -> error held & pump stays alive.
+            assert!(r.notifier().pop().is_none());
+            assert_eq!(r.next_frame_in(id_ok, now), Some(OPT_POLL_STEP));
+
+            // Background optimization finishes -> next_frame_in returns 0 immediately so
+            // static monitors repaint and run poll_upgrade(), rescuing the cover.
+            let tx = st.lock().unwrap().senders.pop_front().unwrap();
+            tx.send(OptResult::Ready(OptimizedMedia::DiskPath("opt-ok".into())))
+                .unwrap();
+            assert_eq!(r.next_frame_in(id_ok, now), Some(Duration::ZERO));
+            wait_pixel(&mut r, &p_ok, (1920, 1080), 99, false);
+            assert!(r.notifier().pop().is_none());
+
+            // Second failed cover whose optimization is Skipped -> next_frame_in returns 0
+            // once to wake resolve(), which surfaces the held error and stops the pump.
+            let p_skip = play(f_skip.to_str().unwrap());
+            r.warm_sized(&p_skip, (1920, 1080), now);
+            assert!(loaded(&r, &p_skip));
+            r.begin_frame();
+            assert!(r.resolve(&p_skip, (1920, 1080), now).is_none());
+            r.end_frame(now);
+            let id_skip = r.id_of(&p_skip).unwrap();
+            assert!(r.notifier().pop().is_none());
+            assert_eq!(r.next_frame_in(id_skip, now), Some(OPT_POLL_STEP));
+
+            let tx2 = st.lock().unwrap().senders.pop_front().unwrap();
+            tx2.send(OptResult::Skipped).unwrap();
+            assert_eq!(r.next_frame_in(id_skip, now), Some(Duration::ZERO));
+            r.begin_frame();
+            assert!(r.resolve(&p_skip, (1920, 1080), now).is_none());
+            r.end_frame(now);
+            assert!(
+                r.notifier()
+                    .pop()
+                    .is_some_and(|m| m.contains("unsupported 4:4:4"))
+            );
+            assert_eq!(r.next_frame_in(id_skip, now), None);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn optimize_discards_stale_swap_and_ignores_opt_load_error() {
+            let dir = scratch("opt-stale");
+            let f_stale = dir.join("stale.mp4");
+            let f_err = dir.join("opterr.mp4");
+            std::fs::write(&f_stale, b"v1").unwrap();
+            std::fs::write(&f_err, b"v1").unwrap();
+
+            let (mut r, st) = make_opt_registry();
+            let p_stale = play(f_stale.to_str().unwrap());
+            wait_pixel(&mut r, &p_stale, (1920, 1080), 11, false);
+            // Replace file on disk before optimizer completes -> stale result discarded.
+            std::fs::write(&f_stale, b"v2-longer-content").unwrap();
+            let tx = st.lock().unwrap().senders.pop_front().unwrap();
+            tx.send(OptResult::Ready(OptimizedMedia::DiskPath("opt-ok".into())))
+                .unwrap();
+            let now = Instant::now();
+            r.begin_frame();
+            let v = r.resolve(&p_stale, (1920, 1080), now).unwrap();
+            assert_eq!(pixel_value(&v), 11);
+            r.end_frame(now);
+            assert_eq!(count_path(&OPT_OPENS, &f_stale), 0);
+
+            // Failed Upgrade::Loading is silently ignored without disturbing original playback.
+            let p_err = play(f_err.to_str().unwrap());
+            wait_pixel(&mut r, &p_err, (1920, 1080), 11, false);
+            let tx2 = st.lock().unwrap().senders.pop_front().unwrap();
+            tx2.send(OptResult::Ready(OptimizedMedia::DiskPath(
+                "opt-fail".into(),
+            )))
+            .unwrap();
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while count_path(&OPT_OPENS, &f_err) == 0 {
+                let t = Instant::now();
+                r.begin_frame();
+                let v = r.resolve(&p_err, (1920, 1080), t).unwrap();
+                assert_eq!(pixel_value(&v), 11);
+                r.end_frame(t);
+                assert!(Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            // Drain the completed failed Upgrade::Loading and verify 0 notifications.
+            for _ in 0..20 {
+                let t = Instant::now();
+                r.begin_frame();
+                let v = r.resolve(&p_err, (1920, 1080), t).unwrap();
+                assert_eq!(pixel_value(&v), 11);
+                r.end_frame(t);
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            assert!(r.notifier().pop().is_none());
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn optimize_resize_monotone_and_750ms_debounce() {
+            let dir = scratch("opt-resize");
+            let file = dir.join("resize.mp4");
+            std::fs::write(&file, b"video").unwrap();
+            let p = play(file.to_str().unwrap());
+
+            let (mut r, st) = make_opt_registry();
+            wait_pixel(&mut r, &p, (1280, 720), 11, false);
+            assert_eq!(st.lock().unwrap().submitted.len(), 1);
+            assert_eq!(st.lock().unwrap().submitted[0].bucket, (1280, 720));
+
+            let tx = st.lock().unwrap().senders.pop_front().unwrap();
+            tx.send(OptResult::NotNeeded).unwrap();
+            let t0 = Instant::now();
+            r.begin_frame();
+            assert!(r.resolve(&p, (1280, 720), t0).is_some());
+            r.end_frame(t0);
+
+            // Intra-tier and shrink never submit a new optimize job.
+            for size in [(1200, 700), (640, 360)] {
+                let t = t0 + Duration::from_secs(1);
+                r.begin_frame();
+                assert!(r.resolve(&p, size, t).is_some());
+                r.end_frame(t);
+            }
+            assert_eq!(st.lock().unwrap().submitted.len(), 1);
+
+            // Upward crossing waits UPGRADE_RESIZE_DEBOUNCE (750 ms); brief spike that
+            // shrinks back resets debounce and submits 0 jobs.
+            let t1 = t0 + Duration::from_secs(2);
+            r.begin_frame();
+            assert!(r.resolve(&p, (2560, 1440), t1).is_some());
+            r.end_frame(t1);
+            let t_early = t1 + Duration::from_millis(500);
+            r.begin_frame();
+            assert!(r.resolve(&p, (2560, 1440), t_early).is_some());
+            r.end_frame(t_early);
+            assert_eq!(st.lock().unwrap().submitted.len(), 1);
+            // Shrink back resets debounce (after Want::STRETCH window clears old spike).
+            let t_back = t_early + Duration::from_secs(2);
+            r.begin_frame();
+            assert!(r.resolve(&p, (1280, 720), t_back).is_some());
+            r.end_frame(t_back);
+            assert_eq!(st.lock().unwrap().submitted.len(), 1);
+
+            // Sustained crossing past 750 ms submits upgraded bucket once.
+            let t2 = t_back + Duration::from_millis(100);
+            r.begin_frame();
+            assert!(r.resolve(&p, (2560, 1440), t2).is_some());
+            r.end_frame(t2);
+            let t_before = t2 + Duration::from_millis(700);
+            r.begin_frame();
+            assert!(r.resolve(&p, (2560, 1440), t_before).is_some());
+            r.end_frame(t_before);
+            assert_eq!(st.lock().unwrap().submitted.len(), 1);
+            let t_fire = t2 + UPGRADE_RESIZE_DEBOUNCE;
+            r.begin_frame();
+            assert!(r.resolve(&p, (2560, 1440), t_fire).is_some());
+            r.end_frame(t_fire);
+            assert_eq!(st.lock().unwrap().submitted.len(), 2);
+            assert_eq!(st.lock().unwrap().submitted[1].bucket, (2560, 1440));
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn optimize_gc_settings_and_drop_lifecycle() {
+            let dir = scratch("opt-lifecycle");
+            let file = dir.join("cancel_me.mp4");
+            std::fs::write(&file, b"video").unwrap();
+            let p = play(file.to_str().unwrap());
+
+            let (mut r, st) = make_opt_registry();
+            wait_pixel(&mut r, &p, (1920, 1080), 11, false);
+            assert_eq!(st.lock().unwrap().submitted.len(), 1);
+            // Toggling optimize off cancels active handle + in-flight jobs and clears RAM cache.
+            r.set_settings(
+                Settings {
+                    optimize: false,
+                    ..defaults()
+                },
+                None,
+            );
+            assert_eq!(st.lock().unwrap().cancels, 1);
+            assert_eq!(st.lock().unwrap().cancel_all_calls, 1);
+            assert_eq!(st.lock().unwrap().clear_ram_calls, 1);
+
+            // gc(true) cancels jobs, clears RAM cache, and reports true while busy.
+            st.lock().unwrap().busy = true;
+            assert!(r.gc(true, Instant::now()));
+            assert_eq!(st.lock().unwrap().cancel_all_calls, 2);
+            assert_eq!(st.lock().unwrap().clear_ram_calls, 2);
+            st.lock().unwrap().busy = false;
+            assert!(!r.gc(false, Instant::now()));
+
+            // Drop cancels and shuts down the optimize pool.
+            drop(r);
+            assert!(st.lock().unwrap().cancel_all_calls >= 3);
+            assert_eq!(st.lock().unwrap().shutdown_calls, 1);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 }

@@ -11,13 +11,13 @@
 //!     1. Compositor GPU (`shared == true`): Vulkan Video (non-VP8) -> VA-API (non-NVIDIA).
 //!     2. Awake secondary GPUs (`!suspended`, or explicitly pinned `gpu_device`):
 //!        Vulkan Video (non-VP8) -> VA-API (non-NVIDIA). Never wakes a D3cold laptop dGPU.
-//!     3. Ordered software CPU cascade (`libavcodec`, `libdav1d`, `libvpx`, `libopenh264`).
+//!     3. Software CPU decoder (`libavcodec` from FFmpeg - handles H.264/HEVC/AV1/VP8/VP9).
 //!        Never loads `libcuda` / NVDEC or NVIDIA VA-API in `auto` mode.
 //! - `backend = gpu`:
 //!   1. Compositor GPU: Vulkan Video (non-VP8) -> VA-API (non-NVIDIA).
 //!   2. Secondary GPUs: Vulkan Video (non-VP8) -> VA-API (non-NVIDIA).
 //!      Never falls back to CPU and never loads CUDA/NVDEC.
-//! - `backend = cpu`: ordered software CPU cascade only (never touches `/dev/dri`).
+//! - `backend = cpu`: software CPU decoder only (never touches `/dev/dri`).
 //! - `backend = vulkan` / `vaapi` / `nvdec`: explicit opt-in to that backend only.
 //!
 //! When an earlier decoder opens for the codec and rejects the stream at the first
@@ -25,6 +25,7 @@
 //! the failed decoder first (releasing its VRAM) and cascades through every remaining
 //! candidate automatically before the first frame.
 
+use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -44,19 +45,11 @@ struct NodeInfo {
     suspended: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CpuBackend {
-    Ffmpeg,
-    Dav1d,
-    Vpx,
-    OpenH264,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Candidate {
     Vulkan { node: PathBuf, shared: bool },
     Vaapi { node: PathBuf, shared: bool },
-    Cpu(CpuBackend),
+    Cpu,
     Nvdec { node: PathBuf },
 }
 
@@ -65,10 +58,7 @@ impl Candidate {
         match self {
             Self::Vulkan { .. } => "GPU Vulkan",
             Self::Vaapi { .. } => "GPU VA-API",
-            Self::Cpu(CpuBackend::Ffmpeg) => "CPU FFmpeg",
-            Self::Cpu(CpuBackend::Dav1d) => "CPU dav1d",
-            Self::Cpu(CpuBackend::Vpx) => "CPU libvpx",
-            Self::Cpu(CpuBackend::OpenH264) => "CPU openh264",
+            Self::Cpu => "CPU FFmpeg",
             Self::Nvdec { .. } => "GPU NVDEC",
         }
     }
@@ -83,35 +73,11 @@ impl Candidate {
         let mut dec = match self {
             Self::Vulkan { node, shared } => open_vulkan(info, node, *shared, nv12_mods, gl_uuids)?,
             Self::Vaapi { node, shared } => open_vaapi(&info.codec, node, *shared)?,
-            Self::Cpu(cpu) => open_sw(*cpu, info)?,
+            Self::Cpu => open_sw(info)?,
             Self::Nvdec { node } => open_nvdec(&info.codec, node)?,
         };
         dec.set_output_nv12(cpu_nv12);
         Ok(dec)
-    }
-}
-
-/// Ordered per-codec CPU decoder cascade:
-/// - H.264: FFmpeg (`h264`, all profiles incl. High 10 / 4:2:2 / 4:4:4) -> OpenH264
-/// - HEVC: FFmpeg (`hevc`, 8/10-bit)
-/// - AV1: libdav1d (already mapped in Hyprland, zero extra RSS) -> FFmpeg
-/// - VP8/VP9: libvpx (lightweight, 8/10/12-bit/RGB) -> FFmpeg
-fn cpu_candidates(codec: &Codec) -> Vec<Candidate> {
-    match codec {
-        Codec::H264 => vec![
-            Candidate::Cpu(CpuBackend::Ffmpeg),
-            Candidate::Cpu(CpuBackend::OpenH264),
-        ],
-        Codec::Hevc => vec![Candidate::Cpu(CpuBackend::Ffmpeg)],
-        Codec::Av1 => vec![
-            Candidate::Cpu(CpuBackend::Dav1d),
-            Candidate::Cpu(CpuBackend::Ffmpeg),
-        ],
-        Codec::Vp8 | Codec::Vp9 => vec![
-            Candidate::Cpu(CpuBackend::Vpx),
-            Candidate::Cpu(CpuBackend::Ffmpeg),
-        ],
-        Codec::Other(_) => vec![Candidate::Cpu(CpuBackend::Ffmpeg)],
     }
 }
 
@@ -144,7 +110,7 @@ fn plan_candidates(
 ) -> Vec<Candidate> {
     let codec = &info.codec;
     match backend {
-        Backend::Cpu => cpu_candidates(codec),
+        Backend::Cpu => vec![Candidate::Cpu],
         Backend::Auto => {
             let coded_pixels = u64::from(info.width) * u64::from(info.height);
             let nvidia_compositor = nodes.iter().any(|n| n.shared && n.nvidia);
@@ -157,7 +123,7 @@ fn plan_candidates(
             if prefer_cpu_nv12 {
                 // On NVIDIA with direct GLES3 NV12 upload, <= 720p and 1-frame covers avoid
                 // Vulkan Video VRAM/clock overhead while keeping GPU decoders as spares.
-                plan.extend(cpu_candidates(codec));
+                plan.push(Candidate::Cpu);
             }
             // 1. Compositor GPU first (zero-copy DMA-BUF / OPAQUE_FD, already awake).
             for n in nodes.iter().filter(|n| n.shared) {
@@ -171,8 +137,8 @@ fn plan_candidates(
                 push_zero_cuda_gpu_node(&mut plan, codec, n);
             }
             if !prefer_cpu_nv12 {
-                // 3. Ordered software CPU cascade (zero CUDA/NVDEC).
-                plan.extend(cpu_candidates(codec));
+                // 3. Software CPU decoder (`libavcodec`, zero CUDA/NVDEC).
+                plan.push(Candidate::Cpu);
             }
             plan
         }
@@ -227,8 +193,11 @@ fn plan_candidates(
     }
 }
 
-pub fn open_pipeline(path: &Path, looped: bool, settings: &Settings) -> Result<Pipeline, String> {
-    let demux = open_demuxer(path)?;
+fn open_pipeline_demux(
+    demux: Box<dyn Demuxer>,
+    looped: bool,
+    settings: &Settings,
+) -> Result<Pipeline, String> {
     let single_frame = demux.is_single_frame();
     let (decoder, spares, attempts) =
         open_decoder_with_spares(demux.info(), single_frame, settings)?;
@@ -238,8 +207,20 @@ pub fn open_pipeline(path: &Path, looped: bool, settings: &Settings) -> Result<P
         .with_spares(spares))
 }
 
-fn open_demuxer(path: &Path) -> Result<Box<dyn Demuxer>, String> {
-    super::demux::open(path)
+pub fn open_pipeline(path: &Path, looped: bool, settings: &Settings) -> Result<Pipeline, String> {
+    let demux = super::demux::open(path)?;
+    open_pipeline_demux(demux, looped, settings)
+}
+
+/// Opens a pipeline directly from an already-open seekable `File` (such as a sealed RAM
+/// `memfd` produced by `optimize.rs`), preserving full GPU/CPU backend selection.
+pub fn open_pipeline_file(
+    file: File,
+    looped: bool,
+    settings: &Settings,
+) -> Result<Pipeline, String> {
+    let demux = super::demux::open_file(file)?;
+    open_pipeline_demux(demux, looped, settings)
 }
 
 /// Software decoder thread cap tuned by codec and coded area:
@@ -247,12 +228,9 @@ fn open_demuxer(path: &Path) -> Result<Box<dyn Demuxer>, String> {
 /// - `<= 2560x1440`: `1` for H.264/VP8, `2` for HEVC/VP9/AV1
 /// - `<= 5_000_000` px (`2560x1920`): `1` for H.264 (decodes >120 fps on 1 thread while
 ///   saving ~25 MiB RSS and 2 worker threads vs frame-threading)
-/// - `> 2560x1440` (4K+): `3` for `libdav1d`, `2` for FFmpeg / libvpx
-#[cfg_attr(
-    not(any(feature = "cpu-ffmpeg", feature = "cpu-av1", feature = "cpu-vpx", test)),
-    allow(dead_code)
-)]
-fn sw_thread_cap(which: CpuBackend, codec: &Codec, width: u32, height: u32) -> usize {
+/// - `> 2560x1440` (4K+): `3` for AV1 (`libdav1d` inside `libavcodec`), `2` for other codecs
+#[cfg_attr(not(any(feature = "cpu-ffmpeg", test)), allow(dead_code))]
+fn sw_thread_cap(codec: &Codec, width: u32, height: u32) -> usize {
     let pixels = u64::from(width) * u64::from(height);
     if pixels == 0 {
         match codec {
@@ -268,7 +246,7 @@ fn sw_thread_cap(which: CpuBackend, codec: &Codec, width: u32, height: u32) -> u
         }
     } else if matches!(codec, Codec::H264) && pixels <= 5_000_000 {
         1
-    } else if which == CpuBackend::Dav1d {
+    } else if matches!(codec, Codec::Av1) {
         3
     } else {
         2
@@ -277,12 +255,9 @@ fn sw_thread_cap(which: CpuBackend, codec: &Codec, width: u32, height: u32) -> u
 
 /// Software decoder thread count scaled by codec and frame area so covers don't
 /// allocate redundant frame-threading worker pools or DPB buffers.
-#[cfg_attr(
-    not(any(feature = "cpu-ffmpeg", feature = "cpu-av1", feature = "cpu-vpx", test)),
-    allow(dead_code)
-)]
-fn sw_threads(which: CpuBackend, codec: &Codec, width: u32, height: u32) -> usize {
-    let max = sw_thread_cap(which, codec, width, height);
+#[cfg_attr(not(any(feature = "cpu-ffmpeg", test)), allow(dead_code))]
+fn sw_threads(codec: &Codec, width: u32, height: u32) -> usize {
+    let max = sw_thread_cap(codec, width, height);
     std::thread::available_parallelism().map_or(max.min(2), |n| n.get().clamp(1, max))
 }
 
@@ -456,63 +431,20 @@ fn open_nvdec(codec: &Codec, node: &Path) -> Result<Box<dyn Decoder>, String> {
     }
 }
 
-fn open_sw(which: CpuBackend, info: &VideoInfo) -> Result<Box<dyn Decoder>, String> {
-    #[cfg(any(feature = "cpu-ffmpeg", feature = "cpu-av1", feature = "cpu-vpx"))]
-    let threads = sw_threads(which, &info.codec, info.width, info.height);
-    match which {
-        CpuBackend::Ffmpeg => {
-            #[cfg(feature = "cpu-ffmpeg")]
-            {
-                Ok(Box::new(
-                    super::decode::ffmpeg::FfmpegDecoder::with_threads(&info.codec, threads)?,
-                ))
-            }
-            #[cfg(not(feature = "cpu-ffmpeg"))]
-            {
-                Err(format!(
-                    "FFmpeg CPU decoder is not enabled in this build ({:?})",
-                    info.codec
-                ))
-            }
-        }
-        CpuBackend::Dav1d => {
-            #[cfg(feature = "cpu-av1")]
-            {
-                Ok(Box::new(super::decode::av1::Av1Decoder::with_threads(
-                    threads,
-                )?))
-            }
-            #[cfg(not(feature = "cpu-av1"))]
-            {
-                Err("libdav1d CPU decoder is not enabled in this build".into())
-            }
-        }
-        CpuBackend::Vpx => {
-            #[cfg(feature = "cpu-vpx")]
-            {
-                Ok(Box::new(super::decode::vpx::VpxDecoder::with_threads(
-                    &info.codec,
-                    threads,
-                )?))
-            }
-            #[cfg(not(feature = "cpu-vpx"))]
-            {
-                Err(format!(
-                    "libvpx CPU decoder is not enabled in this build ({:?})",
-                    info.codec
-                ))
-            }
-        }
-        CpuBackend::OpenH264 => {
-            #[cfg(feature = "cpu-h264")]
-            {
-                Ok(Box::new(super::decode::h264::H264Decoder::new()?))
-            }
-            #[cfg(not(feature = "cpu-h264"))]
-            {
-                Err("openh264 CPU decoder is not enabled in this build".into())
-            }
-        }
+fn open_sw(info: &VideoInfo) -> Result<Box<dyn Decoder>, String> {
+    #[cfg(feature = "cpu-ffmpeg")]
+    {
+        let threads = sw_threads(&info.codec, info.width, info.height);
+        Ok(Box::new(
+            super::decode::ffmpeg::FfmpegDecoder::with_threads(&info.codec, threads)?,
+        ))
+    }
+    #[cfg(not(feature = "cpu-ffmpeg"))]
+    {
+        Err(format!(
+            "FFmpeg CPU decoder is not enabled in this build ({:?})",
+            info.codec
+        ))
     }
 }
 
@@ -620,12 +552,11 @@ mod tests {
                     node: PathBuf::from("/dev/dri/renderD129"),
                     shared: false,
                 },
-                Candidate::Cpu(CpuBackend::Ffmpeg),
-                Candidate::Cpu(CpuBackend::OpenH264),
+                Candidate::Cpu,
             ]
         );
 
-        // VP8 skips Vulkan Video, tries non-NVIDIA VA-API then libvpx -> FFmpeg (never CUDA).
+        // VP8 skips Vulkan Video, tries non-NVIDIA VA-API then CPU FFmpeg (never CUDA).
         let vp8 = plan_candidates(&info(Codec::Vp8), false, Backend::Auto, &nodes, false, true);
         assert_eq!(
             vp8,
@@ -634,8 +565,7 @@ mod tests {
                     node: PathBuf::from("/dev/dri/renderD129"),
                     shared: false,
                 },
-                Candidate::Cpu(CpuBackend::Vpx),
-                Candidate::Cpu(CpuBackend::Ffmpeg),
+                Candidate::Cpu,
             ]
         );
 
@@ -653,7 +583,7 @@ mod tests {
                 !hevc.iter().any(|c| matches!(c, Candidate::Nvdec { .. })),
                 "auto must never pull CUDA: {hevc:?}"
             );
-            assert_eq!(hevc.last(), Some(&Candidate::Cpu(CpuBackend::Ffmpeg)));
+            assert_eq!(hevc.last(), Some(&Candidate::Cpu));
         }
 
         // Hybrid laptop with iGPU compositor + D3cold NVIDIA dGPU: tries iGPU Vulkan -> iGPU VA-API
@@ -678,8 +608,7 @@ mod tests {
                     node: PathBuf::from("/dev/dri/renderD128"),
                     shared: true,
                 },
-                Candidate::Cpu(CpuBackend::Ffmpeg),
-                Candidate::Cpu(CpuBackend::OpenH264),
+                Candidate::Cpu,
             ]
         );
     }
@@ -702,8 +631,7 @@ mod tests {
             assert_eq!(
                 plan,
                 vec![
-                    Candidate::Cpu(CpuBackend::Ffmpeg),
-                    Candidate::Cpu(CpuBackend::OpenH264),
+                    Candidate::Cpu,
                     Candidate::Vulkan {
                         node: PathBuf::from("/dev/dri/renderD128"),
                         shared: true,
@@ -730,7 +658,7 @@ mod tests {
             false,
             true,
         );
-        assert_eq!(still_4k[0], Candidate::Cpu(CpuBackend::Ffmpeg));
+        assert_eq!(still_4k[0], Candidate::Cpu);
         assert_eq!(
             still_4k[1],
             Candidate::Vulkan {
@@ -789,7 +717,7 @@ mod tests {
             false,
             true,
         );
-        assert!(!explicit_vk.iter().any(|c| matches!(c, Candidate::Cpu(_))));
+        assert!(!explicit_vk.iter().any(|c| matches!(c, Candidate::Cpu)));
     }
 
     #[test]
@@ -813,7 +741,7 @@ mod tests {
                 },
             ]
         );
-        assert!(!gpu.iter().any(|c| matches!(c, Candidate::Cpu(_))));
+        assert!(!gpu.iter().any(|c| matches!(c, Candidate::Cpu)));
         assert!(!gpu.iter().any(|c| matches!(c, Candidate::Nvdec { .. })));
     }
 
@@ -891,83 +819,43 @@ mod tests {
     }
 
     #[test]
-    fn cpu_mode_plans_ordered_per_codec_spares() {
+    fn cpu_mode_plans_single_ffmpeg_decoder() {
         let nodes = hybrid_nodes();
-        assert_eq!(
-            plan_candidates(&info(Codec::H264), false, Backend::Cpu, &nodes, false, true),
-            vec![
-                Candidate::Cpu(CpuBackend::Ffmpeg),
-                Candidate::Cpu(CpuBackend::OpenH264),
-            ]
-        );
-        assert_eq!(
-            plan_candidates(&info(Codec::Hevc), false, Backend::Cpu, &nodes, false, true),
-            vec![Candidate::Cpu(CpuBackend::Ffmpeg)]
-        );
-        assert_eq!(
-            plan_candidates(&info(Codec::Av1), false, Backend::Cpu, &nodes, false, true),
-            vec![
-                Candidate::Cpu(CpuBackend::Dav1d),
-                Candidate::Cpu(CpuBackend::Ffmpeg),
-            ]
-        );
-        assert_eq!(
-            plan_candidates(&info(Codec::Vp9), false, Backend::Cpu, &nodes, false, true),
-            vec![
-                Candidate::Cpu(CpuBackend::Vpx),
-                Candidate::Cpu(CpuBackend::Ffmpeg),
-            ]
-        );
+        for codec in [Codec::H264, Codec::Hevc, Codec::Av1, Codec::Vp8, Codec::Vp9] {
+            assert_eq!(
+                plan_candidates(&info(codec), false, Backend::Cpu, &nodes, false, true),
+                vec![Candidate::Cpu]
+            );
+        }
     }
 
     #[test]
     fn sw_threads_scales_with_codec_and_resolution() {
         // <= 1080p: 1 thread for all codecs (0 frame-thread latency / DPB overhead).
-        for (which, codec) in [
-            (CpuBackend::Ffmpeg, Codec::H264),
-            (CpuBackend::Ffmpeg, Codec::Hevc),
-            (CpuBackend::Vpx, Codec::Vp8),
-            (CpuBackend::Vpx, Codec::Vp9),
-            (CpuBackend::Dav1d, Codec::Av1),
-        ] {
-            assert_eq!(sw_thread_cap(which, &codec, 1280, 720), 1);
-            assert_eq!(sw_thread_cap(which, &codec, 1920, 1080), 1);
-            assert_eq!(sw_threads(which, &codec, 1920, 1080), 1);
+        for codec in [Codec::H264, Codec::Hevc, Codec::Vp8, Codec::Vp9, Codec::Av1] {
+            assert_eq!(sw_thread_cap(&codec, 1280, 720), 1);
+            assert_eq!(sw_thread_cap(&codec, 1920, 1080), 1);
+            assert_eq!(sw_threads(&codec, 1920, 1080), 1);
         }
 
         // 1440p: 1 for H.264/VP8, 2 for HEVC/VP9/AV1.
-        assert_eq!(
-            sw_thread_cap(CpuBackend::Ffmpeg, &Codec::H264, 2560, 1440),
-            1
-        );
-        assert_eq!(
-            sw_thread_cap(CpuBackend::Ffmpeg, &Codec::H264, 2560, 1920),
-            1
-        );
-        assert_eq!(sw_thread_cap(CpuBackend::Vpx, &Codec::Vp8, 2560, 1440), 1);
-        assert_eq!(
-            sw_thread_cap(CpuBackend::Ffmpeg, &Codec::Hevc, 2560, 1440),
-            2
-        );
-        assert_eq!(sw_thread_cap(CpuBackend::Vpx, &Codec::Vp9, 2560, 1440), 2);
-        assert_eq!(sw_thread_cap(CpuBackend::Dav1d, &Codec::Av1, 2560, 1440), 2);
+        assert_eq!(sw_thread_cap(&Codec::H264, 2560, 1440), 1);
+        assert_eq!(sw_thread_cap(&Codec::H264, 2560, 1920), 1);
+        assert_eq!(sw_thread_cap(&Codec::Vp8, 2560, 1440), 1);
+        assert_eq!(sw_thread_cap(&Codec::Hevc, 2560, 1440), 2);
+        assert_eq!(sw_thread_cap(&Codec::Vp9, 2560, 1440), 2);
+        assert_eq!(sw_thread_cap(&Codec::Av1, 2560, 1440), 2);
 
-        // 4K: 2 for FFmpeg/libvpx, 3 for libdav1d.
-        assert_eq!(
-            sw_thread_cap(CpuBackend::Ffmpeg, &Codec::H264, 3840, 2160),
-            2
-        );
-        assert_eq!(
-            sw_thread_cap(CpuBackend::Ffmpeg, &Codec::Hevc, 3840, 2160),
-            2
-        );
-        assert_eq!(sw_thread_cap(CpuBackend::Vpx, &Codec::Vp9, 3840, 2160), 2);
-        assert_eq!(sw_thread_cap(CpuBackend::Dav1d, &Codec::Av1, 3840, 2160), 3);
+        // 4K: 2 for H.264/HEVC/VP9, 3 for AV1 (`libdav1d` inside `libavcodec`).
+        assert_eq!(sw_thread_cap(&Codec::H264, 3840, 2160), 2);
+        assert_eq!(sw_thread_cap(&Codec::Hevc, 3840, 2160), 2);
+        assert_eq!(sw_thread_cap(&Codec::Vp9, 3840, 2160), 2);
+        assert_eq!(sw_thread_cap(&Codec::Av1, 3840, 2160), 3);
 
         // Unknown dimensions fall back conservatively.
-        assert_eq!(sw_thread_cap(CpuBackend::Ffmpeg, &Codec::H264, 0, 0), 1);
-        assert_eq!(sw_thread_cap(CpuBackend::Ffmpeg, &Codec::Hevc, 0, 0), 2);
-        assert!((1..=3).contains(&sw_threads(CpuBackend::Dav1d, &Codec::Av1, 3840, 2160)));
+        assert_eq!(sw_thread_cap(&Codec::H264, 0, 0), 1);
+        assert_eq!(sw_thread_cap(&Codec::Hevc, 0, 0), 2);
+        assert!((1..=3).contains(&sw_threads(&Codec::Av1, 3840, 2160)));
     }
 }
 
@@ -1062,22 +950,22 @@ mod real {
         assert!(last.unwrap() > std::time::Duration::from_secs(10));
     }
 
-    #[cfg(any(feature = "cpu-ffmpeg", feature = "cpu-h264"))]
+    #[cfg(feature = "cpu-ffmpeg")]
     #[test]
     fn h264_mp4_decodes_on_cpu() {
-        run_cpu("h264.mp4", &["ffmpeg H.264 (CPU)", "openh264 (CPU)"]);
+        run_cpu("h264.mp4", &["ffmpeg H.264 (CPU)"]);
     }
 
-    #[cfg(any(feature = "cpu-vpx", feature = "cpu-ffmpeg"))]
+    #[cfg(feature = "cpu-ffmpeg")]
     #[test]
     fn vp9_webm_decodes_on_cpu() {
-        run_cpu("vp9.webm", &["libvpx VP9 (CPU)", "ffmpeg VP9 (CPU)"]);
+        run_cpu("vp9.webm", &["ffmpeg VP9 (CPU)"]);
     }
 
-    #[cfg(any(feature = "cpu-av1", feature = "cpu-ffmpeg"))]
+    #[cfg(feature = "cpu-ffmpeg")]
     #[test]
     fn av1_mp4_decodes_on_cpu() {
-        run_cpu("av1.mp4", &["libdav1d (CPU)", "ffmpeg AV1 (CPU)"]);
+        run_cpu("av1.mp4", &["ffmpeg AV1 (CPU)"]);
     }
 
     #[cfg(all(any(feature = "vulkan", feature = "vaapi"), target_os = "linux"))]

@@ -1,10 +1,10 @@
 //! Converts H.264/HEVC from container format to Annex-B.
 //!
 //! MP4 and Matroska store H.264/HEVC as "length + NAL" (AVCC/HVCC format), with
-//! parameter sets (SPS/PPS/VPS) kept separately in avcC/hvcC. Decoders (openh264, VA-API
-//! parsers) expect Annex-B: `00 00 00 01` + NAL, with parameter sets in-stream before
-//! each keyframe. The avcC/hvcC layouts are the same in both containers, so
-//! we parse them here ourselves from raw bytes.
+//! parameter sets (SPS/PPS/VPS) kept separately in avcC/hvcC. Decoders (`libavcodec`,
+//! Vulkan Video, VA-API) expect Annex-B: `00 00 00 01` + NAL, with parameter sets
+//! in-stream before each keyframe. The avcC/hvcC layouts are the same in both
+//! containers, so we parse them here ourselves from raw bytes.
 
 const START_CODE: [u8; 4] = [0, 0, 0, 1];
 
@@ -386,6 +386,307 @@ pub fn vp8_is_keyframe(sample: &[u8]) -> bool {
     sample.first().is_some_and(|b0| (b0 & 1) == 0)
 }
 
+/// Compact summary extracted from an H.264 SPS NAL unit (ISO/IEC 14496-10, 7.3.2.1.1)
+/// for fast `< 1 ms` optimization pre-checks without spawning `ffprobe`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct H264SpsSummary {
+    pub profile_idc: u8,
+    pub chroma_format_idc: u8,
+    pub bit_depth: u8,
+    pub max_num_ref_frames: u8,
+    pub max_num_reorder_frames: Option<u8>,
+    pub max_dec_frame_buffering: Option<u8>,
+}
+
+struct BitReader<'a> {
+    buf: &'a [u8],
+    bit_pos: usize,
+}
+
+impl<'a> BitReader<'a> {
+    fn new(buf: &'a [u8]) -> Self {
+        Self { buf, bit_pos: 0 }
+    }
+
+    fn bit(&mut self) -> Option<bool> {
+        let byte = *self.buf.get(self.bit_pos >> 3)?;
+        let shift = 7 - (self.bit_pos & 7);
+        self.bit_pos += 1;
+        Some(((byte >> shift) & 1) != 0)
+    }
+
+    fn bits(&mut self, n: usize) -> Option<u32> {
+        if n > 32 {
+            return None;
+        }
+        let mut v = 0u32;
+        for _ in 0..n {
+            v = (v << 1) | u32::from(self.bit()?);
+        }
+        Some(v)
+    }
+
+    fn skip(&mut self, n: usize) -> Option<()> {
+        let next = self.bit_pos.checked_add(n)?;
+        if next > self.buf.len().saturating_mul(8) {
+            return None;
+        }
+        self.bit_pos = next;
+        Some(())
+    }
+
+    fn ue(&mut self) -> Option<u32> {
+        let mut zeros = 0usize;
+        while !self.bit()? {
+            zeros += 1;
+            if zeros > 31 {
+                return None;
+            }
+        }
+        if zeros == 0 {
+            return Some(0);
+        }
+        let suffix = self.bits(zeros)?;
+        (1u32.checked_shl(zeros as u32)? - 1).checked_add(suffix)
+    }
+
+    fn se(&mut self) -> Option<i32> {
+        let code = u64::from(self.ue()?);
+        let mag = code.div_ceil(2) as i64;
+        let val = if code & 1 == 1 { mag } else { -mag };
+        i32::try_from(val).ok()
+    }
+}
+
+fn unescape_rbsp(nal: &[u8]) -> Vec<u8> {
+    let cap = nal.len().min(4096);
+    let mut out = Vec::with_capacity(cap);
+    let mut zeros = 0u8;
+    for &b in &nal[..cap] {
+        if zeros >= 2 && b == 3 {
+            zeros = 0;
+            continue;
+        }
+        out.push(b);
+        zeros = if b == 0 { zeros.saturating_add(1) } else { 0 };
+    }
+    out
+}
+
+fn skip_scaling_list(r: &mut BitReader<'_>, size: usize) -> Option<()> {
+    let mut last_scale = 8i32;
+    let mut next_scale = 8i32;
+    for _ in 0..size {
+        if next_scale != 0 {
+            let delta = r.se()?;
+            if !(-128..=127).contains(&delta) {
+                return None;
+            }
+            next_scale = (i64::from(last_scale) + i64::from(delta) + 256).rem_euclid(256) as i32;
+        }
+        if next_scale != 0 {
+            last_scale = next_scale;
+        }
+    }
+    Some(())
+}
+
+fn skip_hrd_parameters(r: &mut BitReader<'_>) -> Option<()> {
+    let cpb_cnt_minus1 = r.ue()?;
+    if cpb_cnt_minus1 > 31 {
+        return None;
+    }
+    r.skip(8)?; // bit_rate_scale(4) + cpb_size_scale(4)
+    for _ in 0..=cpb_cnt_minus1 {
+        r.ue()?; // bit_rate_value_minus1
+        r.ue()?; // cpb_size_value_minus1
+        r.bit()?; // cbr_flag
+    }
+    r.skip(20) // initial_cpb(5) + cpb_removal(5) + dpb_output(5) + time_offset(5)
+}
+
+/// Parses key fields from a single raw H.264 SPS NAL unit (without Annex-B start code).
+pub fn parse_h264_sps_summary(sps_nal: &[u8]) -> Option<H264SpsSummary> {
+    if sps_nal.len() < 4 || (sps_nal[0] & 0x1f) != 7 {
+        return None;
+    }
+    let rbsp = unescape_rbsp(&sps_nal[1..]);
+    let mut r = BitReader::new(&rbsp);
+    let profile_idc = r.bits(8)? as u8;
+    let _constraint_flags = r.bits(8)?;
+    let _level_idc = r.bits(8)?;
+    let _sps_id = r.ue()?;
+
+    let mut chroma_format_idc = 1u8;
+    let mut bit_depth_luma = 8u8;
+    let mut bit_depth_chroma = 8u8;
+    if matches!(
+        profile_idc,
+        100 | 110 | 122 | 244 | 44 | 83 | 86 | 118 | 128 | 138 | 139 | 134 | 135
+    ) {
+        let cf = r.ue()?;
+        if cf > 3 {
+            return None;
+        }
+        chroma_format_idc = cf as u8;
+        if chroma_format_idc == 3 {
+            let _separate_colour_plane = r.bit()?;
+        }
+        let bdl = r.ue()?;
+        let bdc = r.ue()?;
+        if bdl > 8 || bdc > 8 {
+            return None;
+        }
+        bit_depth_luma = 8 + bdl as u8;
+        bit_depth_chroma = 8 + bdc as u8;
+        let _qpprime = r.bit()?;
+        if r.bit()? {
+            let lists = if chroma_format_idc != 3 { 8 } else { 12 };
+            for i in 0..lists {
+                if r.bit()? {
+                    skip_scaling_list(&mut r, if i < 6 { 16 } else { 64 })?;
+                }
+            }
+        }
+    }
+
+    let _log2_max_frame_num = r.ue()?;
+    let poc_type = r.ue()?;
+    match poc_type {
+        0 => {
+            r.ue()?;
+        }
+        1 => {
+            r.bit()?;
+            r.se()?;
+            r.se()?;
+            let n = r.ue()?;
+            if n > 255 {
+                return None;
+            }
+            for _ in 0..n {
+                r.se()?;
+            }
+        }
+        2 => {}
+        _ => return None,
+    }
+
+    let max_num_ref_frames = r.ue()?.min(255) as u8;
+    let mut max_num_reorder_frames = (profile_idc == 66 || poc_type == 2).then_some(0);
+    let mut max_dec_frame_buffering = None;
+
+    // Parse remaining SPS + VUI best-effort so truncated VUI still returns core profile/refs.
+    let vui_result = (|| -> Option<(Option<u8>, Option<u8>)> {
+        r.bit()?; // gaps_in_frame_num_value_allowed_flag
+        r.ue()?; // pic_width_in_mbs_minus1
+        r.ue()?; // pic_height_in_map_units_minus1
+        if !r.bit()? {
+            r.bit()?; // mb_adaptive_frame_field_flag
+        }
+        r.bit()?; // direct_8x8_inference_flag
+        if r.bit()? {
+            r.ue()?;
+            r.ue()?;
+            r.ue()?;
+            r.ue()?;
+        }
+        if !r.bit()? {
+            return Some((max_num_reorder_frames, None));
+        }
+        // vui_parameters()
+        if r.bit()? && r.bits(8)? == 255 {
+            r.skip(32)?; // sar_width(16) + sar_height(16)
+        }
+        if r.bit()? {
+            r.bit()?; // overscan_appropriate_flag
+        }
+        if r.bit()? {
+            r.skip(4)?; // video_format(3) + video_full_range_flag(1)
+            if r.bit()? {
+                r.skip(24)?; // primaries(8) + transfer(8) + matrix(8)
+            }
+        }
+        if r.bit()? {
+            r.ue()?;
+            r.ue()?;
+        }
+        if r.bit()? {
+            r.skip(65)?; // num_units_in_tick(32) + time_scale(32) + fixed_frame_rate(1)
+        }
+        let nal_hrd = r.bit()?;
+        if nal_hrd {
+            skip_hrd_parameters(&mut r)?;
+        }
+        let vcl_hrd = r.bit()?;
+        if vcl_hrd {
+            skip_hrd_parameters(&mut r)?;
+        }
+        if nal_hrd || vcl_hrd {
+            r.bit()?; // low_delay_hrd_flag
+        }
+        r.bit()?; // pic_struct_present_flag
+        if r.bit()? {
+            // bitstream_restriction_flag
+            r.bit()?; // motion_vectors_over_pic_boundaries_flag
+            r.ue()?; // max_bytes_per_pic_denom
+            r.ue()?; // max_bits_per_mb_denom
+            r.ue()?; // log2_max_mv_length_horizontal
+            r.ue()?; // log2_max_mv_length_vertical
+            let reorder = r.ue()?.min(255) as u8;
+            let dpb = r.ue()?.min(255) as u8;
+            return Some((Some(reorder), Some(dpb)));
+        }
+        Some((max_num_reorder_frames, None))
+    })();
+    if let Some((reorder, dpb)) = vui_result {
+        max_num_reorder_frames = reorder;
+        max_dec_frame_buffering = dpb;
+    }
+
+    Some(H264SpsSummary {
+        profile_idc,
+        chroma_format_idc,
+        bit_depth: bit_depth_luma.max(bit_depth_chroma),
+        max_num_ref_frames,
+        max_num_reorder_frames,
+        max_dec_frame_buffering,
+    })
+}
+
+/// Extracts `(bit_depth, chroma_420)` from an `HEVCDecoderConfigurationRecord` (`hvcC`).
+pub fn hvcc_bit_depth_and_chroma(raw: &[u8]) -> Option<(u8, bool)> {
+    if raw.len() < 19 || raw[0] != 1 {
+        return None;
+    }
+    let chroma_format_idc = raw[16] & 0x03;
+    let luma_depth = 8 + (raw[17] & 0x07);
+    let chroma_depth = 8 + (raw[18] & 0x07);
+    Some((luma_depth.max(chroma_depth), chroma_format_idc == 1))
+}
+
+/// Extracts `(bit_depth, chroma_420)` from an `AV1CodecConfigurationRecord` (`av1C`).
+pub fn av1c_bit_depth_and_chroma(raw: &[u8]) -> Option<(u8, bool)> {
+    if raw.len() < 4 || raw[0] != 0x81 {
+        return None;
+    }
+    let seq_profile = raw[1] >> 5;
+    let high_bitdepth = (raw[2] & 0x40) != 0;
+    let twelve_bit = (raw[2] & 0x20) != 0;
+    let monochrome = (raw[2] & 0x10) != 0;
+    let sub_x = (raw[2] & 0x08) != 0;
+    let sub_y = (raw[2] & 0x04) != 0;
+    let bit_depth = if twelve_bit {
+        12
+    } else if high_bitdepth {
+        10
+    } else {
+        8
+    };
+    let chroma_420 = !monochrome && sub_x && sub_y && seq_profile == 0;
+    Some((bit_depth, chroma_420))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -594,5 +895,174 @@ mod tests {
         // VP8: bit 0 == 0 is keyframe
         assert!(vp8_is_keyframe(&[0x10]));
         assert!(!vp8_is_keyframe(&[0x11]));
+    }
+
+    #[test]
+    fn h264_sps_summary_parses_high_refs_and_high10_and_444() {
+        // Real x264 High 8-bit 4:2:0 refs=1, bf=0, dpb=1 SPS (640x360) encoded with
+        // minimal VUI restriction. Build synthetic bitstreams directly so tests are
+        // hermetic and verify every branch (profile, chroma, bit_depth, refs, VUI).
+        struct BitWriter {
+            bytes: Vec<u8>,
+            cur: u8,
+            bits: u8,
+        }
+        impl BitWriter {
+            fn new() -> Self {
+                Self {
+                    bytes: Vec::new(),
+                    cur: 0,
+                    bits: 0,
+                }
+            }
+            fn bit(&mut self, v: bool) {
+                self.cur = (self.cur << 1) | u8::from(v);
+                self.bits += 1;
+                if self.bits == 8 {
+                    self.bytes.push(self.cur);
+                    self.cur = 0;
+                    self.bits = 0;
+                }
+            }
+            fn u(&mut self, n: usize, val: u32) {
+                for i in (0..n).rev() {
+                    self.bit(((val >> i) & 1) != 0);
+                }
+            }
+            fn ue(&mut self, val: u32) {
+                let code = val + 1;
+                let leading = 31 - code.leading_zeros();
+                for _ in 0..leading {
+                    self.bit(false);
+                }
+                self.u((leading + 1) as usize, code);
+            }
+            fn finish(mut self) -> Vec<u8> {
+                self.bit(true); // rbsp_stop_one_bit
+                while self.bits != 0 {
+                    self.bit(false);
+                }
+                let mut nal = vec![0x67u8];
+                // Insert emulation-prevention 0x03 where needed to exercise unescape_rbsp.
+                let mut zeros = 0u8;
+                for b in self.bytes {
+                    if zeros >= 2 && b <= 3 {
+                        nal.push(3);
+                        zeros = 0;
+                    }
+                    nal.push(b);
+                    zeros = if b == 0 { zeros.saturating_add(1) } else { 0 };
+                }
+                nal
+            }
+        }
+
+        let make_sps =
+            |profile: u8, chroma: u8, bd_minus8: u32, refs: u32, reord: u32, dpb: u32| {
+                let mut w = BitWriter::new();
+                w.u(8, u32::from(profile));
+                w.u(8, 0);
+                w.u(8, 40);
+                w.ue(0); // sps_id
+                if matches!(profile, 100 | 110 | 122 | 244) {
+                    w.ue(u32::from(chroma));
+                    if chroma == 3 {
+                        w.bit(false);
+                    }
+                    w.ue(bd_minus8);
+                    w.ue(bd_minus8);
+                    w.bit(false); // qpprime
+                    w.bit(false); // scaling_matrix
+                }
+                w.ue(0); // log2_max_frame_num_minus4
+                w.ue(0); // poc_type = 0
+                w.ue(2); // log2_max_pic_order_cnt_lsb_minus4
+                w.ue(refs);
+                w.bit(false); // gaps
+                w.ue(119); // 1920
+                w.ue(67); // 1088
+                w.bit(true); // frame_mbs_only
+                w.bit(true); // direct_8x8
+                w.bit(false); // cropping
+                w.bit(true); // vui_parameters_present
+                w.bit(false); // aspect_ratio
+                w.bit(false); // overscan
+                w.bit(false); // video_signal
+                w.bit(false); // chroma_loc
+                w.bit(false); // timing
+                w.bit(false); // nal_hrd
+                w.bit(false); // vcl_hrd
+                w.bit(false); // pic_struct
+                w.bit(true); // bitstream_restriction
+                w.bit(true); // motion_vectors
+                w.ue(0);
+                w.ue(0);
+                w.ue(11);
+                w.ue(11);
+                w.ue(reord);
+                w.ue(dpb);
+                w.finish()
+            };
+
+        let opt = parse_h264_sps_summary(&make_sps(100, 1, 0, 1, 0, 1)).unwrap();
+        assert_eq!(
+            opt,
+            H264SpsSummary {
+                profile_idc: 100,
+                chroma_format_idc: 1,
+                bit_depth: 8,
+                max_num_ref_frames: 1,
+                max_num_reorder_frames: Some(0),
+                max_dec_frame_buffering: Some(1),
+            }
+        );
+
+        let high10 = parse_h264_sps_summary(&make_sps(110, 1, 2, 4, 2, 4)).unwrap();
+        assert_eq!(high10.profile_idc, 110);
+        assert_eq!(high10.bit_depth, 10);
+        assert_eq!(high10.chroma_format_idc, 1);
+        assert_eq!(high10.max_num_ref_frames, 4);
+        assert_eq!(high10.max_num_reorder_frames, Some(2));
+        assert_eq!(high10.max_dec_frame_buffering, Some(4));
+
+        let yuv444 = parse_h264_sps_summary(&make_sps(244, 3, 0, 5, 2, 5)).unwrap();
+        assert_eq!(yuv444.profile_idc, 244);
+        assert_eq!(yuv444.chroma_format_idc, 3);
+        assert_eq!(yuv444.bit_depth, 8);
+        assert_eq!(yuv444.max_num_ref_frames, 5);
+
+        // Non-SPS or truncated returns None cleanly without panicking.
+        assert_eq!(parse_h264_sps_summary(&[0x68, 0, 0, 0]), None);
+        assert_eq!(parse_h264_sps_summary(&[0x67, 100]), None);
+    }
+
+    #[test]
+    fn hvcc_and_av1c_bit_depth_and_chroma_parse_correctly() {
+        let mut hvcc10 = vec![0u8; 23];
+        hvcc10[0] = 1;
+        hvcc10[16] = 0xfc | 1; // 4:2:0
+        hvcc10[17] = 0xf8 | 2; // 10-bit luma
+        hvcc10[18] = 0xf8 | 2; // 10-bit chroma
+        assert_eq!(hvcc_bit_depth_and_chroma(&hvcc10), Some((10, true)));
+
+        let mut hvcc444 = hvcc10;
+        hvcc444[16] = 0xfc | 3; // 4:4:4
+        hvcc444[17] = 0xf8; // 8-bit
+        hvcc444[18] = 0xf8;
+        assert_eq!(hvcc_bit_depth_and_chroma(&hvcc444), Some((8, false)));
+
+        // av1C: Main 8-bit 4:2:0 vs Main 10-bit 4:2:0 vs High 8-bit 4:4:4
+        assert_eq!(
+            av1c_bit_depth_and_chroma(&[0x81, 0x04, 0x0c, 0x00]),
+            Some((8, true))
+        );
+        assert_eq!(
+            av1c_bit_depth_and_chroma(&[0x81, 0x04, 0x4c, 0x00]),
+            Some((10, true))
+        );
+        assert_eq!(
+            av1c_bit_depth_and_chroma(&[0x81, 0x24, 0x00, 0x00]),
+            Some((8, false))
+        );
     }
 }

@@ -168,6 +168,23 @@ pub fn open(play: &PlayParams, settings: &Settings) -> Result<Box<dyn Source>, M
     })
 }
 
+/// Open an already-opened video file (e.g. a sealed `memfd` or cached optimized MP4),
+/// preserving `play.path` for diagnostics without checking its path extension.
+pub fn open_video_file(
+    file: std::fs::File,
+    play: &PlayParams,
+    settings: &Settings,
+) -> Result<Box<dyn Source>, MediaError> {
+    Ok(Box::new(video::VideoSource::open_file(
+        file,
+        &play.path,
+        play.speed,
+        play.looped,
+        settings,
+        play.max_fps,
+    )?))
+}
+
 /// Small helper for sources: milliseconds to Duration without overflow.
 pub(crate) fn ms(v: u64) -> Duration {
     Duration::from_millis(v)

@@ -33,7 +33,7 @@
         pkgs.hyprlandPlugins.mkHyprlandPlugin {
           hyprland = hyprlandPkg;
           pluginName = "noshare-cover";
-          version = "2.4.0";
+          version = "2.4.1";
           src = self;
 
           # Rust deps from Cargo.lock, no network needed in the sandbox
@@ -45,15 +45,13 @@
           ];
           enableParallelBuilding = true;
 
-          # Runtime decoders and GPU loaders are dlopen-ed; on NixOS they can't be found
-          # by soname alone, so embed store paths (the plugin keeps working if any backend
-          # is unused, falling back to other decoders). lib.getLib handles multi-output
-          # packages like ffmpeg-headless whose default output is `bin`.
+          # Runtime decoder/GPU loaders are dlopen-ed and the ffmpeg CLI runs background video
+          # optimization; on NixOS they can't be found by soname or PATH alone, so embed store
+          # paths (the plugin keeps working if any backend is unused, falling back cleanly).
+          # lib.getLib / lib.getBin handle multi-output packages like ffmpeg-headless cleanly.
           env = {
             NSC_LIB_AVCODEC = "${lib.getLib pkgs.ffmpeg-headless}/lib/libavcodec.so";
-            NSC_LIB_DAV1D = "${lib.getLib pkgs.dav1d}/lib/libdav1d.so.7";
-            NSC_LIB_OPENH264 = "${lib.getLib pkgs.openh264}/lib/libopenh264.so";
-            NSC_LIB_VPX = "${lib.getLib pkgs.libvpx}/lib/libvpx.so";
+            NSC_FFMPEG_BIN = "${lib.getBin pkgs.ffmpeg-headless}/bin/ffmpeg";
             NSC_LIB_VULKAN = "${lib.getLib pkgs.vulkan-loader}/lib/libvulkan.so.1";
             NSC_LIB_VA = "${lib.getLib pkgs.libva}/lib/libva.so.2";
             NSC_LIB_VA_DRM = "${lib.getLib pkgs.libva}/lib/libva-drm.so.2";
@@ -61,23 +59,28 @@
           };
 
           # Remove any local .so in the tree so make doesn't treat it as up to date,
-          # and fail loudly if a nixpkgs output split or soname bump breaks any dlopen path.
+          # and fail loudly if a nixpkgs output split or soname bump breaks any runtime path.
           preBuild = ''
             rm -f libnoshare-cover.so
-            for var in NSC_LIB_AVCODEC NSC_LIB_DAV1D NSC_LIB_OPENH264 NSC_LIB_VPX NSC_LIB_VULKAN NSC_LIB_VA NSC_LIB_VA_DRM NSC_LIB_GBM; do
+            for var in NSC_LIB_AVCODEC NSC_LIB_VULKAN NSC_LIB_VA NSC_LIB_VA_DRM NSC_LIB_GBM; do
               p="''${!var}"
               if [ ! -e "$p" ]; then
                 echo "noshare-cover: $var=$p does not exist" >&2
                 exit 1
               fi
             done
+            if [ ! -x "$NSC_FFMPEG_BIN" ]; then
+              echo "noshare-cover: NSC_FFMPEG_BIN=$NSC_FFMPEG_BIN is not executable" >&2
+              exit 1
+            fi
           '';
           makeFlags = [ "prefix=${placeholder "out"}" ];
 
           doCheck = true;
           checkPhase = ''
             runHook preCheck
-            cargo test --release --locked --offline --workspace
+            PATH="${lib.getBin pkgs.ffmpeg-headless}/bin:$PATH" \
+              cargo test --release --locked --offline --workspace
             runHook postCheck
           '';
 

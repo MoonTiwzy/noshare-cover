@@ -1,6 +1,6 @@
 [package]
 name = "noshare-cover-gpu"
-version = "2.4.0"
+version = "2.4.1"
 edition = "2024"
 description = "GPU decode helper (Vulkan Video + VA-API) for noshare-cover, loaded at runtime via dlopen"
 license = "GPL-3.0-only"

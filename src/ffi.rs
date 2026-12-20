@@ -198,6 +198,8 @@ pub struct NscSettings {
     pub no_file: bool,
     /// Compositor supports direct GLES NV12 (R8+RG8) CPU covers.
     pub cpu_nv12: bool,
+    /// Non-zero enables background optimization of heavy video covers.
+    pub optimize: u8,
     /// Output frame-rate cap (`0` = native/unlimited, clamped `0..=240`).
     pub max_fps: u16,
     pub speed: f64,
@@ -205,6 +207,8 @@ pub struct NscSettings {
     pub gpu_device: *const c_char,
     /// Device number (`st_rdev`) of the DRM node the compositor draws with, 0 if unknown.
     pub render_dev: u64,
+    /// Optional persistent cache dir for optimized videos (NULL or "" = RAM-only memfd).
+    pub optimize_cache_dir: *const c_char,
 }
 
 /// Overrides from a window rule (NULL = field not set in the rule) and the size the
@@ -266,11 +270,13 @@ const _: () = {
     assert!(std::mem::offset_of!(NscFrame, planes) == 60);
     assert!(std::mem::offset_of!(NscFrame, buffer_id) == 112);
     assert!(std::mem::size_of::<NscPlane>() == 12);
-    assert!(std::mem::size_of::<NscSettings>() == 48);
+    assert!(std::mem::size_of::<NscSettings>() == 56);
     assert!(std::mem::offset_of!(NscSettings, cpu_nv12) == 10);
+    assert!(std::mem::offset_of!(NscSettings, optimize) == 11);
     assert!(std::mem::offset_of!(NscSettings, max_fps) == 12);
     assert!(std::mem::offset_of!(NscSettings, speed) == 16);
     assert!(std::mem::offset_of!(NscSettings, render_dev) == 40);
+    assert!(std::mem::offset_of!(NscSettings, optimize_cache_dir) == 48);
     assert!(std::mem::size_of::<NscPlayRequest>() == 40);
     assert!(std::mem::offset_of!(NscPlayRequest, width) == 24);
     assert!(std::mem::offset_of!(NscPlayRequest, rule_fps) == 32);
@@ -344,11 +350,13 @@ pub unsafe extern "C" fn nsc_set_settings(s: *const NscSettings) {
             looped: s.looped,
             no_file: s.no_file,
             cpu_nv12: s.cpu_nv12,
+            optimize: s.optimize != 0,
             max_fps: s.max_fps,
             speed: s.speed,
             backend: unsafe { str_or_empty(s.backend) },
             gpu_device: unsafe { str_or_empty(s.gpu_device) },
             render_dev: s.render_dev,
+            optimize_cache_dir: unsafe { str_or_empty(s.optimize_cache_dir) },
         };
         let (settings, err) = Settings::from_raw(&raw);
         let reset = {
@@ -852,11 +860,13 @@ mod tests {
         assert_eq!(offset_of!(NscFrame, modifier), 48);
         assert_eq!(offset_of!(NscFrame, planes), 60);
         assert_eq!(size_of::<NscPlane>(), 12);
-        assert_eq!(size_of::<NscSettings>(), 48);
+        assert_eq!(size_of::<NscSettings>(), 56);
         assert_eq!(offset_of!(NscSettings, cpu_nv12), 10);
+        assert_eq!(offset_of!(NscSettings, optimize), 11);
         assert_eq!(offset_of!(NscSettings, max_fps), 12);
-        assert_eq!(offset_of!(NscSettings, render_dev), 40);
         assert_eq!(offset_of!(NscSettings, speed), 16);
+        assert_eq!(offset_of!(NscSettings, render_dev), 40);
+        assert_eq!(offset_of!(NscSettings, optimize_cache_dir), 48);
         assert_eq!(size_of::<NscPlayRequest>(), 40);
         assert_eq!(offset_of!(NscPlayRequest, width), 24);
         assert_eq!(offset_of!(NscPlayRequest, rule_fps), 32);
@@ -977,11 +987,13 @@ mod tests {
             looped: true,
             no_file: false,
             cpu_nv12: false,
+            optimize: 1,
             max_fps: 0,
             speed: 1.0,
             backend: backend.as_ptr(),
             gpu_device: std::ptr::null(),
             render_dev: 0,
+            optimize_cache_dir: std::ptr::null(),
         };
         unsafe { nsc_set_settings(&settings) };
         let epoch = nsc_epoch();

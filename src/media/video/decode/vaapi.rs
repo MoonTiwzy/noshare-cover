@@ -247,7 +247,7 @@ mod tests {
     }
 
     /// The pixels of a frame in video memory, as BGRA.
-    #[cfg(all(any(nsc_gpu_incbin, nsc_gpu_embedded), feature = "cpu-h264"))]
+    #[cfg(all(any(nsc_gpu_incbin, nsc_gpu_embedded), feature = "cpu-ffmpeg"))]
     fn read_back(dec: &VaapiDecoder, d: &crate::frame::DmaBufFrame) -> Vec<u8> {
         let mut px = vec![0u8; (d.width * d.height * 4) as usize];
         // SAFETY: handle is alive; the buffer is as large as said. Strip the
@@ -264,7 +264,7 @@ mod tests {
     }
 
     /// Mean absolute difference of the colour channels of two BGRA pictures.
-    #[cfg(all(any(nsc_gpu_incbin, nsc_gpu_embedded), feature = "cpu-h264"))]
+    #[cfg(all(any(nsc_gpu_incbin, nsc_gpu_embedded), feature = "cpu-ffmpeg"))]
     fn mean_diff(a: &[u8], b: &[u8]) -> f64 {
         let sum: u64 = a
             .as_chunks::<4>()
@@ -279,10 +279,10 @@ mod tests {
     /// A frame converted by the GPU's video processor is the picture the CPU path makes
     /// of it: same matrix, same range, no other colour mapping. On the render node in
     /// NSC_TEST_GPU with the clips in NSC_TEST_MEDIA; skipped without them.
-    #[cfg(all(any(nsc_gpu_incbin, nsc_gpu_embedded), feature = "cpu-h264"))]
+    #[cfg(all(any(nsc_gpu_incbin, nsc_gpu_embedded), feature = "cpu-ffmpeg"))]
     #[test]
     fn a_frame_in_video_memory_looks_like_the_cpu_one() {
-        use crate::media::video::decode::h264::H264Decoder;
+        use crate::media::video::decode::ffmpeg::FfmpegDecoder;
         use crate::media::video::demux;
         use std::time::Duration;
         let (Some(node), Some(dir)) = (
@@ -298,13 +298,13 @@ mod tests {
         let mut gpu = VaapiDecoder::new(&Codec::H264, &node, true).unwrap();
         let (on, why) = gpu.in_video_memory();
         assert!(on, "no video processor on {}: {why}", node.display());
-        let Ok(mut cpu) = H264Decoder::new() else {
-            eprintln!("no openh264 - skipping");
+        let Ok(mut cpu) = FfmpegDecoder::with_threads(&Codec::H264, 1) else {
+            eprintln!("no libavcodec - skipping");
             return;
         };
 
         let mut d = demux::open(&path).unwrap();
-        let mut same_moment = |gpu: &mut VaapiDecoder, cpu: &mut H264Decoder, nth: usize| {
+        let mut same_moment = |gpu: &mut VaapiDecoder, cpu: &mut FfmpegDecoder, nth: usize| {
             let (mut seen, mut from_cpu) = (0, Vec::new());
             let mut kept: Option<DecodedFrame> = None;
             loop {

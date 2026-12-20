@@ -545,7 +545,8 @@ namespace nsc {
                 const CRegion clip = visibleRegion(i);
                 if (clip.empty())
                     continue;
-                paintCover(ctx, image, "closing window", rules, geo.box, capturePos, geo.round, geo.roundingPower, clip);
+                if (const auto cover = paintCover(ctx, image, "closing window", rules, geo.box, capturePos, geo.round, geo.roundingPower, clip))
+                    updateClosingCoverId(rules, cover);
                 drawn.emplace_back(i, clip);
                 continue;
             }
@@ -695,7 +696,8 @@ namespace nsc {
                     continue;
                 if (!captureRect.empty() && !c.box.overlaps(captureRect))
                     continue;
-                paintCover(ctx, image, "closing layer", c.rules, c.box, capturePos, c.round, c.roundingPower);
+                if (const auto cover = paintCover(ctx, image, "closing layer", c.rules, c.box, capturePos, c.round, c.roundingPower))
+                    updateClosingCoverId(c.rules, cover);
                 coverArea.add(c.box);
             }
         }

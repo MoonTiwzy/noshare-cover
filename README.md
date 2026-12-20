@@ -28,12 +28,13 @@ it was. With this plugin they see what you chose instead. On your own screen not
 - **Or no file at all.** `"blur"` and `"pixelate"` show the window's own picture made
   unreadable; `"transparent"` leaves the window out of the capture as if it were not there.
 - **Cheap videos.** Decoded on the GPU via Vulkan Video (NVIDIA, AMD, Intel; no CUDA) or VA-API
-  (Intel, AMD) with CPU fallback. Frames on the compositor's GPU stay in video memory, CPU
-  frames upload directly as NV12 via a native GLES 3.00 shader, and the screen repaints only
-  when the cover has a new frame.
+  (Intel, AMD) with CPU fallback. Heavy or incompatible short videos are optimized automatically
+  in the background into a lightweight stream kept in RAM, frames stay in video memory on the
+  compositor's GPU (or upload directly as NV12 via GLES 3.00), and the screen repaints only when
+  the cover has a new frame.
 - **Small and self-contained.** The core is Rust (media, decoding, playback clock, lifecycle,
-  public API), with a thin C++ layer for Hyprland's plugin API. Zero link-time FFmpeg, cairo,
-  or external processes: system decoder libraries are loaded on demand via `dlopen`.
+  public API), with a thin C++ layer for Hyprland's plugin API. Zero link-time FFmpeg or cairo
+  dependencies: `libavcodec` and GPU loaders are opened on demand via `dlopen`.
 - **Safe to reload.** Repeated `hyprctl plugin unload/load` leaves no threads or memory behind.
 - **An API for other plugins**, so an overview or a switcher can show the covers too.
 
@@ -71,21 +72,25 @@ Everything else (per-window covers, effects, decoder choice) is in [Config](#con
 | VA-API (Intel, AMD) | H.264, HEVC, VP8, VP9, AV1 (8-bit) | embedded `gpu-helper`, `libva` + `libgbm` via dlopen |
 | NVDEC (NVIDIA, opt-in `make NSC_NVDEC=1`) | H.264, HEVC, VP8, VP9, AV1 | `libcuda`/`libnvcuvid` from the driver, dlopen |
 | CPU | H.264 (incl. High 10, 4:2:2, 4:4:4), HEVC, VP8, VP9, AV1 | system `libavcodec` (FFmpeg), dlopen |
-| CPU | AV1 | system `libdav1d`, dlopen |
-| CPU | VP8, VP9 | system `libvpx`, dlopen |
-| CPU | H.264 (8-bit fallback) | system `openh264`, dlopen |
 
 `backend = "auto"` picks the lightest zero-CUDA path for the cover: on AMD/Intel it tries
 Vulkan Video then VA-API on the compositor's GPU, then awake secondary GPUs, then CPU
-(`libavcodec`, `libdav1d`, `libvpx`, `openh264`); on NVIDIA it keeps small covers on direct
-CPU NV12 so tiny loops don't spin up GPU decode clocks and uses Vulkan Video for larger videos.
-It never loads CUDA/NVDEC or `nvidia-vaapi-driver` automatically: loading CUDA into the
-compositor keeps a persistent context in VRAM, whereas Vulkan Video tears down cleanly when
-idle. `"gpu"` tries Vulkan Video and non-NVIDIA VA-API and never falls back to CPU (still no
-CUDA); `"cpu"` never touches the GPU. Explicit `"vulkan"` (or `"vk"`), `"vaapi"` (or `"va"`),
-and `"nvdec"` (or `"cuda"`, requires building with `make NSC_NVDEC=1`) pin that specific
-backend. A missing library is not an error for the plugin: it tells you once which package to
-install and uses what is there.
+(`libavcodec`); on NVIDIA it keeps small covers on direct CPU NV12 so tiny loops don't spin up
+GPU decode clocks and uses Vulkan Video for larger videos. It never loads CUDA/NVDEC or
+`nvidia-vaapi-driver` automatically: loading CUDA into the compositor keeps a persistent
+context in VRAM, whereas Vulkan Video tears down cleanly when idle. `"gpu"` tries Vulkan Video
+and non-NVIDIA VA-API and never falls back to CPU (still no CUDA); `"cpu"` never touches the
+GPU. Explicit `"vulkan"` (or `"vk"`), `"vaapi"` (or `"va"`), and `"nvdec"` (or `"cuda"`,
+requires building with `make NSC_NVDEC=1`) pin that specific backend. A missing library is not
+an error for the plugin: it tells you once which package to install and uses what is there.
+
+With `optimize = true` (the default), heavy or suboptimal short video covers (high bit depth,
+non-4:2:0 chroma, deep reference buffers, B-frames, oversized resolution, or frame rates above
+`fps`) play immediately as-is while `ffmpeg` transcodes a compact H.264 8-bit 4:2:0 copy in the
+background (baking in any `fps` cap) and hot-swaps it seamlessly without a black frame. By
+default (`optimize_cache_dir = ""`) optimized streams stay strictly in RAM (`memfd`) with zero
+disk writes and are freed when capture stops; setting `optimize_cache_dir` persists them across
+restarts, and `optimize = false` disables optimization altogether.
 
 On the compositor's own GPU, Vulkan Video and VA-API keep frames in video memory without CPU
 readback: 2-plane NV12 (via `OPAQUE_FD` / `GL_EXT_memory_object_fd` optimal tiling or DMA-BUF)
@@ -123,6 +128,10 @@ hl.config({
             backend = "auto",
             -- render node for GPU decode; empty = the compositor's GPU, else the first /dev/dri/renderD*
             gpu_device = "",
+            -- optimize heavy/suboptimal short video covers in the background via ffmpeg
+            optimize = true,
+            -- optional folder to persist optimized videos across restarts; empty = RAM only (memfd)
+            optimize_cache_dir = "",
             -- ms to keep the cover after a closed window's animation ends
             close_hold = 0,
             -- capture clients (exe names) that see hidden windows as they are
@@ -358,15 +367,12 @@ without CUDA). `make` checks build tools first and lists anything missing.
 |---|---|---|
 | `vulkan-icd-loader` + Vulkan driver | GPU decoding via Vulkan Video (NVIDIA, AMD, Intel) | `vulkan-icd-loader` + driver |
 | `libva` + `libgbm` + a VA-API driver | GPU decoding via VA-API (Intel, AMD) | `libva`, `mesa` / `intel-media-driver` |
-| `libavcodec` (FFmpeg) | H.264 (incl. High 10, 4:2:2, 4:4:4), HEVC, and CPU fallback | `ffmpeg` |
-| `libdav1d` | AV1 on the CPU | `dav1d` |
-| `libvpx` | VP8/VP9 on the CPU | `libvpx` |
-| `openh264` | H.264 (8-bit) fallback on the CPU | `openh264` |
+| `ffmpeg` (`libavcodec` + `ffmpeg` CLI) | CPU decoding for all codecs (H.264/HEVC/AV1/VP8/VP9) and automatic video optimization | `ffmpeg` |
 | NVIDIA driver (`libcuda`, `libnvcuvid`) | legacy `backend = "nvdec"` when built with `NSC_NVDEC=1` | `nvidia-utils` |
 
-Images and GIFs need nothing extra. With Nix, `vulkan-loader`, `libva`, `libgbm`,
-`ffmpeg-headless`, `dav1d`, `libvpx`, and `openh264` are referenced directly from the store;
-GPU drivers (Vulkan ICDs, VA-API drivers, NVIDIA driver) come from the system
+Images and GIFs need nothing extra. With Nix, `ffmpeg-headless` (`libavcodec` and `ffmpeg`
+CLI), `vulkan-loader`, `libva`, and `libgbm` are referenced directly from the store; GPU
+drivers (Vulkan ICDs, VA-API drivers, NVIDIA driver) come from the system
 (`/run/opengl-driver`).
 
 ## Install

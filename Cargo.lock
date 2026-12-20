@@ -53,7 +53,7 @@ checksum = "4cbf36668475a45a46bf8710e927e7458b7c387e7c46ddb5457ae0c71cf5e817"
 
 [[package]]
 name = "noshare-cover"
-version = "2.4.0"
+version = "2.4.1"
 dependencies = [
  "fdeflate",
  "gif",
@@ -65,7 +65,7 @@ dependencies = [
 
 [[package]]
 name = "noshare-cover-gpu"
-version = "2.4.0"
+version = "2.4.1"
 dependencies = [
  "cros-codecs",
  "cros-codecs-vaapi",

@@ -830,6 +830,19 @@ namespace nsc {
         schedulePump(std::chrono::microseconds(std::min(minUs, PUMP_LONGEST_US)));
     }
 
+    void updateClosingCoverId(const SRuleValues& rules, uint64_t coverId) {
+        if (!coverId || coverKind(rules).kind != SCoverKind::MEDIA)
+            return;
+        auto key = rulesKey(rules);
+        if (const auto it = g_closingCoverIds.find(key); it != g_closingCoverIds.end()) {
+            it->second = coverId;
+            return;
+        }
+        if (g_closingCoverIds.size() >= MAX_CLOSING)
+            g_closingCoverIds.clear();
+        g_closingCoverIds.emplace(std::move(key), coverId);
+    }
+
     void armIdleGc(bool resetGrace) {
         if (!g_pEventLoopManager)
             return;

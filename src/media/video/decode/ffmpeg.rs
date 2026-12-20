@@ -30,7 +30,8 @@ use std::time::Duration;
 use super::{CpuSkipGate, Refusals};
 use crate::dl::PinnedLibrary;
 use crate::frame::FrameData;
-use crate::media::video::pipeline::{Codec, DecodedFrame, Decoder, Packet, PipeResult, VideoInfo};
+use crate::media::video::bitstream;
+use crate::media::video::pipeline::{Codec, DecodedFrame, Decoder, Packet, PipeResult};
 use crate::media::video::yuv::{Chroma, ChromaPlanes, Converter, Matrix, Plane, YuvImage};
 
 /// Explicit path override (primarily for custom builds or tests).
@@ -54,6 +55,7 @@ const CANDIDATES: &[&str] = &[
 const AV_NOPTS_VALUE: i64 = i64::MIN;
 const AV_PKT_FLAG_KEY: c_int = 0x0001;
 const AV_FRAME_CROP_UNALIGNED: c_int = 1;
+const AV_OPT_SEARCH_CHILDREN: c_int = 1;
 const AV_LOG_QUIET: c_int = -8;
 
 const AVERROR_EAGAIN: c_int = -libc::EAGAIN;
@@ -440,10 +442,11 @@ fn api() -> Result<&'static FfmpegApi, String> {
 }
 
 /// Pure software FFmpeg decoder names for each codec (never hardware wrappers or
-/// FFmpeg's hwaccel-only native `av1` decoder).
+/// FFmpeg's hwaccel-only native `av1` decoder). `libopenh264` is listed after `h264`
+/// so patent-stripped builds (e.g. Fedora `ffmpeg-free`) still decode H.264 on CPU.
 fn decoder_names(codec: &Codec) -> &'static [&'static CStr] {
     match codec {
-        Codec::H264 => &[c"h264"],
+        Codec::H264 => &[c"h264", c"libopenh264"],
         Codec::Hevc => &[c"hevc"],
         Codec::Vp8 => &[c"vp8", c"libvpx"],
         Codec::Vp9 => &[c"vp9", c"libvpx-vp9"],
@@ -589,11 +592,117 @@ fn parse_pix_fmt(name: &str) -> Option<PixLayout> {
     }
 }
 
+/// Returns `true` only when `tu` parses cleanly as AV1 OBUs and contains an
+/// `OBU_FRAME_HEADER` (3) or `OBU_FRAME` (6) that is not a keyframe. Returns `false`
+/// for keyframes and for corrupt/unparseable packets so corrupt keyframes flagged by
+/// the container still count towards `MAX_REFUSED_KEYFRAMES`.
+fn av1_has_inter_header(tu: &[u8]) -> bool {
+    let mut pos = 0usize;
+    let mut reduced_still = false;
+    while pos < tu.len() {
+        let hdr = tu[pos];
+        if hdr & 0x80 != 0 {
+            return false;
+        }
+        let obu_type = (hdr >> 3) & 0x0f;
+        let has_ext = (hdr & 0x04) != 0;
+        let has_size = (hdr & 0x02) != 0;
+        let mut cur = pos + 1 + usize::from(has_ext);
+        if cur > tu.len() {
+            return false;
+        }
+        let (payload, next) = if has_size {
+            let mut size = 0u64;
+            let mut ended = false;
+            for i in 0..8 {
+                let Some(&b) = tu.get(cur) else {
+                    return false;
+                };
+                cur += 1;
+                size |= u64::from(b & 0x7f) << (7 * i);
+                if b & 0x80 == 0 {
+                    ended = true;
+                    break;
+                }
+            }
+            if !ended || size > u64::from(u32::MAX) {
+                return false;
+            }
+            let Ok(sz) = usize::try_from(size) else {
+                return false;
+            };
+            let Some(end) = cur.checked_add(sz) else {
+                return false;
+            };
+            if end > tu.len() {
+                return false;
+            }
+            (&tu[cur..end], end)
+        } else {
+            (&tu[cur..], tu.len())
+        };
+        match obu_type {
+            1 => {
+                if let Some(&b0) = payload.first()
+                    && (b0 & 0x08) != 0
+                {
+                    reduced_still = true;
+                }
+            }
+            3 | 6 => {
+                if reduced_still {
+                    return false;
+                }
+                let Some(&b0) = payload.first() else {
+                    return false;
+                };
+                let show_existing = (b0 & 0x80) != 0;
+                let frame_type = (b0 >> 5) & 0b11;
+                return show_existing || frame_type != 0;
+            }
+            _ => {}
+        }
+        if next <= pos {
+            return false;
+        }
+        pos = next;
+    }
+    false
+}
+
+/// Whether a refused packet was genuinely a keyframe. Containers without a sync sample
+/// table (`stss`) flag every packet as a keyframe; checking the bitstream prevents
+/// refused inter frames from tripping `MAX_REFUSED_KEYFRAMES` before the next real
+/// keyframe arrives, while still counting corrupt/unparseable keyframes.
+fn packet_is_real_keyframe(codec: &Codec, packet: &Packet) -> bool {
+    if !packet.keyframe {
+        return false;
+    }
+    match codec {
+        Codec::Vp9 => match packet.data.first() {
+            Some(&b0) if (b0 >> 6) == 0b10 => bitstream::vp9_is_keyframe(&packet.data),
+            _ => true,
+        },
+        Codec::Vp8 => match packet.data.first() {
+            Some(_) => bitstream::vp8_is_keyframe(&packet.data),
+            None => false,
+        },
+        Codec::Av1 => {
+            if bitstream::av1_is_keyframe(&packet.data) {
+                return true;
+            }
+            !av1_has_inter_header(&packet.data)
+        }
+        Codec::H264 | Codec::Hevc | Codec::Other(_) => true,
+    }
+}
+
 pub struct FfmpegDecoder {
     api: &'static FfmpegApi,
     ctx: *mut c_void,
     pkt: *mut c_void,
     frame: *mut c_void,
+    codec: Codec,
     label: &'static str,
     draining: bool,
     refusals: Refusals,
@@ -611,18 +720,6 @@ enum FrameOut {
 
 // The decoder context is owned exclusively by the single video worker thread.
 unsafe impl Send for FfmpegDecoder {}
-
-/// Opens a boxed FFmpeg CPU decoder configured with `threads` and `cpu_nv12`.
-pub fn open(
-    codec: &Codec,
-    _info: &VideoInfo,
-    threads: usize,
-    cpu_nv12: bool,
-) -> PipeResult<Box<dyn Decoder>> {
-    let mut dec = FfmpegDecoder::with_threads(codec, threads)?;
-    dec.set_output_nv12(cpu_nv12);
-    Ok(Box::new(dec))
-}
 
 impl FfmpegDecoder {
     pub fn new(codec: &Codec) -> PipeResult<Self> {
@@ -681,6 +778,7 @@ impl FfmpegDecoder {
             ctx,
             pkt,
             frame,
+            codec: codec.clone(),
             label: decoder_label(codec),
             draining: false,
             refusals: Refusals::default(),
@@ -694,6 +792,19 @@ impl FfmpegDecoder {
         let n_threads = threads.clamp(1, 4) as i64;
         // SAFETY: ctx is an initialized AVCodecContext with AVClass as first member.
         let _ = unsafe { (api.opt_set_int)(dec.ctx, c"threads".as_ptr(), n_threads, 0) };
+        if matches!(codec, Codec::Av1) {
+            // Cap libdav1d's extra buffered frame queue to 1 (saves RAM & latency;
+            // safely ignored on libaom-av1 where the option does not exist).
+            // SAFETY: ctx is an initialized AVCodecContext with AVClass as first member.
+            let _ = unsafe {
+                (api.opt_set_int)(
+                    dec.ctx,
+                    c"max_frame_delay".as_ptr(),
+                    1,
+                    AV_OPT_SEARCH_CHILDREN,
+                )
+            };
+        }
 
         let r = unsafe { (api.open2)(dec.ctx, found, null_mut()) };
         if r < 0 {
@@ -1029,7 +1140,8 @@ impl FfmpegDecoder {
         if sent_err < 0 && !any {
             self.last_err = self.api.err_text(sent_err);
         }
-        self.refusals.note(refused, packet.keyframe, any);
+        let keyframe = refused && packet_is_real_keyframe(&self.codec, packet);
+        self.refusals.note(refused, keyframe, any);
 
         let undecodable = if self.refusals.shown() {
             self.refusals.run() >= MAX_REFUSED_PLAYED
@@ -1399,5 +1511,376 @@ mod tests {
             .flush()
             .expect_err("corrupt 1-packet stream must fail on flush instead of silent blank");
         assert!(err.contains("can't decode"), "{err}");
+    }
+
+    #[test]
+    fn decoder_names_prefers_native_and_excludes_hwonly_av1() {
+        assert_eq!(decoder_names(&Codec::H264), &[c"h264", c"libopenh264"]);
+        assert_eq!(decoder_names(&Codec::Hevc), &[c"hevc"]);
+        assert_eq!(decoder_names(&Codec::Vp8), &[c"vp8", c"libvpx"]);
+        assert_eq!(decoder_names(&Codec::Vp9), &[c"vp9", c"libvpx-vp9"]);
+        assert_eq!(decoder_names(&Codec::Av1), &[c"libdav1d", c"libaom-av1"]);
+        assert!(!decoder_names(&Codec::Av1).contains(&c"av1"));
+    }
+
+    #[test]
+    fn is_real_keyframe_filters_container_mislabelled_inter_frames() {
+        let pkt = |keyframe: bool, data: &[u8]| Packet {
+            pts: Duration::ZERO,
+            keyframe,
+            data: data.to_vec(),
+        };
+
+        // Container says not a keyframe -> always false.
+        assert!(!packet_is_real_keyframe(&Codec::Vp9, &pkt(false, &[0x82])));
+        assert!(!packet_is_real_keyframe(&Codec::Vp8, &pkt(false, &[0x00])));
+        assert!(!packet_is_real_keyframe(
+            &Codec::Av1,
+            &pkt(false, &[0x1a, 0x01, 0x00])
+        ));
+
+        // VP9: marker=0b10 + frame_type=0 (key), frame_type=1 (inter), corrupt marker=0.
+        assert!(packet_is_real_keyframe(&Codec::Vp9, &pkt(true, &[0x82])));
+        assert!(!packet_is_real_keyframe(&Codec::Vp9, &pkt(true, &[0x86])));
+        assert!(packet_is_real_keyframe(&Codec::Vp9, &pkt(true, &[0x00])));
+
+        // VP8: bit 0 == 0 (key), bit 0 == 1 (inter).
+        assert!(packet_is_real_keyframe(&Codec::Vp8, &pkt(true, &[0x00])));
+        assert!(!packet_is_real_keyframe(&Codec::Vp8, &pkt(true, &[0x01])));
+
+        // AV1: OBU_FRAME_HEADER (type 3, has_size=1): keyframe, inter, show_existing, corrupt.
+        assert!(packet_is_real_keyframe(
+            &Codec::Av1,
+            &pkt(true, &[0x1a, 0x01, 0x00])
+        ));
+        assert!(!packet_is_real_keyframe(
+            &Codec::Av1,
+            &pkt(true, &[0x1a, 0x01, 0x20])
+        ));
+        assert!(!packet_is_real_keyframe(
+            &Codec::Av1,
+            &pkt(true, &[0x1a, 0x01, 0x80])
+        ));
+        assert!(packet_is_real_keyframe(
+            &Codec::Av1,
+            &pkt(true, &[0xff, 0xff])
+        ));
+    }
+
+    fn first_pixel(frame: &DecodedFrame) -> [u8; 4] {
+        #[allow(irrefutable_let_patterns)]
+        let FrameData::Cpu(c) = &frame.data else {
+            panic!("CPU frame expected")
+        };
+        c.pixels[..4].try_into().unwrap()
+    }
+
+    fn near(px: [u8; 4], bgr: [u8; 3], by: u8) -> bool {
+        px[..3].iter().zip(bgr).all(|(a, b)| a.abs_diff(b) <= by) && px[3] == 255
+    }
+
+    fn demux_all(clip: &testing::Clip) -> (Codec, Vec<Packet>) {
+        let mut d = demux::open(clip.path()).unwrap();
+        let codec = d.info().codec.clone();
+        let mut packets = Vec::new();
+        while let Some(p) = d.next_packet().unwrap() {
+            packets.push(p);
+        }
+        (codec, packets)
+    }
+
+    fn vpx_clip(name: &str, encoder: &str, gop: u32, frames: u32) -> Option<testing::Clip> {
+        testing::ffmpeg(
+            name,
+            "testsrc=size=64x64:rate=30",
+            &[
+                "-frames:v",
+                &frames.to_string(),
+                "-c:v",
+                encoder,
+                "-g",
+                &gop.to_string(),
+                "-auto-alt-ref",
+                "0",
+                "-deadline",
+                "realtime",
+                "-cpu-used",
+                "8",
+            ],
+        )
+    }
+
+    fn keyframe_indices(packets: &[Packet]) -> Vec<usize> {
+        let keys: Vec<usize> = (0..packets.len())
+            .filter(|&i| packets[i].keyframe)
+            .collect();
+        assert_eq!(keys.first(), Some(&0), "a clip starts with a keyframe");
+        keys
+    }
+
+    /// AV1 can carry RGB as matrix 0 (identity): the planes are G, B and R.
+    #[test]
+    fn identity_keeps_its_colour() {
+        let Some(frames) = decode_clip(
+            "ff_av1_identity.mp4",
+            "color=c=0x3080c0:s=32x32:r=10:d=0.3",
+            &[
+                "-pix_fmt",
+                "gbrp",
+                "-c:v",
+                "libaom-av1",
+                "-cpu-used",
+                "8",
+                "-aom-params",
+                "lossless=1",
+            ],
+        ) else {
+            return;
+        };
+        let px = first_pixel(frames.first().expect("a picture"));
+        assert!(near(px, [0xc0, 0x80, 0x30], 2), "{px:?}");
+    }
+
+    /// Matrix 0 on subsampled chroma is no RGB (identity needs 4:4:4; ffmpeg's "gbr"
+    /// mislabel writes it on plain YUV): the planes are still Y, U and V.
+    #[test]
+    fn identity_on_subsampled_chroma_is_yuv() {
+        let Some(frames) = decode_clip(
+            "ff_av1_identity420.mp4",
+            "color=c=0x3080c0:s=32x32:r=10:d=0.3",
+            &[
+                "-pix_fmt",
+                "yuv420p",
+                "-c:v",
+                "libaom-av1",
+                "-cpu-used",
+                "8",
+                "-bsf:v",
+                "av1_metadata=matrix_coefficients=0",
+            ],
+        ) else {
+            return;
+        };
+        let px = first_pixel(frames.first().expect("a picture"));
+        assert!(near(px, [0xc0, 0x80, 0x30], 4), "{px:?}");
+    }
+
+    /// A monochrome picture tagged with matrix 0 has no blue or red planes: it stays grey.
+    #[test]
+    fn identity_on_monochrome_stays_grey() {
+        let Some(frames) = decode_clip(
+            "ff_av1_identity400.mp4",
+            "color=c=0x404040:s=32x32:r=10:d=0.3",
+            &[
+                "-pix_fmt",
+                "gray",
+                "-c:v",
+                "libaom-av1",
+                "-cpu-used",
+                "8",
+                "-bsf:v",
+                "av1_metadata=color_primaries=1:transfer_characteristics=1:matrix_coefficients=0",
+            ],
+        ) else {
+            return;
+        };
+        let px = first_pixel(frames.first().expect("a picture"));
+        assert!(near(px, [0x40, 0x40, 0x40], 2), "{px:?}");
+    }
+
+    /// VP9 profile 1 can carry RGB (`gbrp` / sRGB): an RGB VP9 keeps its colour.
+    #[test]
+    fn srgb_vp9_keeps_its_colour() {
+        let Some(frames) = decode_clip(
+            "ff_vp9_srgb.webm",
+            "color=c=0x3080c0:s=32x32:r=10:d=0.3",
+            &["-pix_fmt", "gbrp", "-c:v", "libvpx-vp9", "-lossless", "1"],
+        ) else {
+            return;
+        };
+        let px = first_pixel(frames.first().expect("a picture"));
+        assert!(near(px, [0xc0, 0x80, 0x30], 2), "{px:?}");
+    }
+
+    /// Native FFmpeg `vp9` splits packed VP9 superframes internally (`vp9_superframe_split`)
+    /// so a 2-frame superframe delivered in one container packet yields both pictures.
+    #[test]
+    fn vp9_superframe_decodes_all_frames() {
+        let Some(clip) = vpx_clip("ff_vp9_sf.webm", "libvpx-vp9", 10, 2) else {
+            return;
+        };
+        let (codec, packets) = demux_all(&clip);
+        assert!(packets.len() >= 2, "need 2 frames to pack a superframe");
+        let Ok(mut dec) = FfmpegDecoder::with_threads(&codec, 2) else {
+            return;
+        };
+        let f0 = &packets[0].data;
+        let f1 = &packets[1].data;
+        // Superframe marker: 0b110 (marker) | 0b11 (4-byte LE sizes) | 0b001 (2 frames).
+        const MARKER: u8 = 0xd9;
+        let mut sf = Vec::with_capacity(f0.len() + f1.len() + 10);
+        sf.extend_from_slice(f0);
+        sf.extend_from_slice(f1);
+        sf.push(MARKER);
+        sf.extend_from_slice(&u32::try_from(f0.len()).unwrap().to_le_bytes());
+        sf.extend_from_slice(&u32::try_from(f1.len()).unwrap().to_le_bytes());
+        sf.push(MARKER);
+
+        let pkt = Packet {
+            pts: packets[0].pts,
+            keyframe: true,
+            data: sf,
+        };
+        let mut frames = dec.decode(&pkt).unwrap();
+        frames.extend(dec.flush().unwrap());
+        assert_eq!(
+            frames.len(),
+            2,
+            "packed 2-frame VP9 superframe must emit both pictures"
+        );
+    }
+
+    /// A broken inter frame in a VP9 stream does not fail playback; decoding recovers cleanly
+    /// at the next keyframe through the end of the clip.
+    #[test]
+    fn one_broken_packet_waits_for_the_next_keyframe() {
+        let Some(clip) = vpx_clip("ff_vp9_gop100.webm", "libvpx-vp9", 100, 120) else {
+            return;
+        };
+        let (codec, mut packets) = demux_all(&clip);
+        let Ok(mut dec) = FfmpegDecoder::with_threads(&codec, 1) else {
+            return;
+        };
+        let keys = keyframe_indices(&packets);
+        assert!(keys.len() >= 2 && keys[1] > 60, "{keys:?}");
+        packets[10].data[0] = 0;
+
+        let mut pts_seen = Vec::new();
+        for (i, p) in packets.iter().enumerate() {
+            let frames = dec
+                .decode(p)
+                .unwrap_or_else(|e| panic!("packet {i} failed: {e}"));
+            pts_seen.extend(frames.into_iter().map(|f| f.pts));
+        }
+        pts_seen.extend(dec.flush().unwrap().into_iter().map(|f| f.pts));
+
+        assert!(pts_seen.contains(&packets[9].pts));
+        assert!(!pts_seen.contains(&packets[10].pts));
+        assert!(pts_seen.contains(&packets[keys[1]].pts));
+        assert!(pts_seen.contains(&packets.last().unwrap().pts));
+    }
+
+    /// A broken first keyframe in a container that flags every packet as a keyframe (an MP4
+    /// without a sync sample table): refused inter frames after it are not counted towards
+    /// `MAX_REFUSED_KEYFRAMES`, so playback starts cleanly at the next real keyframe.
+    #[test]
+    fn inter_frames_called_keyframes_by_the_container_are_not_counted_as_keyframes() {
+        for (encoder, broken_byte) in [("libvpx-vp9", 0usize), ("libvpx", 3usize)] {
+            let Some(clip) = vpx_clip(&format!("ff_allkey-{encoder}.webm"), encoder, 10, 40) else {
+                continue;
+            };
+            let (codec, mut packets) = demux_all(&clip);
+            let Ok(mut dec) = FfmpegDecoder::with_threads(&codec, 1) else {
+                return;
+            };
+            let keys = keyframe_indices(&packets);
+            assert!(keys.len() >= 2 && keys[1] >= 3, "{encoder}: {keys:?}");
+            packets[0].data[broken_byte] = 0;
+            for p in &mut packets {
+                p.keyframe = true;
+            }
+            let mut pts_seen = Vec::new();
+            for (i, p) in packets.iter().enumerate() {
+                let frames = dec
+                    .decode(p)
+                    .unwrap_or_else(|e| panic!("{encoder}: packet {i} failed: {e}"));
+                pts_seen.extend(frames.into_iter().map(|f| f.pts));
+            }
+            pts_seen.extend(dec.flush().unwrap().into_iter().map(|f| f.pts));
+
+            assert_eq!(
+                pts_seen.first(),
+                Some(&packets[keys[1]].pts),
+                "{encoder}: first picture must start at next real keyframe"
+            );
+            assert_eq!(
+                pts_seen.last(),
+                Some(&packets.last().unwrap().pts),
+                "{encoder}: must decode through end of clip"
+            );
+        }
+    }
+
+    /// Once a stream has produced pictures, a run of refused packets longer than
+    /// `MAX_REFUSED` still waits for the next keyframe instead of failing early.
+    #[test]
+    fn a_video_that_played_waits_out_a_long_gop() {
+        let Some(clip) = vpx_clip("ff_vp9_long_gop.webm", "libvpx-vp9", 10, 1) else {
+            return;
+        };
+        let (codec, packets) = demux_all(&clip);
+        let Ok(mut dec) = FfmpegDecoder::with_threads(&codec, 1) else {
+            return;
+        };
+        assert!(!dec.decode(&packets[0]).unwrap().is_empty());
+
+        for i in 0..MAX_REFUSED + 50 {
+            let bad = Packet {
+                pts: Duration::from_millis(33 * u64::from(i + 1)),
+                keyframe: false,
+                data: vec![0; 16],
+            };
+            assert!(
+                dec.decode(&bad).is_ok(),
+                "refusal {i} after playback started must not trip MAX_REFUSED"
+            );
+        }
+
+        let recovery = Packet {
+            pts: Duration::from_secs(10),
+            ..packets[0].clone()
+        };
+        let mut frames = dec.decode(&recovery).unwrap();
+        frames.extend(dec.flush().unwrap());
+        assert!(!frames.is_empty(), "keyframe recovery must resume playback");
+    }
+
+    /// A pass that played with a broken tail, then loops into a head with refused packets:
+    /// `reset()` clears the prior pass's refusals so the two runs do not add up past
+    /// `MAX_REFUSED`.
+    #[test]
+    fn a_broken_tail_does_not_count_against_the_next_pass() {
+        let Some(clip) = testing::ffmpeg(
+            "ff_h264_tail.mp4",
+            "testsrc=size=64x64:rate=30:duration=1",
+            &["-c:v", "libx264", "-pix_fmt", "yuv420p"],
+        ) else {
+            return;
+        };
+        let Ok(mut dec) = FfmpegDecoder::with_threads(&Codec::H264, 1) else {
+            return;
+        };
+        let mut d = demux::open(clip.path()).unwrap();
+        let mut shown = 0usize;
+        while let Some(p) = d.next_packet().unwrap() {
+            shown += dec.decode(&p).unwrap().len();
+        }
+        shown += dec.flush().unwrap().len();
+        assert!(shown > 0, "the clip decodes");
+
+        let broken = Packet {
+            pts: Duration::ZERO,
+            keyframe: false,
+            data: [&[0, 0, 0, 1, 0x41][..], &[0x9a; 64]].concat(),
+        };
+        for _ in 0..MAX_REFUSED - 10 {
+            assert!(dec.decode(&broken).unwrap().is_empty());
+        }
+        dec.flush().unwrap();
+        dec.reset();
+        for i in 0..MAX_REFUSED - 10 {
+            let r = dec.decode(&broken);
+            assert!(r.is_ok(), "packet {i} after the loop: {:?}", r.err());
+        }
     }
 }

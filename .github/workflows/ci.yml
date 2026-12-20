@@ -18,8 +18,7 @@ jobs:
       - name: Install dependencies
         run: |
           pacman -Syu --noconfirm --needed \
-            base-devel git rust pkgconf lld hyprland \
-            ffmpeg dav1d openh264 libvpx
+            base-devel git rust pkgconf lld hyprland ffmpeg
       - uses: actions/checkout@v4
       - uses: Swatinem/rust-cache@v2
       - name: Format

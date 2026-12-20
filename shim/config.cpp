@@ -71,13 +71,14 @@ namespace nsc {
 
         // What the core was last given (see pushSettings).
         struct SPushed {
-            std::string path, backend, gpu;
-            bool        noFile  = false; // path is cleared then: "" and "blur" differ only here
-            bool        cpuNv12 = false;
-            bool        loop    = true;
-            uint16_t    maxFps  = 0;
-            double      speed   = 1.0;
-            uint64_t    dev     = 0;
+            std::string path, backend, gpu, optimizeCacheDir;
+            bool        noFile   = false; // path is cleared then: "" and "blur" differ only here
+            bool        cpuNv12  = false;
+            bool        optimize = true;
+            bool        loop     = true;
+            uint16_t    maxFps   = 0;
+            double      speed    = 1.0;
+            uint64_t    dev      = 0;
             bool        operator==(const SPushed&) const = default;
         };
         std::optional<SPushed>                g_pushed;
@@ -223,6 +224,8 @@ namespace nsc {
     SP<Config::Values::CIntValue>    g_cfgFps;
     SP<Config::Values::CStringValue> g_cfgBackend;
     SP<Config::Values::CStringValue> g_cfgGpu;
+    SP<Config::Values::CBoolValue>   g_cfgOptimize;
+    SP<Config::Values::CStringValue> g_cfgOptimizeCacheDir;
     SP<Config::Values::CIntValue>    g_cfgCloseHold;
     SP<Config::Values::CStringValue> g_cfgShowTo;
     SP<Config::Values::CStringValue> g_cfgHideFrom;
@@ -275,14 +278,16 @@ namespace nsc {
             }
         }
         SPushed now{
-            .path    = g_cfgPath ? g_cfgPath->value() : std::string{},
-            .backend = g_cfgBackend ? g_cfgBackend->value() : std::string{"auto"},
-            .gpu     = g_cfgGpu ? g_cfgGpu->value() : std::string{},
-            .cpuNv12 = cpuNv12,
-            .loop    = g_cfgLoop ? g_cfgLoop->value() : true,
-            .maxFps  = static_cast<uint16_t>(std::clamp<long long>(g_cfgFps ? g_cfgFps->value() : 0, 0, 240)),
-            .speed   = g_cfgSpeed ? static_cast<double>(g_cfgSpeed->value()) : 1.0,
-            .dev     = g_pushed && g_pushed->dev ? g_pushed->dev : compositorDev(), // the same for the whole session
+            .path             = g_cfgPath ? g_cfgPath->value() : std::string{},
+            .backend          = g_cfgBackend ? g_cfgBackend->value() : std::string{"auto"},
+            .gpu              = g_cfgGpu ? g_cfgGpu->value() : std::string{},
+            .optimizeCacheDir = g_cfgOptimizeCacheDir ? g_cfgOptimizeCacheDir->value() : std::string{},
+            .cpuNv12          = cpuNv12,
+            .optimize         = g_cfgOptimize ? g_cfgOptimize->value() : true,
+            .loop             = g_cfgLoop ? g_cfgLoop->value() : true,
+            .maxFps           = static_cast<uint16_t>(std::clamp<long long>(g_cfgFps ? g_cfgFps->value() : 0, 0, 240)),
+            .speed            = g_cfgSpeed ? static_cast<double>(g_cfgSpeed->value()) : 1.0,
+            .dev              = g_pushed && g_pushed->dev ? g_pushed->dev : compositorDev(), // the same for the whole session
         };
         // the core never gets the words: such surfaces are never resolved, and the core
         // must not open the default file in their place
@@ -299,15 +304,17 @@ namespace nsc {
             return;
 
         const nsc_settings s{
-            .path_cover = now.path.c_str(),
-            .loop       = now.loop,
-            .no_file    = now.noFile,
-            .cpu_nv12   = now.cpuNv12,
-            .max_fps    = now.maxFps,
-            .speed      = now.speed,
-            .backend    = now.backend.c_str(),
-            .gpu_device = now.gpu.c_str(),
-            .render_dev = now.dev,
+            .path_cover         = now.path.c_str(),
+            .loop               = now.loop,
+            .no_file            = now.noFile,
+            .cpu_nv12           = now.cpuNv12,
+            .optimize           = static_cast<uint8_t>(now.optimize ? 1 : 0),
+            .max_fps            = now.maxFps,
+            .speed              = now.speed,
+            .backend            = now.backend.c_str(),
+            .gpu_device         = now.gpu.c_str(),
+            .render_dev         = now.dev,
+            .optimize_cache_dir = now.optimizeCacheDir.c_str(),
         };
         nsc_set_settings(&s); // the core diffs against the previous settings and resets covers only on change
         g_pushed   = std::move(now);
@@ -370,8 +377,12 @@ namespace nsc {
         g_cfgLoop    = makeValue<Config::Values::CBoolValue>("plugin:no_screen_share_cover:loop", "Loop gif and video", true);
         g_cfgSpeed   = makeValue<Config::Values::CFloatValue>("plugin:no_screen_share_cover:speed", "Playback speed for gif and video", 1.F);
         g_cfgFps     = makeValue<Config::Values::CIntValue>("plugin:no_screen_share_cover:fps", "Maximum cover frame rate in fps (0 = native)", Config::INTEGER{0});
-        g_cfgBackend = makeValue<Config::Values::CStringValue>("plugin:no_screen_share_cover:backend", "Video decode backend: auto, gpu or cpu", Config::STRING{"auto"});
-        g_cfgGpu     = makeValue<Config::Values::CStringValue>("plugin:no_screen_share_cover:gpu_device", "Render node for GPU decode, empty = first one", Config::STRING{});
+        g_cfgBackend          = makeValue<Config::Values::CStringValue>("plugin:no_screen_share_cover:backend", "Video decode backend: auto, gpu or cpu", Config::STRING{"auto"});
+        g_cfgGpu              = makeValue<Config::Values::CStringValue>("plugin:no_screen_share_cover:gpu_device", "Render node for GPU decode, empty = first one", Config::STRING{});
+        g_cfgOptimize         = makeValue<Config::Values::CBoolValue>("plugin:no_screen_share_cover:optimize",
+                                                                      "Automatically transcode heavy or suboptimal short video covers in the background", true);
+        g_cfgOptimizeCacheDir = makeValue<Config::Values::CStringValue>("plugin:no_screen_share_cover:optimize_cache_dir",
+                                                                        "Directory to cache optimized video covers across restarts (empty = RAM-only memfd)", Config::STRING{});
         g_cfgCloseHold = makeValue<Config::Values::CIntValue>("plugin:no_screen_share_cover:close_hold", "Keep the cover this many ms after a closed window's animation ends",
                                                               Config::INTEGER{0});
         g_cfgShowTo   = makeValue<Config::Values::CStringValue>("plugin:no_screen_share_cover:show_to",
@@ -403,6 +414,8 @@ namespace nsc {
         g_cfgFps.reset();
         g_cfgBackend.reset();
         g_cfgGpu.reset();
+        g_cfgOptimize.reset();
+        g_cfgOptimizeCacheDir.reset();
         g_cfgCloseHold.reset();
         g_cfgShowTo.reset();
         g_cfgHideFrom.reset();

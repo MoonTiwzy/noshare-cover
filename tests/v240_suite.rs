@@ -87,19 +87,34 @@ impl FfiSession {
     }
 
     fn apply_cpu_settings_with_fps(&self, cpu_nv12: bool, looped: bool, speed: f64, max_fps: u16) {
+        self.apply_cpu_settings_full(cpu_nv12, looped, speed, max_fps, false, "");
+    }
+
+    fn apply_cpu_settings_full(
+        &self,
+        cpu_nv12: bool,
+        looped: bool,
+        speed: f64,
+        max_fps: u16,
+        optimize: bool,
+        optimize_cache_dir: &str,
+    ) {
         let empty = CString::new("").unwrap();
         let backend = CString::new("cpu").unwrap();
+        let cache_dir = CString::new(optimize_cache_dir).unwrap();
         // SAFETY: NscSettings is repr(C) POD; zeroed initializes any padding bytes cleanly.
         let mut settings: NscSettings = unsafe { std::mem::zeroed() };
         settings.path_cover = empty.as_ptr();
         settings.looped = looped;
         settings.no_file = true;
         settings.cpu_nv12 = cpu_nv12;
+        settings.optimize = u8::from(optimize);
         settings.max_fps = max_fps;
         settings.speed = speed;
         settings.backend = backend.as_ptr();
         settings.gpu_device = empty.as_ptr();
         settings.render_dev = 0;
+        settings.optimize_cache_dir = cache_dir.as_ptr();
         // SAFETY: settings and its C strings outlive the call.
         unsafe { nsc_set_settings(&raw const settings) };
     }
@@ -1195,11 +1210,17 @@ fn abi_v240_struct_layouts_match_header() {
     assert_eq!(offset_of!(NscFrame, planes), 60);
     assert_eq!(offset_of!(NscFrame, buffer_id), 112);
 
-    assert_eq!(size_of::<NscSettings>(), 48);
+    assert_eq!(size_of::<NscSettings>(), 56);
     assert_eq!(offset_of!(NscSettings, cpu_nv12), 10);
+    assert_eq!(offset_of!(NscSettings, optimize), 11);
     assert_eq!(offset_of!(NscSettings, max_fps), 12);
     assert_eq!(offset_of!(NscSettings, speed), 16);
     assert_eq!(offset_of!(NscSettings, render_dev), 40);
+    assert_eq!(offset_of!(NscSettings, optimize_cache_dir), 48);
+
+    let default_settings = Settings::default();
+    assert!(default_settings.optimize);
+    assert_eq!(default_settings.optimize_cache_dir, None);
 
     assert_eq!(size_of::<NscPlane>(), 12);
     assert_eq!(size_of::<NscPlayRequest>(), 40);
@@ -1823,16 +1844,21 @@ fn ffi_boundary_matrix_nulls_extremes_and_lifecycle() {
     assert!(nsc_init());
     let invalid_utf8: &[u8] = b"/tmp/\xff\xfe/bad.png\0";
     let invalid_ptr = invalid_utf8.as_ptr().cast::<c_char>();
-    for bad_speed in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -5.0, 1e300] {
+    for (idx, bad_speed) in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -5.0, 1e300]
+        .into_iter()
+        .enumerate()
+    {
         let mut s: NscSettings = unsafe { std::mem::zeroed() };
         s.path_cover = invalid_ptr;
         s.no_file = true;
         s.cpu_nv12 = true;
+        s.optimize = [0u8, 1, 255, 0, 1][idx];
         s.max_fps = u16::MAX;
         s.speed = bad_speed;
         s.backend = invalid_ptr;
         s.gpu_device = invalid_ptr;
         s.render_dev = 0;
+        s.optimize_cache_dir = invalid_ptr;
         unsafe { nsc_set_settings(&raw const s) };
     }
 
@@ -2254,51 +2280,373 @@ fn gif_fps_cap_preserves_delta_canvas_and_skips_renders() {
 }
 
 // ---------------------------------------------------------------------------
-// 6. Missing-Library Graceful Degradation & Worker-Thread Teardown (Subproc)
+// 6. Wave 4: Auto Video Optimizer (`memfd` Hot-Swap, Disk Cache, `fps` Bake)
+// ---------------------------------------------------------------------------
+
+fn list_dir_names(dir: &Path) -> Vec<String> {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut names: Vec<String> = rd
+        .filter_map(Result::ok)
+        .filter_map(|e| e.file_name().into_string().ok())
+        .collect();
+    names.sort();
+    names
+}
+
+fn ffprobe_stream_kv(path: &Path, entries: &str) -> std::collections::HashMap<String, String> {
+    let out = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            entries,
+            "-of",
+            "default=nw=1",
+        ])
+        .arg(path)
+        .output()
+        .expect("run ffprobe on optimized mp4");
+    assert!(
+        out.status.success(),
+        "ffprobe failed on {}: {}",
+        path.display(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let mut map = std::collections::HashMap::new();
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        if let Some((k, v)) = line.split_once('=') {
+            map.insert(k.trim().to_owned(), v.trim().to_owned());
+        }
+    }
+    map
+}
+
+fn parse_rate_ratio(raw: &str) -> f64 {
+    if let Some((num, den)) = raw.split_once('/') {
+        let n: f64 = num.parse().expect("rate num");
+        let d: f64 = den.parse().expect("rate den");
+        if d > 0.0 {
+            return n / d;
+        }
+    }
+    raw.parse().expect("rate float")
+}
+
+#[test]
+fn optimize_ram_memfd_hot_swap_and_disk_cache_reuse() {
+    let Some(fx) = fixtures() else { return };
+    let Some(high10_small) = require_clip(fx, "h264_high10.mp4") else {
+        return;
+    };
+    let Some(high10_big) = require_clip(fx, "h264_high10_512x288.mp4") else {
+        return;
+    };
+    let Some(clip_60fps) = require_clip(fx, "h264_60fps.mp4") else {
+        return;
+    };
+
+    let dir = temp_scratch("optimize");
+    let disk_dir = dir.join("disk-cache");
+    let fps_dir = dir.join("fps-cache");
+    std::fs::create_dir_all(&disk_dir).unwrap();
+    std::fs::create_dir_all(&fps_dir).unwrap();
+
+    let sess = FfiSession::start(true);
+
+    // 1. `optimize = false`: never creates cache files even when `optimize_cache_dir` is set.
+    sess.apply_cpu_settings_full(true, true, 1.0, 0, false, disk_dir.to_str().unwrap());
+    let raw = resolve_cover(&high10_small, (0, 0), Some("1"), Duration::from_secs(5))
+        .expect("decode high10 with optimize=false");
+    assert_eq!((raw.width, raw.height), (64, 36));
+    assert_rgb_near(
+        raw.sample_rgb(32, 18),
+        [TARGET_R, TARGET_G, TARGET_B],
+        8,
+        "optimize=false",
+    );
+    std::thread::sleep(Duration::from_millis(120));
+    assert!(
+        list_dir_names(&disk_dir).is_empty(),
+        "optimize=false must not write any cache files: {:?}",
+        list_dir_names(&disk_dir)
+    );
+
+    // 2. RAM-only `memfd` mode (`optimize = true`, `optimize_cache_dir = ""`):
+    //    seamless hot-swap bumps cover_id with ZERO black frames and ZERO disk writes.
+    sess.apply_cpu_settings_full(true, true, 1.0, 0, true, "");
+    let initial = resolve_cover(&high10_big, (0, 0), Some("1"), Duration::from_secs(5))
+        .expect("initial high10_512x288 before hot-swap");
+    assert_eq!((initial.width, initial.height), (512, 288));
+    assert_eq!(initial.fourcc, DRM_FORMAT_NV12);
+    assert_rgb_near(
+        initial.sample_rgb(256, 144),
+        [TARGET_R, TARGET_G, TARGET_B],
+        8,
+        "ram memfd pre-swap",
+    );
+
+    let c_big = CString::new(high10_big.to_str().unwrap()).unwrap();
+    let c_loop = CString::new("1").unwrap();
+    let req_big = NscPlayRequest {
+        rule_path: c_big.as_ptr(),
+        rule_speed: null(),
+        rule_loop: c_loop.as_ptr(),
+        width: 0,
+        height: 0,
+        rule_fps: null(),
+    };
+    let mut out: NscFrame = unsafe { std::mem::zeroed() };
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut swapped: Option<CapturedFrame> = None;
+    while Instant::now() < deadline {
+        nsc_begin_frame();
+        let ok = unsafe { nsc_resolve(&raw const req_big, &raw mut out) };
+        assert!(
+            ok,
+            "seamless RAM memfd hot-swap must never flash a black frame"
+        );
+        let cap = copy_captured_frame(&out);
+        nsc_end_frame();
+        if cap.cover_id != initial.cover_id {
+            swapped = Some(cap);
+            break;
+        }
+        let _ = nsc_next_frame_us(cap.cover_id);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let swapped = swapped.expect("expected RAM memfd hot-swap to bump cover_id");
+    assert_eq!((swapped.width, swapped.height), (512, 288));
+    assert_eq!(swapped.fourcc, DRM_FORMAT_NV12);
+    assert_rgb_near(
+        swapped.sample_rgb(256, 144),
+        [TARGET_R, TARGET_G, TARGET_B],
+        8,
+        "ram memfd post-swap",
+    );
+    assert!(
+        drain_notification().is_none(),
+        "RAM memfd hot-swap must not emit error notifications"
+    );
+    assert!(
+        list_dir_names(&disk_dir).is_empty(),
+        "RAM-only mode must never write to disk"
+    );
+
+    // 3. Optional disk cache (`optimize = true`, `optimize_cache_dir = <disk_dir>`):
+    //    writes atomic `nsc-*-v1.mp4` (H.264 8-bit yuv420p refs=1 bf=0) and reuses it after GC.
+    sess.apply_cpu_settings_full(true, true, 1.0, 0, true, disk_dir.to_str().unwrap());
+    let disk_first = resolve_cover(&high10_small, (0, 0), Some("1"), Duration::from_secs(5))
+        .expect("high10 with disk cache");
+    assert_eq!((disk_first.width, disk_first.height), (64, 36));
+    assert_rgb_near(
+        disk_first.sample_rgb(32, 18),
+        [TARGET_R, TARGET_G, TARGET_B],
+        8,
+        "disk cache initial",
+    );
+
+    let c_small = CString::new(high10_small.to_str().unwrap()).unwrap();
+    let req_small = NscPlayRequest {
+        rule_path: c_small.as_ptr(),
+        rule_speed: null(),
+        rule_loop: c_loop.as_ptr(),
+        width: 0,
+        height: 0,
+        rule_fps: null(),
+    };
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut cached_name: Option<String> = None;
+    while Instant::now() < deadline {
+        nsc_begin_frame();
+        let ok = unsafe { nsc_resolve(&raw const req_small, &raw mut out) };
+        assert!(ok, "disk cache hot-swap must never flash a black frame");
+        let cid = out.cover_id;
+        nsc_end_frame();
+        let _ = nsc_next_frame_us(cid);
+
+        let names = list_dir_names(&disk_dir);
+        let ready: Vec<&String> = names
+            .iter()
+            .filter(|n| n.starts_with("nsc-") && n.ends_with("-v1.mp4"))
+            .collect();
+        let temps: Vec<&String> = names
+            .iter()
+            .filter(|n| n.starts_with(".nsc-tmp."))
+            .collect();
+        if ready.len() == 1 && temps.is_empty() && cid != disk_first.cover_id {
+            cached_name = Some(ready[0].clone());
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let cached_name = cached_name.expect("expected finalized nsc-*-v1.mp4 and hot-swap");
+    let cached_path = disk_dir.join(&cached_name);
+    let probe = ffprobe_stream_kv(&cached_path, "stream=codec_name,pix_fmt,has_b_frames");
+    assert_eq!(probe.get("codec_name").map(String::as_str), Some("h264"));
+    assert_eq!(probe.get("pix_fmt").map(String::as_str), Some("yuv420p"));
+    assert_eq!(probe.get("has_b_frames").map(String::as_str), Some("0"));
+    let sps_probe = noshare_cover::media::video::demux::probe(&cached_path)
+        .expect("demux::probe optimized disk cache");
+    assert_eq!(sps_probe.bit_depth, 8);
+    assert!(sps_probe.chroma_420);
+    assert_eq!(sps_probe.max_ref_frames, Some(1));
+    assert_eq!(sps_probe.max_dpb_frames, Some(1));
+    assert!(!sps_probe.has_b_frames);
+
+    // Evict all live covers & RAM cache, then re-open -> must hit disk cache directly (0 re-encode).
+    let _ = nsc_gc(true);
+    let gc_deadline = Instant::now() + Duration::from_secs(3);
+    while nsc_gc(false) && Instant::now() < gc_deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let reused = resolve_cover(&high10_small, (0, 0), Some("1"), Duration::from_secs(5))
+        .expect("disk cache hit after gc");
+    assert_eq!((reused.width, reused.height), (64, 36));
+    assert_rgb_near(
+        reused.sample_rgb(32, 18),
+        [TARGET_R, TARGET_G, TARGET_B],
+        8,
+        "disk cache reuse",
+    );
+    let reuse_end = Instant::now() + Duration::from_millis(150);
+    while Instant::now() < reuse_end {
+        nsc_begin_frame();
+        assert!(unsafe { nsc_resolve(&raw const req_small, &raw mut out) });
+        assert_eq!(
+            out.cover_id, reused.cover_id,
+            "disk cache hit must not trigger redundant hot-swap"
+        );
+        nsc_end_frame();
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert_eq!(list_dir_names(&disk_dir), vec![cached_name]);
+
+    // 4. Baked `fps` cap in optimizer (`max_fps = 15` on 60fps clip -> ~15fps H.264 refs=1).
+    sess.apply_cpu_settings_full(true, true, 1.0, 15, true, fps_dir.to_str().unwrap());
+    let fps_first = resolve_cover(&clip_60fps, (0, 0), Some("1"), Duration::from_secs(5))
+        .expect("60fps clip with optimize + max_fps=15");
+    assert_eq!((fps_first.width, fps_first.height), (64, 36));
+
+    let c_60 = CString::new(clip_60fps.to_str().unwrap()).unwrap();
+    let req_60 = NscPlayRequest {
+        rule_path: c_60.as_ptr(),
+        rule_speed: null(),
+        rule_loop: c_loop.as_ptr(),
+        width: 0,
+        height: 0,
+        rule_fps: null(),
+    };
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut fps_cached: Option<PathBuf> = None;
+    while Instant::now() < deadline {
+        nsc_begin_frame();
+        assert!(unsafe { nsc_resolve(&raw const req_60, &raw mut out) });
+        let cid = out.cover_id;
+        nsc_end_frame();
+        let _ = nsc_next_frame_us(cid);
+
+        let names = list_dir_names(&fps_dir);
+        let ready: Vec<&String> = names
+            .iter()
+            .filter(|n| n.starts_with("nsc-") && n.ends_with("-v1.mp4"))
+            .collect();
+        let temps: Vec<&String> = names
+            .iter()
+            .filter(|n| n.starts_with(".nsc-tmp."))
+            .collect();
+        if ready.len() == 1 && temps.is_empty() {
+            fps_cached = Some(fps_dir.join(ready[0]));
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let fps_cached = fps_cached.expect("expected baked-fps nsc-*-v1.mp4 in fps_dir");
+    let fps_probe = ffprobe_stream_kv(
+        &fps_cached,
+        "stream=codec_name,pix_fmt,has_b_frames,r_frame_rate",
+    );
+    assert_eq!(
+        fps_probe.get("codec_name").map(String::as_str),
+        Some("h264")
+    );
+    assert_eq!(
+        fps_probe.get("pix_fmt").map(String::as_str),
+        Some("yuv420p")
+    );
+    assert_eq!(fps_probe.get("has_b_frames").map(String::as_str), Some("0"));
+    let fps_sps = noshare_cover::media::video::demux::probe(&fps_cached)
+        .expect("demux::probe baked-fps disk cache");
+    assert_eq!(fps_sps.bit_depth, 8);
+    assert!(fps_sps.chroma_420);
+    assert_eq!(fps_sps.max_ref_frames, Some(1));
+    assert_eq!(fps_sps.max_dpb_frames, Some(1));
+    assert!(!fps_sps.has_b_frames);
+    let baked_fps = parse_rate_ratio(fps_probe.get("r_frame_rate").expect("r_frame_rate present"));
+    assert!(
+        (14.0..=16.0).contains(&baked_fps),
+        "expected optimizer to bake ~15fps (got {baked_fps})"
+    );
+    assert!(drain_notification().is_none());
+
+    drop(sess);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------------
+// 7. Missing-Library Graceful Degradation & Worker/Child Teardown (Subproc)
 // ---------------------------------------------------------------------------
 
 #[test]
 fn missing_library_env_override_degrades_gracefully() {
     if let Ok(case) = std::env::var("NSC_SUBPROC_CASE") {
         let Some(fx) = fixtures() else { return };
-        let _sess = FfiSession::start(true);
+        let sess = FfiSession::start(true);
         match case.as_str() {
             "avcodec" => {
-                // Explicit nonexistent libavcodec env path: must never crash; H.264 8-bit,
-                // VP9, and AV1 still decode via candidates or dedicated fallbacks, and HEVC
-                // either decodes (via system candidate) or reports a clean error.
-                for name in ["h264_bt709_tv.mp4", "vp9_p0.webm", "av1_main8.mp4"] {
+                // Wave 4 unified CPU decode onto libavcodec alone: explicit bad path must
+                // report a clean error mentioning libavcodec across every codec without panicking.
+                for name in [
+                    "h264_bt709_tv.mp4",
+                    "hevc_main8.mp4",
+                    "vp9_p0.webm",
+                    "av1_main8.mp4",
+                ] {
                     let Some(path) = require_clip(fx, name) else {
                         continue;
                     };
-                    let f = resolve_cover(&path, (0, 0), None, Duration::from_secs(5))
-                        .unwrap_or_else(|e| {
-                            panic!("avcodec-missing fallback failed on {name}: {e}")
-                        });
-                    assert_eq!((f.width, f.height), (64, 36));
-                }
-                if let Some(hevc) = require_clip(fx, "hevc_main8.mp4") {
-                    match resolve_cover(&hevc, (0, 0), None, Duration::from_secs(5)) {
-                        Ok(f) => assert_eq!((f.width, f.height), (64, 36)),
-                        Err(e) => assert!(!e.is_empty()),
-                    }
-                }
-            }
-            "dav1d" => {
-                if let Some(av1) = require_clip(fx, "av1_main8.mp4") {
-                    let f = resolve_cover(&av1, (0, 0), None, Duration::from_secs(5))
-                        .expect("AV1 must degrade cleanly when NOSHARE_COVER_DAV1D is bad");
-                    assert_eq!((f.width, f.height), (64, 36));
-                }
-            }
-            "openh264_vpx" => {
-                for name in ["h264_high10.mp4", "vp9_p0.webm"] {
-                    let Some(path) = require_clip(fx, name) else {
-                        continue;
+                    let Err(err) = resolve_cover(&path, (0, 0), None, Duration::from_secs(5))
+                    else {
+                        panic!("bad NOSHARE_COVER_AVCODEC must fail on {name}");
                     };
-                    let f = resolve_cover(&path, (0, 0), None, Duration::from_secs(5))
-                        .unwrap_or_else(|e| panic!("openh264/vpx-missing failed on {name}: {e}"));
+                    assert!(
+                        err.to_ascii_lowercase().contains("libavcodec"),
+                        "expected libavcodec error on {name}, got: {err}"
+                    );
+                }
+            }
+            "ffmpeg_bin" => {
+                // Missing `ffmpeg` CLI with `optimize = true` must silently fall back to normal
+                // libavcodec playback with zero error notifications or crashes.
+                sess.apply_cpu_settings_full(true, true, 1.0, 0, true, "");
+                if let Some(high10) = require_clip(fx, "h264_high10.mp4") {
+                    let f = resolve_cover(&high10, (0, 0), Some("1"), Duration::from_secs(5))
+                        .expect("missing ffmpeg CLI must fall back cleanly to libavcodec");
                     assert_eq!((f.width, f.height), (64, 36));
+                    assert_rgb_near(
+                        f.sample_rgb(32, 18),
+                        [TARGET_R, TARGET_G, TARGET_B],
+                        8,
+                        "missing ffmpeg binary fallback",
+                    );
+                    std::thread::sleep(Duration::from_millis(80));
+                    assert!(
+                        drain_notification().is_none(),
+                        "missing ffmpeg binary must not spam user notifications"
+                    );
                 }
             }
             other => panic!("unknown NSC_SUBPROC_CASE={other}"),
@@ -2315,15 +2663,8 @@ fn missing_library_env_override_degrades_gracefully() {
             &[("NOSHARE_COVER_AVCODEC", "/nonexistent/libavcodec.so.99")],
         ),
         (
-            "dav1d",
-            &[("NOSHARE_COVER_DAV1D", "/nonexistent/libdav1d.so.99")],
-        ),
-        (
-            "openh264_vpx",
-            &[
-                ("NOSHARE_COVER_OPENH264", "/nonexistent/libopenh264.so.99"),
-                ("NOSHARE_COVER_LIBVPX", "/nonexistent/libvpx.so.99"),
-            ],
+            "ffmpeg_bin",
+            &[("NOSHARE_COVER_FFMPEG", "/nonexistent/ffmpeg-missing")],
         ),
     ];
 
@@ -2361,6 +2702,111 @@ fn task_threads() -> Vec<String> {
                 .unwrap_or_default()
         })
         .collect()
+}
+
+fn direct_child_pids() -> Vec<u32> {
+    let Ok(rd) = std::fs::read_dir("/proc/self/task") else {
+        return Vec::new();
+    };
+    let mut pids = Vec::new();
+    for entry in rd.filter_map(Result::ok) {
+        if let Ok(text) = std::fs::read_to_string(entry.path().join("children")) {
+            for tok in text.split_whitespace() {
+                if let Ok(pid) = tok.parse::<u32>() {
+                    pids.push(pid);
+                }
+            }
+        }
+    }
+    pids
+}
+
+#[test]
+fn optimize_shutdown_reaps_ffmpeg_children_and_threads() {
+    if std::env::var_os("NSC_SUBPROC_OPT_SHUTDOWN").is_some() {
+        let Some(fx) = fixtures() else { return };
+        let Some(big) = require_clip(fx, "h264_high10_512x288.mp4") else {
+            return;
+        };
+        let Some(clip_60) = require_clip(fx, "h264_60fps.mp4") else {
+            return;
+        };
+
+        let baseline_threads = task_threads();
+        assert!(
+            !baseline_threads.iter().any(|t| t.starts_with("noshare")),
+            "unexpected pre-existing noshare threads: {baseline_threads:?}"
+        );
+        assert!(
+            direct_child_pids().is_empty(),
+            "unexpected pre-existing child processes: {:?}",
+            direct_child_pids()
+        );
+
+        {
+            let sess = FfiSession::start(true);
+            sess.apply_cpu_settings_full(true, true, 1.0, 15, true, "");
+            // Prewarm + resolve two clips that trigger background `ffmpeg` optimization,
+            // then drop FfiSession immediately (`nsc_shutdown`) while transcode may be mid-flight.
+            let c_60 = CString::new(clip_60.to_str().unwrap()).unwrap();
+            let prewarm_req = NscPlayRequest {
+                rule_path: c_60.as_ptr(),
+                rule_speed: null(),
+                rule_loop: null(),
+                width: 0,
+                height: 0,
+                rule_fps: null(),
+            };
+            unsafe { nsc_prewarm(&raw const prewarm_req) };
+            let f = resolve_cover(&big, (0, 0), Some("1"), Duration::from_secs(5))
+                .expect("decode high10_512x288 before shutdown");
+            assert_eq!((f.width, f.height), (512, 288));
+        }
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let now_threads = task_threads();
+            let leftover_nsc: Vec<&String> = now_threads
+                .iter()
+                .filter(|t| t.starts_with("noshare"))
+                .collect();
+            let children = direct_child_pids();
+            if leftover_nsc.is_empty()
+                && now_threads.len() <= baseline_threads.len()
+                && children.is_empty()
+            {
+                return;
+            }
+            if Instant::now() >= deadline {
+                panic!(
+                    "optimizer shutdown leaked threads/children: baseline_threads={} ({baseline_threads:?}), now_threads={} ({now_threads:?}), children={children:?}",
+                    baseline_threads.len(),
+                    now_threads.len()
+                );
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    let Some(fx) = fixtures() else { return };
+    let exe = std::env::current_exe().expect("current_exe");
+    let out = Command::new(exe)
+        .args([
+            "--exact",
+            "optimize_shutdown_reaps_ffmpeg_children_and_threads",
+            "--test-threads=1",
+            "--nocapture",
+        ])
+        .env("NSC_SUBPROC_OPT_SHUTDOWN", "1")
+        .env("NSC_SUBPROC_FIXTURES", &fx.dir)
+        .output()
+        .expect("spawn opt-shutdown child");
+    assert!(
+        out.status.success(),
+        "opt-shutdown child failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
 }
 
 #[test]

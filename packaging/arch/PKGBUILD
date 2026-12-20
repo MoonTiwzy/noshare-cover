@@ -2,7 +2,7 @@
 # Rebuild the package after updating hyprland: a plugin built against other
 # headers refuses to load (hash check) instead of crashing the compositor.
 pkgname=hyprland-noshare-cover-git
-pkgver=2.4.0
+pkgver=2.4.1
 pkgrel=1
 pkgdesc="Hyprland plugin: image or video instead of the no_screen_share black box"
 arch=('x86_64' 'aarch64')
@@ -11,13 +11,10 @@ license=('GPL-3.0-only')
 depends=('hyprland' 'gcc-libs' 'glibc')
 makedepends=('cargo' 'git' 'pkgconf')
 optdepends=(
+    'ffmpeg: CPU decoding for all codecs (H.264/HEVC/AV1/VP8/VP9) and automatic video optimization'
     'vulkan-icd-loader: GPU decoding via Vulkan Video (NVIDIA, AMD, Intel)'
     'libva: GPU decoding via VA-API (Intel, AMD)'
     'mesa: libgbm for VA-API and Mesa GPU drivers'
-    'ffmpeg: CPU decoding for H.264 High 10/4:2:2/4:4:4, HEVC, and fallback codecs'
-    'dav1d: AV1 decoding on CPU'
-    'openh264: H.264 8-bit fallback decoding on CPU'
-    'libvpx: VP8/VP9 decoding on CPU'
     'nvidia-utils: NVIDIA Vulkan Video driver (and legacy NVDEC if built with NSC_NVDEC=1)'
 )
 provides=('hyprland-noshare-cover')
@@ -29,7 +26,7 @@ options=('!lto' '!debug')
 
 pkgver() {
     cd noshare-cover
-    printf '2.4.0.r%s.%s' "$(git rev-list --count HEAD)" "$(git rev-parse --short HEAD)"
+    printf '2.4.1.r%s.%s' "$(git rev-list --count HEAD)" "$(git rev-parse --short HEAD)"
 }
 
 prepare() {

@@ -21,15 +21,17 @@ extern "C" {
 #endif
 
 typedef struct {
-    const char* path_cover; /* "" = default file from ~/.config/hypr */
+    const char* path_cover;         /* "" = default file from ~/.config/hypr */
     bool        loop;
-    bool        no_file;    /* path_cover is an effect, not a file: don't look for the default one */
-    bool        cpu_nv12;   /* compositor supports direct GLES NV12 (R8+RG8) CPU covers */
-    uint16_t    max_fps;    /* 0 = native/unlimited, clamped to 0..=240 */
+    bool        no_file;            /* path_cover is an effect, not a file: don't look for the default one */
+    bool        cpu_nv12;           /* compositor supports direct GLES NV12 (R8+RG8) CPU covers */
+    uint8_t     optimize;           /* non-zero = auto-optimize heavy video covers in background */
+    uint16_t    max_fps;            /* 0 = native/unlimited, clamped to 0..=240 */
     double      speed;
-    const char* backend;    /* "auto" | "gpu" | "cpu" | "vulkan" | "vaapi" | "nvdec" */
-    const char* gpu_device; /* "" = the compositor's GPU, or the first render node */
-    uint64_t    render_dev; /* st_rdev of the DRM node the compositor draws with, 0 = unknown */
+    const char* backend;            /* "auto" | "gpu" | "cpu" | "vulkan" | "vaapi" | "nvdec" */
+    const char* gpu_device;         /* "" = the compositor's GPU, or the first render node */
+    uint64_t    render_dev;         /* st_rdev of the DRM node the compositor draws with, 0 = unknown */
+    const char* optimize_cache_dir; /* NULL or "" = RAM-only memfd; non-empty = persistent cache dir */
 } nsc_settings;
 
 /* Overrides from a window rule (NULL = field not set), and the size the cover is drawn
@@ -118,8 +120,10 @@ NSC_ASSERT(offsetof(nsc_frame, pixels) == 32 && offsetof(nsc_frame, fourcc) == 4
                offsetof(nsc_frame, color_range) == 45 && offsetof(nsc_frame, modifier) == 48 && offsetof(nsc_frame, planes) == 60,
            "nsc_frame offsets");
 NSC_ASSERT(sizeof(nsc_plane) == 12, "nsc_plane layout");
-NSC_ASSERT(sizeof(nsc_settings) == 48 && offsetof(nsc_settings, cpu_nv12) == 10 && offsetof(nsc_settings, max_fps) == 12 &&
-               offsetof(nsc_settings, speed) == 16 && offsetof(nsc_settings, render_dev) == 40,
+NSC_ASSERT(sizeof(nsc_settings) == 56 && offsetof(nsc_settings, cpu_nv12) == 10 &&
+               offsetof(nsc_settings, optimize) == 11 && offsetof(nsc_settings, max_fps) == 12 &&
+               offsetof(nsc_settings, speed) == 16 && offsetof(nsc_settings, render_dev) == 40 &&
+               offsetof(nsc_settings, optimize_cache_dir) == 48,
            "nsc_settings layout");
 NSC_ASSERT(sizeof(nsc_play_request) == 40 && offsetof(nsc_play_request, width) == 24 && offsetof(nsc_play_request, rule_fps) == 32,
            "nsc_play_request layout");

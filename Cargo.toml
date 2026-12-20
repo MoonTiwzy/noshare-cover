@@ -1,6 +1,6 @@
 [package]
 name = "noshare-cover"
-version = "2.4.0"
+version = "2.4.1"
 edition = "2024"
 rust-version = "1.89"
 description = "Hyprland plugin: image or video instead of the no_screen_share black box"
@@ -19,7 +19,7 @@ default-members = ["."]
 crate-type = ["staticlib", "rlib"]
 
 [features]
-default = ["vulkan", "vaapi", "cpu-ffmpeg", "cpu-av1", "cpu-h264", "cpu-vpx"]
+default = ["vulkan", "vaapi", "cpu-ffmpeg"]
 # Vulkan Video (NVIDIA, AMD, Intel): zero-CUDA hardware decode via gpu-helper (memfd + dlopen)
 vulkan = []
 # NVIDIA: NVDEC via libcuda/libnvcuvid from the driver (dlopen, explicit opt-in)
@@ -28,12 +28,6 @@ nvdec = []
 vaapi = []
 # Universal CPU decoder via system libavcodec (dlopen): H.264 High 10/4:2:2/4:4:4, HEVC, VP8/VP9, AV1
 cpu-ffmpeg = []
-# AV1 on CPU: system libdav1d (dlopen)
-cpu-av1 = []
-# H.264 on CPU: system libopenh264 (dlopen)
-cpu-h264 = []
-# VP8/VP9 on CPU: system libvpx (dlopen)
-cpu-vpx = []
 
 [dependencies]
 fdeflate = "0.3"

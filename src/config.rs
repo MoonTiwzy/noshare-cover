@@ -72,6 +72,11 @@ pub struct Settings {
     pub nv12_mods: Vec<u64>,
     /// OpenGL driver/device UUIDs for `GL_EXT_memory_object_fd` (`OPAQUE_FD`) NV12 interop.
     pub gl_uuids: Option<GlUuids>,
+    /// Automatically optimize heavy/suboptimal short video covers in the background into
+    /// fast H.264 8-bit 4:2:0 `refs=1, bf=0` (RAM-only `memfd` by default).
+    pub optimize: bool,
+    /// Optional persistent cache directory for optimized videos (`None` = RAM-only `memfd`).
+    pub optimize_cache_dir: Option<PathBuf>,
 }
 
 impl Default for Settings {
@@ -87,6 +92,8 @@ impl Default for Settings {
             cpu_nv12: false,
             nv12_mods: Vec::new(),
             gl_uuids: None,
+            optimize: true,
+            optimize_cache_dir: None,
         }
     }
 }
@@ -106,6 +113,10 @@ pub struct RawSettings<'a> {
     pub render_dev: u64,
     /// Compositor supports direct GLES3 NV12 upload for CPU video frames.
     pub cpu_nv12: bool,
+    /// Enable background optimization of heavy video covers.
+    pub optimize: bool,
+    /// Optional persistent cache directory for optimized videos (`""` = RAM-only `memfd`).
+    pub optimize_cache_dir: &'a str,
 }
 
 /// Config error: shown to the user, defaults are used instead.
@@ -150,6 +161,11 @@ impl Settings {
             dev => Some(expand_home(dev)),
         };
 
+        let optimize_cache_dir = match raw.optimize_cache_dir.trim() {
+            "" => None,
+            dir => Some(expand_home(dir)),
+        };
+
         let settings = Self {
             path_cover,
             looped: raw.looped,
@@ -161,6 +177,8 @@ impl Settings {
             cpu_nv12: raw.cpu_nv12,
             nv12_mods: Vec::new(),
             gl_uuids: None,
+            optimize: raw.optimize,
+            optimize_cache_dir,
         };
         (settings, err)
     }
@@ -394,6 +412,8 @@ mod tests {
             gpu_device: "",
             render_dev: 0,
             cpu_nv12: true,
+            optimize: false,
+            optimize_cache_dir: "",
         };
         let (s, err) = Settings::from_raw(&raw);
         assert_eq!(s.backend, Backend::Auto);
@@ -456,5 +476,30 @@ mod tests {
         std::fs::write(dir.join("noshare-cover.png"), b"x").unwrap();
         assert_eq!(default_media_path_in(&dir), dir.join("noshare-cover.png"));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn optimize_defaults_and_cache_dir_expansion() {
+        let def = Settings::default();
+        assert!(def.optimize);
+        assert!(def.optimize_cache_dir.is_none());
+
+        let (s_empty, err) = Settings::from_raw(&RawSettings {
+            optimize: true,
+            optimize_cache_dir: "   ",
+            ..RawSettings::default()
+        });
+        assert!(err.is_none());
+        assert!(s_empty.optimize);
+        assert!(s_empty.optimize_cache_dir.is_none());
+
+        let (s_tilde, err) = Settings::from_raw(&RawSettings {
+            optimize: true,
+            optimize_cache_dir: " ~/cache/nsc ",
+            ..RawSettings::default()
+        });
+        assert!(err.is_none());
+        assert!(s_tilde.optimize);
+        assert_eq!(s_tilde.optimize_cache_dir, Some(expand_home("~/cache/nsc")));
     }
 }

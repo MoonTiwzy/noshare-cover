@@ -316,6 +316,8 @@ namespace nsc {
     extern SP<Config::Values::CIntValue>    g_cfgFps;
     extern SP<Config::Values::CStringValue> g_cfgBackend;
     extern SP<Config::Values::CStringValue> g_cfgGpu;
+    extern SP<Config::Values::CBoolValue>   g_cfgOptimize;
+    extern SP<Config::Values::CStringValue> g_cfgOptimizeCacheDir;
     extern SP<Config::Values::CIntValue>    g_cfgCloseHold;
     extern SP<Config::Values::CStringValue> g_cfgShowTo;
     extern SP<Config::Values::CStringValue> g_cfgHideFrom;
@@ -397,6 +399,7 @@ namespace nsc {
     // is only woken if idle.
     void     startPump(bool soon = true);
     void     syncPumpAfterFrame(const PHLMONITOR& mon, bool holding);
+    void     updateClosingCoverId(const SRuleValues& rules, uint64_t coverId);
     void     armIdleGc(bool resetGrace = true);
     void     onScreenshareState(bool started);
     void     onWindowClose(const PHLWINDOW& w);

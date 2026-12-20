@@ -96,14 +96,7 @@ enum Container {
     Matroska,
 }
 
-/// Detect the container from the first bytes: extensions can't be trusted (an mp4 named .mkv
-/// is common). If unrecognized, fall back to the extension.
-fn sniff(path: &Path) -> PipeResult<Container> {
-    let mut head = [0u8; 12];
-    let n = File::open(path)
-        .and_then(|mut f| f.read(&mut head))
-        .map_err(|e| e.to_string())?;
-    let head = &head[..n];
+fn sniff_bytes(head: &[u8], path: Option<&Path>) -> PipeResult<Container> {
     if head.starts_with(&[0x1a, 0x45, 0xdf, 0xa3]) {
         return Ok(Container::Matroska);
     }
@@ -116,15 +109,34 @@ fn sniff(path: &Path) -> PipeResult<Container> {
         return Ok(Container::Mp4);
     }
     let ext = path
-        .extension()
+        .and_then(|p| p.extension())
         .and_then(|e| e.to_str())
         .unwrap_or_default()
         .to_ascii_lowercase();
     match ext.as_str() {
         "mp4" | "m4v" | "mov" => Ok(Container::Mp4),
         "webm" | "mkv" => Ok(Container::Matroska),
+        "" => Err("unrecognized container header".into()),
         other => Err(format!("container .{other} is not supported")),
     }
+}
+
+/// Detect the container from the first bytes: extensions can't be trusted (an mp4 named .mkv
+/// is common). If unrecognized, fall back to the extension.
+fn sniff(path: &Path) -> PipeResult<Container> {
+    let mut head = [0u8; 12];
+    let n = File::open(path)
+        .and_then(|mut f| f.read(&mut head))
+        .map_err(|e| e.to_string())?;
+    sniff_bytes(&head[..n], Some(path))
+}
+
+fn sniff_file(file: &mut File) -> PipeResult<Container> {
+    let mut head = [0u8; 12];
+    file.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
+    let n = file.read(&mut head).map_err(|e| e.to_string())?;
+    file.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
+    sniff_bytes(&head[..n], None)
 }
 
 pub fn open(path: &Path) -> PipeResult<Box<dyn Demuxer>> {
@@ -132,6 +144,329 @@ pub fn open(path: &Path) -> PipeResult<Box<dyn Demuxer>> {
         Container::Mp4 => Box::new(Mp4Demux::open(path)?),
         Container::Matroska => Box::new(MkvDemux::open(path)?),
     })
+}
+
+/// Open a demuxer directly from an already-open seekable `File` (such as an anonymous
+/// Linux `memfd` opened via `/proc/self/fd/N`).
+pub fn open_file(mut file: File) -> PipeResult<Box<dyn Demuxer>> {
+    Ok(match sniff_file(&mut file)? {
+        Container::Mp4 => Box::new(Mp4Demux::open_file(file)?),
+        Container::Matroska => Box::new(MkvDemux::open_file(file)?),
+    })
+}
+
+/// Fast `< 1 ms` container/bitstream header summary for the background video optimizer
+/// (zero `ffprobe` subprocess fork).
+#[derive(Debug, Clone)]
+pub struct VideoProbe {
+    pub file_size: u64,
+    pub codec: Codec,
+    pub width: u32,
+    pub height: u32,
+    pub duration: Option<Duration>,
+    /// Exact video sample count on MP4; on Matroska, `Some(n)` when EOF was reached
+    /// within the initial short peek (capturing 0/1-frame clips), else `None`.
+    pub sample_count: Option<usize>,
+    pub avg_fps: Option<f64>,
+    pub bit_depth: u8,
+    pub chroma_420: bool,
+    pub h264_profile_idc: Option<u8>,
+    pub max_ref_frames: Option<u8>,
+    pub max_dpb_frames: Option<u8>,
+    pub has_b_frames: bool,
+    pub has_alpha: bool,
+}
+
+struct CodecConfigSummary {
+    bit_depth: u8,
+    chroma_420: bool,
+    h264_profile_idc: Option<u8>,
+    max_ref_frames: Option<u8>,
+    max_dpb_frames: Option<u8>,
+    has_b_frames: bool,
+}
+
+fn inspect_codec_config(codec: &Codec, config: Option<&[u8]>) -> CodecConfigSummary {
+    let mut out = CodecConfigSummary {
+        bit_depth: 8,
+        chroma_420: true,
+        h264_profile_idc: None,
+        max_ref_frames: None,
+        max_dpb_frames: None,
+        has_b_frames: false,
+    };
+
+    let Some(raw) = config else {
+        return out;
+    };
+    match codec {
+        Codec::H264 => {
+            if raw.len() >= 2 && raw[0] == 1 {
+                out.h264_profile_idc = Some(raw[1]);
+                match raw[1] {
+                    110 => out.bit_depth = 10,
+                    122 | 244 => out.chroma_420 = false,
+                    _ => {}
+                }
+            }
+            if let Some(cfg) = bitstream::parse_avcc(raw)
+                && let Some(sps) = cfg
+                    .parameter_sets
+                    .iter()
+                    .find(|nal| nal.first().is_some_and(|b| (b & 0x1f) == 7))
+                && let Some(sum) = bitstream::parse_h264_sps_summary(sps)
+            {
+                out.h264_profile_idc = Some(sum.profile_idc);
+                out.bit_depth = sum.bit_depth;
+                out.chroma_420 = sum.chroma_format_idc == 1;
+                out.max_ref_frames = Some(sum.max_num_ref_frames);
+                out.max_dpb_frames = sum.max_dec_frame_buffering;
+                out.has_b_frames = sum.max_num_reorder_frames.is_some_and(|r| r > 0);
+            }
+        }
+        Codec::Hevc => {
+            if let Some((bd, c420)) = bitstream::hvcc_bit_depth_and_chroma(raw) {
+                out.bit_depth = bd;
+                out.chroma_420 = c420;
+            }
+        }
+        Codec::Av1 => {
+            if let Some((bd, c420)) = bitstream::av1c_bit_depth_and_chroma(raw) {
+                out.bit_depth = bd;
+                out.chroma_420 = c420;
+            }
+        }
+        Codec::Vp9 => {
+            // Matroska V_VP9 CodecPrivate TLV (id, len, val): 3 = bit depth, 4 = chroma subsampling.
+            let mut pos = 0;
+            while pos + 2 <= raw.len() {
+                let id = raw[pos];
+                let len = usize::from(raw[pos + 1]);
+                pos += 2;
+                if pos + len > raw.len() {
+                    break;
+                }
+                if len == 1 {
+                    match id {
+                        3 if matches!(raw[pos], 8 | 10 | 12) => out.bit_depth = raw[pos],
+                        4 => out.chroma_420 = raw[pos] <= 1,
+                        _ => {}
+                    }
+                }
+                pos += len;
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+fn probe_mp4(file: File, file_size: u64) -> PipeResult<VideoProbe> {
+    let mut reader = BufReader::new(file);
+    let video =
+        |trak: &re_mp4::TrakBox| trak.mdia.minf.stbl.stsd.kind() == Some(re_mp4::TrackKind::Video);
+    let mp4 =
+        re_mp4::Mp4::read_tracks(&mut reader, file_size, video).map_err(|e| format!("MP4: {e}"))?;
+    let track = mp4
+        .tracks()
+        .values()
+        .filter(|t| t.kind == Some(re_mp4::TrackKind::Video))
+        .max_by_key(|t| {
+            let enabled = t.trak(&mp4).tkhd.flags & (re_mp4::TrackFlag::TrackEnabled as u32) != 0;
+            (enabled, t.samples.len() > 1, std::cmp::Reverse(t.track_id))
+        })
+        .ok_or("no video track in MP4")?;
+
+    let codec = codec_from_mp4(track, &mp4);
+    let config = track.raw_codec_config(&mp4);
+    let mut cfg = inspect_codec_config(&codec, config.as_deref());
+
+    if let re_mp4::StsdBoxContent::Vp09(vp09) = &track.trak(&mp4).mdia.minf.stbl.stsd.contents {
+        let vpcc = &vp09.vpcc.contents;
+        if vpcc.bit_depth > 0 {
+            cfg.bit_depth = vpcc.bit_depth;
+        }
+        cfg.chroma_420 = vpcc.chroma_subsampling <= 1;
+    }
+
+    let duration = (track.timescale > 0 && track.duration > 0)
+        .then(|| track.duration as f64 / track.timescale as f64)
+        .and_then(|secs| Duration::try_from_secs_f64(secs).ok());
+
+    let sample_count = track.samples.len();
+    let cts_reorder = track
+        .samples
+        .windows(2)
+        .take(64)
+        .any(|w| w[1].composition_timestamp < w[0].composition_timestamp);
+
+    let avg_fps = if sample_count >= 2 {
+        duration
+            .filter(|d| !d.is_zero())
+            .map(|d| sample_count as f64 / d.as_secs_f64())
+            .or_else(|| {
+                let first = track.samples.first()?;
+                let last = track.samples.last()?;
+                let span = last
+                    .composition_timestamp
+                    .saturating_sub(first.composition_timestamp);
+                (span > 0 && first.timescale > 0)
+                    .then(|| (sample_count - 1) as f64 * first.timescale as f64 / span as f64)
+            })
+    } else {
+        None
+    };
+
+    Ok(VideoProbe {
+        file_size,
+        codec,
+        width: u32::from(track.width),
+        height: u32::from(track.height),
+        duration,
+        sample_count: Some(sample_count),
+        avg_fps,
+        bit_depth: cfg.bit_depth,
+        chroma_420: cfg.chroma_420,
+        h264_profile_idc: cfg.h264_profile_idc,
+        max_ref_frames: cfg.max_ref_frames,
+        max_dpb_frames: cfg.max_dpb_frames,
+        has_b_frames: cfg.has_b_frames || cts_reorder,
+        has_alpha: false,
+    })
+}
+
+fn probe_mkv(file: File, file_size: u64) -> PipeResult<VideoProbe> {
+    let mut mkv = matroska_demuxer::MatroskaFile::open(BufReader::new(file))
+        .map_err(|e| format!("MKV: {e}"))?;
+    let entry = mkv
+        .tracks()
+        .iter()
+        .filter(|t| t.track_type() == matroska_demuxer::TrackType::Video)
+        .find(|t| !matches!(codec_from_mkv(t.codec_id()), Codec::Other(_)))
+        .or_else(|| {
+            mkv.tracks()
+                .iter()
+                .find(|t| t.track_type() == matroska_demuxer::TrackType::Video)
+        })
+        .ok_or("no video track in MKV")?;
+
+    let codec = codec_from_mkv(entry.codec_id());
+    let stripped = Stripped::from_track(entry)?;
+    let private = entry
+        .codec_private()
+        .map(|private| [&stripped.private[..], private].concat());
+    let mut cfg = inspect_codec_config(&codec, private.as_deref());
+
+    let (width, height, has_alpha) = entry
+        .video()
+        .map(|v| {
+            (
+                v.pixel_width().get() as u32,
+                v.pixel_height().get() as u32,
+                v.alpha_mode().unwrap_or(0) != 0,
+            )
+        })
+        .unwrap_or((0, 0, false));
+    let scale_ns = mkv.info().timestamp_scale().get();
+    let duration = mkv
+        .info()
+        .duration()
+        .filter(|d| *d > 0.0)
+        .and_then(|d| Duration::try_from_secs_f64(d * scale_ns as f64 / 1e9).ok());
+    let track_num = entry.track_number().get();
+    let default_ns = entry.default_duration().map(|d| d.get());
+    let mut avg_fps = default_ns
+        .filter(|&ns| ns > 0)
+        .map(|ns| 1e9_f64 / ns as f64);
+
+    // Peek up to 16 video frames: detects 1-frame clips, B-frame PTS reorder, VP9
+    // profile 1/2/3 when CodecPrivate is absent, and avg_fps when DefaultDuration is absent.
+    const PEEK_FRAMES: usize = 16;
+    let mut frame = matroska_demuxer::Frame::default();
+    let mut seen = 0usize;
+    let mut eof = false;
+    let mut pts_reorder = false;
+    let mut prev_ts: Option<u64> = None;
+    let mut min_ts = u64::MAX;
+    let mut max_ts = 0u64;
+    let mut scanned = 0usize;
+    while seen < PEEK_FRAMES && scanned < 256 {
+        scanned += 1;
+        match mkv.next_frame(&mut frame) {
+            Ok(false) => {
+                eof = true;
+                break;
+            }
+            Ok(true) => {
+                if frame.track != track_num {
+                    continue;
+                }
+                if seen == 0
+                    && codec == Codec::Vp9
+                    && let Some(&b0) = frame.data.first()
+                    && (b0 >> 6) == 0b10
+                {
+                    let vp9_profile = (((b0 >> 4) & 1) << 1) | ((b0 >> 5) & 1);
+                    if vp9_profile >= 2 {
+                        cfg.bit_depth = cfg.bit_depth.max(10);
+                    }
+                    if vp9_profile == 1 || vp9_profile == 3 {
+                        cfg.chroma_420 = false;
+                    }
+                }
+                if let Some(prev) = prev_ts
+                    && frame.timestamp < prev
+                {
+                    pts_reorder = true;
+                }
+                prev_ts = Some(frame.timestamp);
+                min_ts = min_ts.min(frame.timestamp);
+                max_ts = max_ts.max(frame.timestamp);
+                seen += 1;
+            }
+            Err(_) => break,
+        }
+    }
+    if avg_fps.is_none() && seen >= 2 && max_ts > min_ts {
+        let span_secs = (max_ts - min_ts).saturating_mul(scale_ns) as f64 / 1e9;
+        if span_secs > 0.0 {
+            avg_fps = Some((seen - 1) as f64 / span_secs);
+        }
+    }
+
+    Ok(VideoProbe {
+        file_size,
+        codec,
+        width,
+        height,
+        duration,
+        sample_count: eof.then_some(seen),
+        avg_fps,
+        bit_depth: cfg.bit_depth,
+        chroma_420: cfg.chroma_420,
+        h264_profile_idc: cfg.h264_profile_idc,
+        max_ref_frames: cfg.max_ref_frames,
+        max_dpb_frames: cfg.max_dpb_frames,
+        has_b_frames: cfg.has_b_frames || pts_reorder,
+        has_alpha,
+    })
+}
+
+/// Fast `< 1 ms` container/bitstream header probe used by `optimize.rs` to decide whether
+/// a video cover benefits from background H.264 8-bit `refs=1, bf=0` optimization.
+pub fn probe(path: &Path) -> PipeResult<VideoProbe> {
+    let mut file = File::open(path).map_err(|e| e.to_string())?;
+    let file_size = file.metadata().map_err(|e| e.to_string())?.len();
+    let container = {
+        let mut head = [0u8; 12];
+        let n = file.read(&mut head).map_err(|e| e.to_string())?;
+        file.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
+        sniff_bytes(&head[..n], Some(path))?
+    };
+    match container {
+        Container::Mp4 => probe_mp4(file, file_size),
+        Container::Matroska => probe_mkv(file, file_size),
+    }
 }
 
 // ------------------------------------------------------------------ MP4 / MOV
@@ -159,6 +494,11 @@ pub struct Mp4Demux {
 impl Mp4Demux {
     pub fn open(path: &Path) -> PipeResult<Self> {
         let file = File::open(path).map_err(|e| e.to_string())?;
+        Self::open_file(file)
+    }
+
+    pub fn open_file(mut file: File) -> PipeResult<Self> {
+        file.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
         let size = file.metadata().map_err(|e| e.to_string())?.len();
         let mut reader = BufReader::new(file);
         // only the video's samples: an audio track's (QuickTime counts one per PCM frame
@@ -414,6 +754,11 @@ pub struct MkvDemux {
 impl MkvDemux {
     pub fn open(path: &Path) -> PipeResult<Self> {
         let file = File::open(path).map_err(|e| e.to_string())?;
+        Self::open_file(file)
+    }
+
+    pub fn open_file(mut file: File) -> PipeResult<Self> {
+        file.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
         let reader_slot = Arc::new(Mutex::new(Some(BufReader::new(file))));
         let mkv = Self::read(&reader_slot)?;
 

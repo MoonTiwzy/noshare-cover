@@ -147,28 +147,51 @@ Backend (`backend` in the config):
   Vulkan Video as spare) to avoid waking GPU decode clocks and VRAM for tiny clips, while
   higher-resolution covers (`> 1280x720`) prefer Vulkan Video first. On AMD/Intel GPUs, `auto`
   tries Vulkan Video then VA-API on the compositor GPU, then awake secondary GPUs
-  (`power/runtime_status != suspended`), then the ordered CPU cascade:
-  - H.264: `libavcodec` (supports High 10 / 4:2:2 / 4:4:4) -> `libopenh264`
-  - HEVC: `libavcodec`
-  - AV1: `libdav1d` -> `libavcodec`
-  - VP8/VP9: `libvpx` -> `libavcodec`
+  (`power/runtime_status != suspended`), then the single unified CPU decoder (`libavcodec` via
+  `ffmpeg.rs`, supporting H.264 High/High10/4:2:2/4:4:4/GBRP with `libopenh264` fallback,
+  HEVC 8/10-bit, VP8/VP9 incl. superframes, and AV1 via `libdav1d` with `max_frame_delay=1`).
   `auto` never loads `libcuda`/`libnvcuvid` or `nvidia-vaapi-driver`.
 - `gpu`: Vulkan Video and non-NVIDIA VA-API across GPUs; never falls back to CPU and never loads
   CUDA.
-- `cpu`: software cascade only (codec + resolution tuned thread counts, zero-RAM `Weak<[u8]>`
-  duplicate-frame skip, and 1-frame looped freeze).
+- `cpu`: software `libavcodec` only (codec + resolution tuned thread counts, zero-RAM
+  `Weak<[u8]>` duplicate-frame skip, and 1-frame looped freeze).
 - `vulkan` (`vk`), `vaapi` (`va`), `nvdec` (`cuda`, opt-in build via `make NSC_NVDEC=1`):
   explicit opt-in backends.
 All CPU and driver libraries are loaded via `src/dl.rs::PinnedLibrary` (`RTLD_NODELETE`, using
 non-generic `sym_ptr`); `libavcodec` resolves `libavutil` symbols directly from its own
 `DT_NEEDED` graph so mismatched major versions can never mix. On NixOS, `flake.nix` injects
-verified store paths through `option_env!("NSC_LIB_*")`. If an earlier decoder rejects a stream
-before producing its first frame (e.g. unsupported profile), `Pipeline` drops it cleanly and
-cascades to the next spare, preserving all failure reasons if every candidate fails. Failed
-covers report `next_frame_in = -1` so the pump never spins.
+verified store paths through `option_env!("NSC_LIB_*")` and `option_env!("NSC_FFMPEG_BIN")`.
+If an earlier decoder rejects a stream before producing its first frame (e.g. unsupported
+profile), `Pipeline` drops it cleanly and cascades to the next spare, preserving all failure
+reasons if every candidate fails. Failed covers report `next_frame_in = -1` (unless an
+in-flight `OptimizeJob` is still transcoding them) so the pump never spins.
+
+Background video optimization (`optimize = true`, `optimize_cache_dir = ""`, stored in the
+56 B `nsc_settings` ABI at offset 11 and 48):
+- `src/media/video/optimize.rs` runs a `< 1 ms` container/SPS header probe (`demux::probe`,
+  `parse_h264_sps_summary`) checking codec, bit depth, chroma subsampling, `refs > 1`, B-frames,
+  resolution vs orientation-aware bucket, `fps` cap, duration, file size, 1-frame skip, and VP9
+  alpha skip.
+- Eligible covers play immediately as-is while `OptimizePool` (max 2 concurrent `noshare-opt`
+  `pthread` workers, deduplicated by `OptKey = (path, stamp, bucket, effective_fps)`) invokes
+  `ffmpeg` (`NOSHARE_COVER_FFMPEG` -> `option_env!("NSC_FFMPEG_BIN")` -> `PATH`) with
+  `libx264 -preset veryfast -crf 22 -pix_fmt yuv420p -bf 0 -refs 1 -threads 4 -movflags +write_colr`
+  (baking in `fps` when `effective_fps < avg_fps * 0.85`).
+- In RAM mode (`optimize_cache_dir == ""`), `ffmpeg` writes directly into a seekable `memfd`
+  (`/proc/self/fd/<fd>`, relocated `>= 3` with `FD_CLOEXEC` cleared in `pre_exec`), sealed with
+  `F_SEAL_WRITE|SHRINK|GROW|SEAL`, kept in a 64 MiB / 6-entry RAM LRU (24 MiB single-file cap,
+  cleared on `gc(true)` / settings change / shutdown); each cover opens an independent seek
+  cursor via `File::open("/proc/self/fd/N")` -> `VideoSource::open_file`.
+- In disk mode (`optimize_cache_dir != ""`), atomic `.nsc-tmp.<pid>.<seq>.mp4 -> rename` writes
+  into a 256 MiB / 64-entry LRU (48 MiB cap), falling back silently to RAM `memfd` on disk error.
+- Child processes set `PR_SET_PDEATHSIG(SIGKILL)` + `nice +10`, `Stdio::null()`, PID-reuse-safe
+  `SIGKILL` + `try_wait` reaping, and a hard timeout. `Registry` pre-loads the optimized file
+  asynchronously and commits the atomic hot-swap only once `first_frame.is_some()` (zero black
+  frames, monotone upgrade-only with 750 ms upward-crossing debounce, updating
+  `g_closingCoverIds` via `updateClosingCoverId`).
 
 Frame-rate cap (`fps` / `no_screen_share_cover_fps`, `0..=240`, `0` = native): stored in
-`nsc_settings.max_fps` (offset 12, zero-growth 48 B struct) and `nsc_play_request.rule_fps`,
+`nsc_settings.max_fps` (offset 12 in the 56 B struct) and `nsc_play_request.rule_fps`,
 enforced by a shared wall-time phase-locked `FpsGate` in `src/clock.rs`:
 - Vulkan Video drops capped (and `DROP_LATE`) frames pre-copy/compute via `nsc_vk_drop_ready`.
 - CPU decoders keep reference frames decoding intact while skipping `Converter::convert()`.
@@ -243,10 +266,11 @@ back and never has to keep a dlopen handle that would pin noshare-cover in memor
 
 | Part | State |
 |---|---|
-| Config, window and layer rules (flat Lua fields), `fps` cap, `backend` (`auto`/`gpu`/`cpu`/`vulkan`/`vaapi`/`nvdec`), `gpu_device` | ✅ tests + live Hyprland |
+| Config, window and layer rules (flat Lua fields), `fps` cap, `optimize` / `optimize_cache_dir`, `backend` (`auto`/`gpu`/`cpu`/`vulkan`/`vaapi`/`nvdec`), `gpu_device` | ✅ tests + live Hyprland |
 | PNG (`png_dec` over `fdeflate`) / JPEG / GIF (with `FpsGate`) | ✅ tests + live Hyprland |
-| MP4/MOV (pruned zero-dep `re_mp4`), WebM/MKV demuxers | ✅ tests on real files |
-| CPU: `libavcodec` (H.264 High/High10/4:2:2/4:4:4, HEVC, VP8/VP9, AV1), `libdav1d` (AV1), `libvpx` (VP8/VP9), `openh264` (H.264 8-bit); AVX2 `HBlock16` + fused UV downscaling, NV12 packing & BGRA fallback, `Weak` duplicate-frame skip, pre-convert `FpsGate` | ✅ CPU unit & synthetic codec suite |
+| MP4/MOV (pruned zero-dep `re_mp4`), WebM/MKV demuxers (`open_file` + `< 1 ms` `probe`) | ✅ tests on real files |
+| CPU: unified `libavcodec` (H.264 High/High10/4:2:2/4:4:4/GBRP, HEVC, VP8/VP9, AV1 via `libdav1d`); AVX2 `HBlock16` + fused UV downscaling, NV12 packing & BGRA fallback, `Weak` duplicate-frame skip, pre-convert `FpsGate` | ✅ CPU unit & synthetic codec suite |
+| Background video optimizer (`optimize.rs`: RAM `memfd` LRU + optional `optimize_cache_dir` atomic disk LRU, `refs=1 bf=0` H.264, `fps` bake-in, seamless hot-swap) | ✅ CPU unit & live integration tests |
 | GLES 3.00 NV12 shader (`shim/paint_nv12.cpp`, 1-tap/4-tap `u_filterOff`), 2-plane `OPAQUE_FD` & DMA-BUF import (6-slot LRU), adaptive 1-slot + `GLsync` CPU NV12 | ✅ builds cleanly, falls back to BGRA on HDR/non-GLES3 |
 | Vulkan Video (`gpu-helper` ABI v7, `vk-sys` + `vk-core`, zero CUDA, `QF 3` direct `OPAQUE_FD` NV12 `<= 1.5x`, `VkSemaphore` compute handoff, pace-before-convert, `nsc_vk_drop_ready`, 2-slot hysteresis ring) | ✅ pure-CPU unit suite + live NVIDIA/AMD testing |
 | VA-API (`gpu-helper` ABI v7 on split `cros-codecs-vaapi`, pruned `cros-libva`, pure dlopen `libva` + `libgbm`) | ✅ H.264, VP9, AV1 on AMD iGPU (radeonsi), 8-bit |
@@ -255,7 +279,7 @@ back and never has to keep a dlopen handle that would pin noshare-cover in memor
 | `shim/` (0.57.x) | ✅ builds and runs on 0.57.0..0.57.2+ |
 | Together with gloview | ✅ `tests/e2e/with-gloview.sh`: both load orders, unload/reload, overview tiles |
 | Unload/load, leaks | ✅ `tests/e2e/run.sh`: 8 cycles, threads and RSS stable |
-| Packaging: hyprpm, Arch PKGBUILD, Nix flake (zero `nasm`/`libva`/`gbm` build deps, verified `NSC_LIB_*` paths) | ✅ makepkg; nix build against 0.57.0 in CI; hyprpm pins 0.56.x |
+| Packaging: hyprpm, Arch PKGBUILD, Nix flake (zero `nasm`/`libva`/`gbm` build deps, single `ffmpeg` CPU/opt dep, verified `NSC_LIB_*` + `NSC_FFMPEG_BIN` paths) | ✅ makepkg; nix build against 0.57.0 in CI; hyprpm pins 0.56.x |
 
 ## What to check on a real machine
 

@@ -38,8 +38,8 @@ endif
 HELPER     := $(TARGET)/release/libnoshare_cover_gpu.so
 HELPER_SRC := Cargo.toml gpu-helper/Cargo.toml $(wildcard gpu-helper/*/Cargo.toml) vendor/cros-codecs/Cargo.toml vendor/cros-codecs-vaapi/Cargo.toml vendor/cros-libva/Cargo.toml $(shell find gpu-helper/src $(wildcard gpu-helper/*/src) vendor/cros-codecs/src vendor/cros-codecs-vaapi/src vendor/cros-libva/src -name '*.rs' 2>/dev/null)
 
-# No build-time media library links: system codecs (libavcodec, libdav1d, openh264, libvpx,
-# libvulkan, libva, libgbm) are dlopen-ed lazily at runtime.
+# No build-time media library links: system codecs (libavcodec, libvulkan, libva, libgbm)
+# are dlopen-ed lazily at runtime, and `ffmpeg` is invoked on demand for auto-optimization.
 PKGS     := hyprland pixman-1 libdrm wayland-server egl hyprutils hyprgraphics aquamarine hyprlang
 CXXFLAGS := -std=c++26 -fPIC -fno-gnu-unique -ffunction-sections -fdata-sections -Os -pipe -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers
 # the version Hyprland shows in `hyprctl plugin list` comes from Cargo.toml, so it can't drift
@@ -59,7 +59,7 @@ empty :=
 space := $(empty) $(empty)
 comma := ,
 HELPER_FEAT_LIST := $(strip $(if $(filter 1,$(NSC_VAAPI)),vaapi) $(if $(filter 1,$(NSC_VULKAN)),vulkan))
-CORE_FEAT_LIST   := $(strip $(if $(filter 1,$(NSC_VULKAN)),vulkan) $(if $(filter 1,$(NSC_VAAPI)),vaapi) $(if $(filter 1,$(NSC_NVDEC)),nvdec) cpu-ffmpeg cpu-av1 cpu-h264 cpu-vpx)
+CORE_FEAT_LIST   := $(strip $(if $(filter 1,$(NSC_VULKAN)),vulkan) $(if $(filter 1,$(NSC_VAAPI)),vaapi) $(if $(filter 1,$(NSC_NVDEC)),nvdec) cpu-ffmpeg)
 CORE_FEATS_CSV   := $(subst $(space),$(comma),$(CORE_FEAT_LIST))
 ALL_FEATS_CSV    := $(subst $(space),$(comma),$(strip $(addprefix noshare-cover-gpu/,$(HELPER_FEAT_LIST)) $(addprefix noshare-cover/,$(CORE_FEAT_LIST))))
 

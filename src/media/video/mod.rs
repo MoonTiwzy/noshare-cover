@@ -13,9 +13,11 @@ pub mod backend;
 pub mod bitstream;
 pub mod decode;
 pub mod demux;
+pub mod optimize;
 pub mod pipeline;
 pub mod yuv;
 
+use std::fs::File;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
@@ -113,6 +115,26 @@ impl VideoSource {
                 path: shown.clone(),
                 reason,
             })?;
+        Self::spawn(pipeline, speed, max_fps, shown)
+    }
+
+    /// Opens a video source directly from an already-open seekable `File` (such as a
+    /// sealed anonymous RAM `memfd`), keeping `display_path` for user-facing errors.
+    pub fn open_file(
+        file: File,
+        display_path: &Path,
+        speed: f64,
+        looped: bool,
+        settings: &Settings,
+        max_fps: u16,
+    ) -> Result<Self, MediaError> {
+        let shown = display_path.display().to_string();
+        let pipeline = backend::open_pipeline_file(file, looped, settings).map_err(|reason| {
+            MediaError::Video {
+                path: shown.clone(),
+                reason,
+            }
+        })?;
         Self::spawn(pipeline, speed, max_fps, shown)
     }
 

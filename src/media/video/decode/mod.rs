@@ -1,42 +1,27 @@
-//! Decoders. Software ones are loaded lazily from the system at runtime via `dlopen`
-//! (`libavcodec`, `libdav1d`, `libopenh264`, `libvpx`); hardware ones (Vulkan Video,
-//! VA-API, NVDEC) also go through `dlopen`, so the plugin has no hard codec link
-//! dependencies and degrades cleanly when a library is missing.
+//! Decoders. Software decode is loaded lazily from the system at runtime via `dlopen`
+//! (`libavcodec`); hardware decoders (Vulkan Video, VA-API, NVDEC) also go through
+//! `dlopen`, so the plugin has no hard codec link dependencies and degrades cleanly when
+//! a library is missing.
 
-#[cfg(feature = "cpu-av1")]
-pub mod av1;
 #[cfg(feature = "cpu-ffmpeg")]
 pub mod ffmpeg;
 #[cfg(all(any(feature = "vaapi", feature = "vulkan"), target_os = "linux"))]
 pub mod gpu_helper;
-#[cfg(feature = "cpu-h264")]
-pub mod h264;
 #[cfg(feature = "nvdec")]
 pub mod nvdec;
 #[cfg(all(feature = "vaapi", target_os = "linux"))]
 pub mod vaapi;
-#[cfg(feature = "cpu-vpx")]
-pub mod vpx;
 #[cfg(all(feature = "vulkan", target_os = "linux"))]
 pub mod vulkan;
 
 use std::time::Duration;
 
-/// Pre-`Converter` frame-rate gate shared by CPU decoders (`ffmpeg`, `av1`, `vpx`,
-/// `h264`). Decoders still decode every packet (preserving all inter-frame references),
-/// then check [`Self::allow`] *before* running `yuv::Converter::convert()` so skipped
-/// frames incur zero YUV/downscale CPU and zero pool allocations while reporting exact
-/// skipped PTS metadata back to `Pipeline` for loop wrap accounting.
-#[cfg_attr(
-    not(any(
-        feature = "cpu-ffmpeg",
-        feature = "cpu-av1",
-        feature = "cpu-vpx",
-        feature = "cpu-h264",
-        test
-    )),
-    allow(dead_code)
-)]
+/// Pre-`Converter` frame-rate gate for the CPU decoder (`ffmpeg`). The decoder still
+/// decodes every packet (preserving all inter-frame references), then checks
+/// [`Self::allow`] *before* running `yuv::Converter::convert()` so skipped frames incur
+/// zero YUV/downscale CPU and zero pool allocations while reporting exact skipped PTS
+/// metadata back to `Pipeline` for loop wrap accounting.
+#[cfg_attr(not(any(feature = "cpu-ffmpeg", test)), allow(dead_code))]
 #[derive(Debug)]
 pub(crate) struct CpuSkipGate {
     gate: crate::clock::FpsGate,
@@ -56,16 +41,7 @@ impl Default for CpuSkipGate {
     }
 }
 
-#[cfg_attr(
-    not(any(
-        feature = "cpu-ffmpeg",
-        feature = "cpu-av1",
-        feature = "cpu-vpx",
-        feature = "cpu-h264",
-        test
-    )),
-    allow(dead_code)
-)]
+#[cfg_attr(not(any(feature = "cpu-ffmpeg", test)), allow(dead_code))]
 impl CpuSkipGate {
     pub(crate) fn configure(&mut self, max_fps: u16, speed: f64) {
         self.gate = crate::clock::FpsGate::new(max_fps);
@@ -110,16 +86,13 @@ impl CpuSkipGate {
 
 /// Packets a CPU decoder refused, one after another, with no picture in between. A decoder
 /// skips a broken packet (the next keyframe fixes everything) and reports the stream as
-/// undecodable once the run gets too long (libvpx/ffmpeg: a much longer run once the pass
-/// has shown pictures, see [`Refusals::shown`]).
+/// undecodable once the run gets too long (a much longer run once the pass has shown
+/// pictures, see [`Refusals::shown`]).
 ///
 /// A loop doesn't end the run when the pass showed nothing: a clip shorter than the limit
 /// that never decodes must still reach it. A pass that did show pictures starts over:
 /// what its tail refused says nothing about the next pass, which begins at a keyframe.
-#[cfg_attr(
-    not(any(feature = "cpu-ffmpeg", feature = "cpu-h264", feature = "cpu-vpx")),
-    allow(dead_code)
-)]
+#[cfg_attr(not(any(feature = "cpu-ffmpeg", test)), allow(dead_code))]
 #[derive(Debug, Default)]
 pub(crate) struct Refusals {
     /// packets refused in a row
@@ -130,10 +103,7 @@ pub(crate) struct Refusals {
     shown: bool,
 }
 
-#[cfg_attr(
-    not(any(feature = "cpu-ffmpeg", feature = "cpu-h264", feature = "cpu-vpx")),
-    allow(dead_code)
-)]
+#[cfg_attr(not(any(feature = "cpu-ffmpeg", test)), allow(dead_code))]
 impl Refusals {
     /// The decoder took a packet (`refused == false`) or not, and gave out a picture or not.
     pub(crate) fn note(&mut self, refused: bool, keyframe: bool, picture: bool) {
@@ -156,10 +126,6 @@ impl Refusals {
 
     /// The pass showed no picture and ends refusing: there is nothing to wait for, a loop
     /// would only refuse it all again.
-    #[cfg_attr(
-        not(any(feature = "cpu-ffmpeg", feature = "cpu-h264", feature = "cpu-vpx")),
-        allow(dead_code)
-    )]
     pub(crate) fn blank_pass(&self) -> bool {
         self.run > 0 && !self.shown
     }
@@ -176,32 +142,16 @@ impl Refusals {
     }
 
     /// A picture came out in this pass.
-    #[cfg_attr(
-        not(any(feature = "cpu-ffmpeg", feature = "cpu-vpx")),
-        allow(dead_code)
-    )]
     pub(crate) fn shown(&self) -> bool {
         self.shown
     }
 
-    #[cfg_attr(
-        not(any(feature = "cpu-ffmpeg", feature = "cpu-vpx")),
-        allow(dead_code)
-    )]
     pub(crate) fn keyframes(&self) -> u32 {
         self.keyframes
     }
 }
 
-#[cfg(all(
-    test,
-    any(
-        feature = "cpu-av1",
-        feature = "cpu-ffmpeg",
-        feature = "cpu-h264",
-        feature = "cpu-vpx"
-    )
-))]
+#[cfg(all(test, feature = "cpu-ffmpeg"))]
 pub(crate) mod testing {
     //! Small clips made by ffmpeg on the CPU, for tests of the CPU decoders.
     use std::path::{Path, PathBuf};
