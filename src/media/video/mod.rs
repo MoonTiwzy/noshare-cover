@@ -1414,6 +1414,9 @@ mod tests {
             let mut s = shown(pipe, "far, in video memory");
             let first = wait_frame(&mut s, Duration::from_secs(2)).expect("first frame");
             assert_eq!(number(&first), 0);
+            // Ignore any initial `idle` logged if the worker started before `wait_frame`'s
+            // first `poll()` marked the source watched.
+            log.lock().unwrap().clear();
             // nobody asks any more while frame 1 waits for its time
             let deadline = Instant::now() + IDLE_AFTER + Duration::from_secs(1);
             while Instant::now() < deadline && !log.lock().unwrap().iter().any(|e| e == "idle") {
