@@ -33,8 +33,7 @@ use cros_codecs::decoder::stateless::{
     StatelessVideoDecoder,
 };
 use cros_codecs::decoder::{BlockingMode, DecodedHandle, DecoderEvent, StreamInfo};
-use cros_codecs::video_frame::{ReadMapping, VideoFrame, WriteMapping};
-use cros_codecs::{DecodedFormat, Fourcc, Resolution};
+use cros_codecs::{DecodedFormat, Resolution};
 
 use super::device::VkContext;
 use super::session::{
@@ -42,7 +41,7 @@ use super::session::{
     VideoSession, align_up, query_video_caps,
 };
 use super::shader::{ChromaSiting, ColorMatrix};
-use super::{CodecPipeline, DecodeStatus, ReadyPicture};
+use super::{CodecPipeline, CodecStep, DrainKind, ReadyPicture};
 use crate::vk_sys as vk;
 
 /// Maximum entries in fallback `VkVideoSessionParametersKHR` (H.265 syntax limits).
@@ -50,48 +49,8 @@ const MAX_VPS_PARAMS: u32 = 16;
 const MAX_SPS_PARAMS: u32 = 16;
 const MAX_PPS_PARAMS: u32 = 64;
 
-/// Zero-allocation dummy `VideoFrame` satisfying `cros-codecs` trait bounds.
-///
-/// Vulkan Video manages decoded surfaces directly inside [`VideoSession`] DPB
-/// and `AuxDst` pools; `cros-codecs` only needs a lightweight handle carrier.
-#[derive(Debug, Default)]
-struct VkFrameStub;
-
-impl VideoFrame for VkFrameStub {
-    type MemDescriptor = ();
-    type NativeHandle = cros_codecs::libva::Surface<()>;
-
-    fn fourcc(&self) -> Fourcc {
-        Fourcc::from(b"NV12")
-    }
-
-    fn resolution(&self) -> Resolution {
-        Resolution::default()
-    }
-
-    fn get_plane_size(&self) -> Vec<usize> {
-        Vec::new()
-    }
-
-    fn get_plane_pitch(&self) -> Vec<usize> {
-        Vec::new()
-    }
-
-    fn map<'a>(&'a self) -> Result<Box<dyn ReadMapping<'a> + 'a>, String> {
-        Err("Vulkan decode frame stub is not CPU-mappable".to_owned())
-    }
-
-    fn map_mut<'a>(&'a mut self) -> Result<Box<dyn WriteMapping<'a> + 'a>, String> {
-        Err("Vulkan decode frame stub is not CPU-mappable".to_owned())
-    }
-
-    fn to_native_handle(
-        &self,
-        _display: &Rc<cros_codecs::libva::Display>,
-    ) -> Result<Self::NativeHandle, String> {
-        Err("Vulkan decode frame stub does not support VA-API handles".to_owned())
-    }
-}
+/// Maximum consecutive bitstream parse errors tolerated before aborting decode.
+const MAX_CONSECUTIVE_PARSE_ERRORS: u32 = 64;
 
 /// Per-session lock-free slot drop tracker populated when [`SlotLease`] drops.
 ///
@@ -355,7 +314,7 @@ pub(crate) struct PictureMeta {
 /// Decoded picture handle stored inside `cros-codecs` DPB and `ready_queue`.
 #[derive(Clone)]
 struct H265Handle {
-    frame: Arc<VkFrameStub>,
+    frame: Arc<()>,
     lease: Arc<SlotLease>,
     target: DisplayTarget,
     timestamp: u64,
@@ -384,12 +343,14 @@ impl H265Handle {
             full_range: self.meta.full_range,
             matrix: self.meta.matrix,
             siting: self.meta.siting,
+            picture_id: 0,
+            is_show_existing: false,
         }
     }
 }
 
 impl DecodedHandle for H265Handle {
-    type Frame = VkFrameStub;
+    type Frame = ();
 
     fn video_frame(&self) -> Arc<Self::Frame> {
         Arc::clone(&self.frame)
@@ -411,7 +372,7 @@ impl DecodedHandle for H265Handle {
         true
     }
 
-    fn sync(&self) -> anyhow::Result<()> {
+    fn sync(&self) -> Result<(), String> {
         // `VideoSession::decode_picture` waits synchronously on the decode fence.
         Ok(())
     }
@@ -602,13 +563,13 @@ pub(crate) struct H265StdHeaders {
 impl H265ParamsBacking {
     /// Populate all Vulkan std parameter sub-structures from `sps` and `pps`.
     pub(crate) fn populate(&mut self, sps: &Sps, pps: &Pps) {
-        self.populate_vps(sps);
+        self.populate_vps_from(sps.vps.as_deref(), sps);
         self.populate_sps(sps);
-        self.populate_pps(sps, pps);
+        self.populate_pps(sps.video_parameter_set_id, pps);
     }
 
-    fn populate_vps(&mut self, sps: &Sps) {
-        if let Some(vps) = sps.vps.as_deref() {
+    fn populate_vps_from(&mut self, vps_opt: Option<&Vps>, sps: &Sps) {
+        if let Some(vps) = vps_opt {
             let max_sub = (vps.max_sub_layers_minus1 as usize).min(6);
             self.vps_flags = vk::StdVideoH265VpsFlags::default()
                 .with_vps_temporal_id_nesting_flag(vps.temporal_id_nesting_flag)
@@ -820,7 +781,7 @@ impl H265ParamsBacking {
         };
     }
 
-    fn populate_pps(&mut self, sps: &Sps, pps: &Pps) {
+    fn populate_pps(&mut self, vps_id: u8, pps: &Pps) {
         self.pps_has_scaling = pps.scaling_list_data_present_flag;
         if pps.scaling_list_data_present_flag {
             self.pps_scaling = build_scaling_lists(&pps.scaling_list);
@@ -910,7 +871,7 @@ impl H265ParamsBacking {
             flags,
             pps_pic_parameter_set_id: pps.pic_parameter_set_id,
             pps_seq_parameter_set_id: pps.seq_parameter_set_id,
-            sps_video_parameter_set_id: sps.video_parameter_set_id,
+            sps_video_parameter_set_id: vps_id,
             num_extra_slice_header_bits: pps.num_extra_slice_header_bits,
             num_ref_idx_l0_default_active_minus1: pps.num_ref_idx_l0_default_active_minus1,
             num_ref_idx_l1_default_active_minus1: pps.num_ref_idx_l1_default_active_minus1,
@@ -1072,9 +1033,9 @@ impl H265StdHeaders {
 struct SessionParamsCache {
     handle: vk::VkVideoSessionParametersKHR,
     update_seq: u32,
-    vps: Vec<(u8, Option<Vps>)>,
+    vps: Vec<(u8, Option<Vps>, Sps)>,
     sps: Vec<(u8, Sps)>,
-    pps: Vec<(u8, Pps)>,
+    pps: Vec<(u8, Pps, u8)>,
 }
 
 impl SessionParamsCache {
@@ -1093,8 +1054,42 @@ impl SessionParamsCache {
         self.pps.clear();
     }
 
+    fn upsert_cached(&mut self, vps_id: u8, vps_opt: Option<&Vps>, sps: &Sps, pps: &Pps) {
+        if let Some(slot) = self.vps.iter_mut().find(|(id, _, _)| *id == vps_id) {
+            slot.1 = vps_opt.cloned();
+            slot.2 = sps.clone();
+        } else {
+            if self.vps.len() >= MAX_VPS_PARAMS as usize {
+                self.vps.clear();
+            }
+            self.vps.push((vps_id, vps_opt.cloned(), sps.clone()));
+        }
+
+        let sps_id = sps.seq_parameter_set_id;
+        if let Some(slot) = self.sps.iter_mut().find(|(id, _)| *id == sps_id) {
+            slot.1 = sps.clone();
+        } else {
+            if self.sps.len() >= MAX_SPS_PARAMS as usize {
+                self.sps.clear();
+            }
+            self.sps.push((sps_id, sps.clone()));
+        }
+
+        let pps_id = pps.pic_parameter_set_id;
+        if let Some(slot) = self.pps.iter_mut().find(|(id, _, _)| *id == pps_id) {
+            slot.1 = pps.clone();
+            slot.2 = vps_id;
+        } else {
+            if self.pps.len() >= MAX_PPS_PARAMS as usize {
+                self.pps.clear();
+            }
+            self.pps.push((pps_id, pps.clone(), vps_id));
+        }
+    }
+
     /// Ensure `(vps, sps, pps)` are present in `self.handle`, updating or
-    /// recreating the object when IDs are added or modified.
+    /// recreating the object (preserving all cached VPS/SPS/PPS IDs) when IDs
+    /// are added or modified.
     fn sync(
         &mut self,
         session: &VideoSession,
@@ -1107,9 +1102,9 @@ impl SessionParamsCache {
         let pps_id = pps.pic_parameter_set_id;
         let vps_opt = sps.vps.as_deref();
 
-        let vps_state = match self.vps.iter().find(|(id, _)| *id == vps_id) {
+        let vps_state = match self.vps.iter().find(|(id, _, _)| *id == vps_id) {
             None => ParamCacheState::Missing,
-            Some((_, cached)) if cached.as_ref() == vps_opt => ParamCacheState::Match,
+            Some((_, cached, _)) if cached.as_ref() == vps_opt => ParamCacheState::Match,
             Some(_) => ParamCacheState::Changed,
         };
         let sps_state = match self.sps.iter().find(|(id, _)| *id == sps_id) {
@@ -1117,9 +1112,11 @@ impl SessionParamsCache {
             Some((_, cached)) if cached == sps => ParamCacheState::Match,
             Some(_) => ParamCacheState::Changed,
         };
-        let pps_state = match self.pps.iter().find(|(id, _)| *id == pps_id) {
+        let pps_state = match self.pps.iter().find(|(id, _, _)| *id == pps_id) {
             None => ParamCacheState::Missing,
-            Some((_, cached)) if cached == pps => ParamCacheState::Match,
+            Some((_, cached, cached_vps_id)) if cached == pps && *cached_vps_id == vps_id => {
+                ParamCacheState::Match
+            }
             Some(_) => ParamCacheState::Changed,
         };
 
@@ -1131,9 +1128,6 @@ impl SessionParamsCache {
             return Ok(());
         }
 
-        let mut headers = backing.build_headers();
-        headers.link_internal_pointers(backing);
-
         let need_recreate = should_recreate_session_params(
             self.handle.is_null(),
             (vps_state, self.vps.len()),
@@ -1142,33 +1136,91 @@ impl SessionParamsCache {
         );
 
         if need_recreate {
-            self.destroy(session);
+            // Upsert current IDs while preserving all other cached VPS/SPS/PPS IDs so
+            // multi-ID streams do not lose sibling parameter sets on RecreateAll.
+            self.upsert_cached(vps_id, vps_opt, sps, pps);
+
+            let mut vps_backings: Vec<Box<H265ParamsBacking>> = Vec::with_capacity(self.vps.len());
+            let mut vps_hdrs: Vec<Box<H265StdHeaders>> = Vec::with_capacity(self.vps.len());
+            for (_, v_opt, fallback_sps) in &self.vps {
+                let mut b = Box::new(H265ParamsBacking::default());
+                b.populate_vps_from(v_opt.as_ref(), fallback_sps);
+                let mut h = Box::new(b.build_headers());
+                h.link_internal_pointers(&b);
+                vps_backings.push(b);
+                vps_hdrs.push(h);
+            }
+
+            let mut sps_backings: Vec<Box<H265ParamsBacking>> = Vec::with_capacity(self.sps.len());
+            let mut sps_hdrs: Vec<Box<H265StdHeaders>> = Vec::with_capacity(self.sps.len());
+            for (_, s) in &self.sps {
+                let mut b = Box::new(H265ParamsBacking::default());
+                b.populate_sps(s);
+                let mut h = Box::new(b.build_headers());
+                h.link_internal_pointers(&b);
+                sps_backings.push(b);
+                sps_hdrs.push(h);
+            }
+
+            let mut pps_backings: Vec<Box<H265ParamsBacking>> = Vec::with_capacity(self.pps.len());
+            let mut pps_hdrs: Vec<Box<H265StdHeaders>> = Vec::with_capacity(self.pps.len());
+            for (_, p, p_vps_id) in &self.pps {
+                let mut b = Box::new(H265ParamsBacking::default());
+                b.populate_pps(*p_vps_id, p);
+                let mut h = Box::new(b.build_headers());
+                h.link_internal_pointers(&b);
+                pps_backings.push(b);
+                pps_hdrs.push(h);
+            }
+
+            let std_vps: Vec<vk::StdVideoH265VideoParameterSet> =
+                vps_hdrs.iter().map(|h| h.vps).collect();
+            let std_sps: Vec<vk::StdVideoH265SequenceParameterSet> =
+                sps_hdrs.iter().map(|h| h.sps).collect();
+            let std_pps: Vec<vk::StdVideoH265PictureParameterSet> =
+                pps_hdrs.iter().map(|h| h.pps).collect();
+
             let add = vk::VkVideoDecodeH265SessionParametersAddInfoKHR {
-                std_vps_count: 1,
-                p_std_vps_s: &raw const headers.vps,
-                std_sps_count: 1,
-                p_std_sps_s: &raw const headers.sps,
-                std_pps_count: 1,
-                p_std_pps_s: &raw const headers.pps,
+                std_vps_count: std_vps.len() as u32,
+                p_std_vps_s: std_vps.as_ptr(),
+                std_sps_count: std_sps.len() as u32,
+                p_std_sps_s: std_sps.as_ptr(),
+                std_pps_count: std_pps.len() as u32,
+                p_std_pps_s: std_pps.as_ptr(),
                 ..Default::default()
             };
             let ci = vk::VkVideoDecodeH265SessionParametersCreateInfoKHR {
-                max_std_vps_count: MAX_VPS_PARAMS,
-                max_std_sps_count: MAX_SPS_PARAMS,
-                max_std_pps_count: MAX_PPS_PARAMS,
+                max_std_vps_count: MAX_VPS_PARAMS.max(std_vps.len() as u32),
+                max_std_sps_count: MAX_SPS_PARAMS.max(std_sps.len() as u32),
+                max_std_pps_count: MAX_PPS_PARAMS.max(std_pps.len() as u32),
                 p_parameters_add_info: &raw const add,
                 ..Default::default()
             };
-            self.handle = session.create_session_params(
+            let new_handle = session.create_session_params(
                 (&raw const ci).cast(),
                 vk::VkVideoSessionParametersKHR::NULL,
             )?;
+            let old_handle = self.handle;
+            self.handle = new_handle;
             self.update_seq = 0;
-            self.vps.push((vps_id, vps_opt.cloned()));
-            self.sps.push((sps_id, sps.clone()));
-            self.pps.push((pps_id, pps.clone()));
+            if !old_handle.is_null() {
+                session.destroy_session_params(old_handle);
+            }
+            // Keep boxed backings & pinned header structs alive past `create_session_params`.
+            drop(std_vps);
+            drop(std_sps);
+            drop(std_pps);
+            drop(vps_hdrs);
+            drop(sps_hdrs);
+            drop(pps_hdrs);
+            drop(vps_backings);
+            drop(sps_backings);
+            drop(pps_backings);
             return Ok(());
         }
+
+        let mut headers = backing.build_headers();
+        headers.link_internal_pointers(backing);
 
         let add_vps = vps_state == ParamCacheState::Missing;
         let add_sps = sps_state == ParamCacheState::Missing;
@@ -1198,13 +1250,13 @@ impl SessionParamsCache {
         session.update_session_params(self.handle, next_seq, (&raw const add).cast())?;
         self.update_seq = next_seq;
         if add_vps {
-            self.vps.push((vps_id, vps_opt.cloned()));
+            self.vps.push((vps_id, vps_opt.cloned(), sps.clone()));
         }
         if add_sps {
             self.sps.push((sps_id, sps.clone()));
         }
         if add_pps {
-            self.pps.push((pps_id, pps.clone()));
+            self.pps.push((pps_id, pps.clone(), vps_id));
         }
         Ok(())
     }
@@ -1238,7 +1290,7 @@ pub(crate) fn should_recreate_session_params(
 /// [`H265Backend`] callbacks (never simultaneously).
 struct SharedState {
     ctx: Arc<VkContext>,
-    frame_stub: Arc<VkFrameStub>,
+    unit_frame: Arc<()>,
     session: Option<VideoSession>,
     active_config: Option<SessionConfig>,
     pending_config: Option<SessionConfig>,
@@ -1256,7 +1308,7 @@ impl SharedState {
     fn new(ctx: Arc<VkContext>) -> Self {
         Self {
             ctx,
-            frame_stub: Arc::new(VkFrameStub),
+            unit_frame: Arc::new(()),
             session: None,
             active_config: None,
             pending_config: None,
@@ -1362,7 +1414,7 @@ impl StatelessDecoderBackend for H265Backend {
         unsafe { (*self.shared.get()).stream_info.as_ref() }
     }
 
-    fn reset_backend(&mut self) -> anyhow::Result<()> {
+    fn reset_backend(&mut self) -> Result<(), String> {
         self.with_state(|state| {
             state.bypass_new_picture_slot_check = false;
             state.slots.reset();
@@ -1371,9 +1423,7 @@ impl StatelessDecoderBackend for H265Backend {
                 session.clear_aux_dsts_in_use();
                 let params = state.params_cache.handle();
                 let params_opt = if params.is_null() { None } else { Some(params) };
-                session
-                    .reset_coding(params_opt)
-                    .map_err(|e| anyhow::anyhow!("{e}"))?;
+                session.reset_coding(params_opt)?;
             }
             Ok(())
         })
@@ -1392,7 +1442,7 @@ impl StatelessH265DecoderBackend for H265Backend {
                 Ok(cfg) => cfg,
                 Err(reason) => {
                     state.unsupported_reason = Some(reason.clone());
-                    return Err(StatelessBackendError::Other(anyhow::anyhow!("{reason}")));
+                    return Err(StatelessBackendError::Other(reason));
                 }
             };
             let meta = extract_picture_meta(sps);
@@ -1418,7 +1468,7 @@ impl StatelessH265DecoderBackend for H265Backend {
             if state.session.is_none() {
                 state
                     .ensure_session()
-                    .map_err(|e| StatelessBackendError::Other(anyhow::anyhow!("{e}")))?;
+                    .map_err(StatelessBackendError::Other)?;
             }
             Ok(())
         })
@@ -1427,7 +1477,7 @@ impl StatelessH265DecoderBackend for H265Backend {
     fn new_picture(
         &mut self,
         timestamp: u64,
-        _alloc_cb: &mut dyn FnMut() -> Option<VkFrameStub>,
+        _alloc_cb: &mut dyn FnMut() -> Option<()>,
     ) -> NewPictureResult<Self::Picture> {
         // Defer DPB slot / AuxDst allocation until `begin_picture`, which runs
         // AFTER `cros-codecs` has run `update_dpb_before_decoding` and dropped
@@ -1437,7 +1487,7 @@ impl StatelessH265DecoderBackend for H265Backend {
         // yields `OutOfOutputBuffers` and defers this NALU until display finishes.
         self.with_state(|state| {
             if let Some(reason) = &state.unsupported_reason {
-                return Err(NewPictureError::BackendError(anyhow::anyhow!("{reason}")));
+                return Err(NewPictureError::BackendError(reason.clone()));
             }
             state.drain_reclaimed();
             let bypass = std::mem::take(&mut state.bypass_new_picture_slot_check);
@@ -1467,21 +1517,24 @@ impl StatelessH265DecoderBackend for H265Backend {
     ) -> StatelessBackendResult<()> {
         self.with_state(|state| {
             if let Some(reason) = &state.unsupported_reason {
-                return Err(StatelessBackendError::Other(anyhow::anyhow!("{reason}")));
+                return Err(StatelessBackendError::Other(reason.clone()));
             }
+            // Non-uniform tile arrays store `num_tile_columns_minus1` entries (max 19 -> 20 cols)
+            // and `num_tile_rows_minus1` entries (max 21 -> 22 rows); uniform spacing uses neither.
             if pps.tiles_enabled_flag
+                && !pps.uniform_spacing_flag
                 && (usize::from(pps.num_tile_columns_minus1)
-                    >= vk::STD_VIDEO_H265_CHROMA_QP_OFFSET_TILE_COLS_LIST_SIZE
+                    > vk::STD_VIDEO_H265_CHROMA_QP_OFFSET_TILE_COLS_LIST_SIZE
                     || usize::from(pps.num_tile_rows_minus1)
-                        >= vk::STD_VIDEO_H265_CHROMA_QP_OFFSET_TILE_ROWS_LIST_SIZE)
+                        > vk::STD_VIDEO_H265_CHROMA_QP_OFFSET_TILE_ROWS_LIST_SIZE)
             {
                 let msg = format!(
-                    "H.265 tile grid {}x{} exceeds Vulkan std limit 19x21",
+                    "Vulkan Video h265: non-uniform tile grid {}x{} exceeds Vulkan std limit 20x22",
                     u32::from(pps.num_tile_columns_minus1) + 1,
                     u32::from(pps.num_tile_rows_minus1) + 1
                 );
                 state.unsupported_reason = Some(msg.clone());
-                return Err(StatelessBackendError::Other(anyhow::anyhow!("{msg}")));
+                return Err(StatelessBackendError::Other(msg));
             }
 
             state.drain_reclaimed();
@@ -1495,17 +1548,21 @@ impl StatelessH265DecoderBackend for H265Backend {
             let max_active_refs = {
                 let sess = state
                     .ensure_session()
-                    .map_err(|e| StatelessBackendError::Other(anyhow::anyhow!("{e}")))?;
+                    .map_err(StatelessBackendError::Other)?;
                 (sess.caps().max_active_refs as usize).min(vk::STD_VIDEO_H265_MAX_NUM_LIST_REF)
             };
 
             // Sync fallback VkVideoSessionParametersKHR when maintenance2 is absent.
             if !state.ctx.ext.video_maintenance2 {
-                let sess = state.session.as_ref().unwrap();
+                let sess = state.session.as_ref().ok_or_else(|| {
+                    StatelessBackendError::Other(
+                        "H.265 VideoSession missing before params sync".to_owned(),
+                    )
+                })?;
                 state
                     .params_cache
                     .sync(sess, &state.params_backing, sps, pps)
-                    .map_err(|e| StatelessBackendError::Other(anyhow::anyhow!("{e}")))?;
+                    .map_err(StatelessBackendError::Other)?;
             }
 
             // Collect active DPB references (only `is_ref() == true`, deduplicated by slot).
@@ -1525,16 +1582,20 @@ impl StatelessH265DecoderBackend for H265Backend {
 
             // Allocate setup DPB slot (always valid per VUID-08376) and optional AuxDst.
             let (setup_slot, aux_dst) = {
-                let sess = state.session.as_mut().unwrap();
+                let sess = state.session.as_mut().ok_or_else(|| {
+                    StatelessBackendError::Other(
+                        "H.265 VideoSession missing during DPB slot alloc".to_owned(),
+                    )
+                })?;
                 let slot = sess.alloc_dpb_slot().ok_or_else(|| {
-                    StatelessBackendError::Other(anyhow::anyhow!("no free H.265 Vulkan DPB slot"))
+                    StatelessBackendError::Other("no free H.265 Vulkan DPB slot".to_owned())
                 })?;
                 let aux = if sess.needs_aux_dst(false) {
                     match sess.alloc_aux_dst() {
                         Ok(idx) => Some(idx),
                         Err(e) => {
                             sess.free_dpb_slot(slot);
-                            return Err(StatelessBackendError::Other(anyhow::anyhow!("{e}")));
+                            return Err(StatelessBackendError::Other(e));
                         }
                     }
                 } else {
@@ -1595,14 +1656,14 @@ impl StatelessH265DecoderBackend for H265Backend {
     ) -> StatelessBackendResult<Self::Handle> {
         self.with_state(|state| {
             let lease = picture.lease.take().ok_or_else(|| {
-                StatelessBackendError::Other(anyhow::anyhow!(
-                    "H.265 submit_picture called without active DPB slot lease"
-                ))
+                StatelessBackendError::Other(
+                    "H.265 submit_picture called without active DPB slot lease".to_owned(),
+                )
             })?;
             if picture.slice_offsets.is_empty() || picture.slice_buf.is_empty() {
-                return Err(StatelessBackendError::Other(anyhow::anyhow!(
-                    "H.265 submit_picture called with zero slices"
-                )));
+                return Err(StatelessBackendError::Other(
+                    "H.265 submit_picture called with zero slices".to_owned(),
+                ));
             }
 
             let setup_std_ref = vk::StdVideoDecodeH265ReferenceInfo {
@@ -1686,13 +1747,13 @@ impl StatelessH265DecoderBackend for H265Backend {
             };
 
             let session = state.session.as_mut().ok_or_else(|| {
-                StatelessBackendError::Other(anyhow::anyhow!(
-                    "H.265 VideoSession missing during submit_picture"
-                ))
+                StatelessBackendError::Other(
+                    "H.265 VideoSession missing during submit_picture".to_owned(),
+                )
             })?;
             let target = session
                 .decode_picture(&submit)
-                .map_err(|e| StatelessBackendError::Other(anyhow::anyhow!("{e}")))?;
+                .map_err(StatelessBackendError::Other)?;
 
             if let Some(aux) =
                 state
@@ -1704,7 +1765,7 @@ impl StatelessH265DecoderBackend for H265Backend {
             }
 
             Ok(H265Handle {
-                frame: Arc::clone(&state.frame_stub),
+                frame: Arc::clone(&state.unit_frame),
                 lease,
                 target,
                 timestamp: picture.timestamp,
@@ -1731,6 +1792,8 @@ pub struct H265VkDecoder {
     // 3. `shared` drops last: destroys `VkVideoSessionParametersKHR` then `VideoSession`.
     pending_display: Vec<H265Handle>,
     deferred: VecDeque<DeferredPacket>,
+    awaiting_irap: bool,
+    consecutive_parse_errors: u32,
     decoder: StatelessDecoder<H265, H265Backend>,
     shared: Rc<UnsafeCell<SharedState>>,
 }
@@ -1761,14 +1824,16 @@ impl H265VkDecoder {
         Ok(Self {
             pending_display: Vec::with_capacity(4),
             deferred: VecDeque::new(),
+            awaiting_irap: false,
+            consecutive_parse_errors: 0,
             decoder,
             shared,
         })
     }
 
-    fn is_unsupported(&self) -> bool {
-        // SAFETY: `&self` guarantees no `H265Backend` callback is active.
-        unsafe { (*self.shared.get()).unsupported_reason.is_some() }
+    fn take_unsupported(&mut self) -> Option<String> {
+        // SAFETY: `&mut self` guarantees no `H265Backend` callback is active.
+        unsafe { (*self.shared.get()).unsupported_reason.take() }
     }
 
     fn needs_session_recreate(&self) -> bool {
@@ -1809,21 +1874,40 @@ impl H265VkDecoder {
         emitted
     }
 
-    /// Decode an Annex-B buffer, returning `(status, Some(deferred_tail))` if a
+    /// Decode an Annex-B buffer, returning `(step, Some(deferred_tail))` if a
     /// mid-stream DRC or temporary DPB slot pressure requires `VkDecoder` to
-    /// display `out` and call `finish_display` before consuming the remaining NALUs.
+    /// display queued frames and call `finish_display` before consuming the remaining NALUs.
     fn decode_buffer(
         &mut self,
         data: &[u8],
         pts_us: i64,
+        allow_defer_ok: bool,
         out: &mut Vec<ReadyPicture>,
-    ) -> Result<(DecodeStatus, Option<Vec<u8>>), String> {
+    ) -> Result<(CodecStep, Option<Vec<u8>>), String> {
         let mut offset = 0usize;
         let mut check_events_retries = 0u32;
         let mut retried_evict_offset: Option<usize> = None;
         let mut last_sps_range: Option<(usize, usize)> = None;
 
         while offset < data.len() {
+            // Never allow `begin_picture -> ensure_session` to destroy the old VideoSession
+            // while any prior-session frame is still queued for display.
+            if self.needs_session_recreate()
+                && (!out.is_empty() || !self.pending_display.is_empty())
+            {
+                let mut tail = Vec::new();
+                if let Some((s0, s1)) = last_sps_range {
+                    tail.extend_from_slice(&data[s0..s1]);
+                }
+                tail.extend_from_slice(&data[offset..]);
+                let step = if allow_defer_ok && !out.is_empty() {
+                    CodecStep::Ok
+                } else {
+                    CodecStep::NeedDrain(DrainKind::All)
+                };
+                return Ok((step, Some(tail)));
+            }
+
             // Pre-align to the exact 3-byte or 4-byte Annex-B start code so
             // `cros-codecs`'s `Nalu::next` always computes `start_code_offset == 0`
             // (avoiding consumed-length drift when leading zero padding precedes `00 00 01`).
@@ -1832,19 +1916,33 @@ impl H265VkDecoder {
             };
             offset += rel;
             let rem = &data[offset..];
+            let nalu_type = peek_nalu_type(rem);
+
+            if self.awaiting_irap
+                && let Some(nt) = nalu_type
+            {
+                if nt.is_irap() {
+                    self.awaiting_irap = false;
+                } else if is_non_irap_vcl_nalu(nt) {
+                    offset = offset.saturating_add(3);
+                    continue;
+                }
+            }
+
             // Track any SPS NALU in this packet so deferred DRC resumes cleanly on non-IDR IRAP.
-            let cur_is_sps = peek_nalu_type(rem) == Some(NaluType::SpsNut);
-            let mut alloc_cb = || Some(VkFrameStub);
+            let cur_is_sps = nalu_type == Some(NaluType::SpsNut);
+            let mut alloc_cb = || Some(());
             match self.decoder.decode(pts_us as u64, rem, &mut alloc_cb) {
                 Ok(consumed) => {
                     check_events_retries = 0;
                     retried_evict_offset = None;
+                    self.consecutive_parse_errors = 0;
                     if cur_is_sps && consumed > 0 {
                         last_sps_range = Some((offset, offset + consumed));
                     }
                     let _ = self.drain_events(out);
-                    if self.is_unsupported() {
-                        return Ok((DecodeStatus::Unsupported, None));
+                    if let Some(reason) = self.take_unsupported() {
+                        return Ok((CodecStep::Unsupported(reason), None));
                     }
                     if consumed == 0 {
                         break;
@@ -1853,19 +1951,26 @@ impl H265VkDecoder {
                 }
                 Err(DecodeError::CheckEvents) => {
                     let _ = self.drain_events(out);
-                    if self.is_unsupported() {
-                        return Ok((DecodeStatus::Unsupported, None));
+                    if let Some(reason) = self.take_unsupported() {
+                        return Ok((CodecStep::Unsupported(reason), None));
                     }
-                    // If a mid-stream DRC drained prior-session frames into `out`, return
-                    // them now while the old VideoSession is still alive and decode the
-                    // remaining new-resolution NALUs on the next call.
-                    if self.needs_session_recreate() && !out.is_empty() {
+                    // If a mid-stream DRC requires recreating VideoSession while any prior-session
+                    // frames await compute display, yield freshly emitted frames for paced display
+                    // first (falling back to NeedDrain only when no fresh frames were yielded).
+                    if self.needs_session_recreate()
+                        && (!out.is_empty() || !self.pending_display.is_empty())
+                    {
                         let mut tail = Vec::new();
                         if let Some((s0, s1)) = last_sps_range {
                             tail.extend_from_slice(&data[s0..s1]);
                         }
                         tail.extend_from_slice(&data[offset..]);
-                        return Ok((DecodeStatus::Ok, Some(tail)));
+                        let step = if allow_defer_ok && !out.is_empty() {
+                            CodecStep::Ok
+                        } else {
+                            CodecStep::NeedDrain(DrainKind::All)
+                        };
+                        return Ok((step, Some(tail)));
                     }
                     check_events_retries += 1;
                     if check_events_retries > 8 {
@@ -1874,10 +1979,19 @@ impl H265VkDecoder {
                 }
                 Err(DecodeError::NotEnoughOutputBuffers(_)) => {
                     let _ = self.drain_events(out);
+                    if allow_defer_ok && !out.is_empty() {
+                        // Yield freshly ready pictures for paced display and defer the
+                        // remaining packet bytes until `convert_next()`/`drop_next()` frees
+                        // their DPB slot leases (avoids eager conversion & OutputRing churn).
+                        return Ok((CodecStep::Ok, Some(data[offset..].to_vec())));
+                    }
                     if !out.is_empty() || !self.pending_display.is_empty() {
-                        // Defer remaining bytes until `VkDecoder` runs `finish_display` and
+                        // Defer remaining bytes until `VkDecoder` converts queued frames and
                         // frees the DPB slots currently pinned in `pending_display`.
-                        return Ok((DecodeStatus::Ok, Some(data[offset..].to_vec())));
+                        return Ok((
+                            CodecStep::NeedDrain(DrainKind::One),
+                            Some(data[offset..].to_vec()),
+                        ));
                     }
                     if retried_evict_offset != Some(offset) {
                         // No display-pinned frames exist; allow one pass into
@@ -1892,29 +2006,35 @@ impl H265VkDecoder {
                     }
                 }
                 Err(DecodeError::ParseFrameError(e)) => {
-                    return Err(format!("H.265 parse error: {e}"));
+                    self.consecutive_parse_errors = self.consecutive_parse_errors.saturating_add(1);
+                    if self.consecutive_parse_errors > MAX_CONSECUTIVE_PARSE_ERRORS {
+                        return Err(format!("H.265 repeated parse errors: {e}"));
+                    }
+                    // Recover cleanly from isolated corrupt NALUs by skipping until the next IRAP.
+                    self.awaiting_irap = true;
+                    offset = offset.saturating_add(3);
                 }
                 Err(DecodeError::BackendError(e)) => {
-                    if self.is_unsupported() {
-                        return Ok((DecodeStatus::Unsupported, None));
+                    if let Some(reason) = self.take_unsupported() {
+                        return Ok((CodecStep::Unsupported(reason), None));
                     }
                     return Err(format!("H.265 backend error: {e}"));
                 }
                 Err(e) => {
-                    if self.is_unsupported() {
-                        return Ok((DecodeStatus::Unsupported, None));
+                    if let Some(reason) = self.take_unsupported() {
+                        return Ok((CodecStep::Unsupported(reason), None));
                     }
                     return Err(format!("H.265 decode error: {e}"));
                 }
             }
         }
 
-        if self.is_unsupported() {
-            Ok((DecodeStatus::Unsupported, None))
+        if let Some(reason) = self.take_unsupported() {
+            Ok((CodecStep::Unsupported(reason), None))
         } else if out.is_empty() {
-            Ok((DecodeStatus::NeedMoreData, None))
+            Ok((CodecStep::NeedMoreData, None))
         } else {
-            Ok((DecodeStatus::Ok, None))
+            Ok((CodecStep::Ok, None))
         }
     }
 }
@@ -1925,66 +2045,79 @@ impl CodecPipeline for H265VkDecoder {
         data: &[u8],
         pts_us: i64,
         out: &mut Vec<ReadyPicture>,
-    ) -> Result<DecodeStatus, String> {
-        // Process any deferred DRC / slot-pressure tails from prior packets first.
-        while let Some(def) = self.deferred.pop_front() {
-            let (status, defer_tail) = self.decode_buffer(&def.data, def.pts_us, out)?;
-            if status == DecodeStatus::Unsupported {
-                return Ok(DecodeStatus::Unsupported);
-            }
-            if let Some(tail) = defer_tail {
-                self.deferred.push_front(DeferredPacket {
-                    data: tail,
-                    pts_us: def.pts_us,
+    ) -> Result<CodecStep, String> {
+        if self.has_deferred() {
+            if !data.is_empty() {
+                self.deferred.push_back(DeferredPacket {
+                    data: data.to_vec(),
+                    pts_us,
                 });
-                if !data.is_empty() {
-                    self.deferred.push_back(DeferredPacket {
-                        data: data.to_vec(),
-                        pts_us,
-                    });
-                }
-                return Ok(DecodeStatus::Ok);
             }
+            return self.continue_deferred(out);
         }
         if data.is_empty() {
-            return Ok(if out.is_empty() {
-                DecodeStatus::NeedMoreData
-            } else {
-                DecodeStatus::Ok
-            });
+            return Ok(CodecStep::NeedMoreData);
         }
-        let (status, defer_tail) = self.decode_buffer(data, pts_us, out)?;
+        let (step, defer_tail) = self.decode_buffer(data, pts_us, true, out)?;
         if let Some(tail) = defer_tail {
             self.deferred
                 .push_back(DeferredPacket { data: tail, pts_us });
         }
-        Ok(status)
+        Ok(step)
     }
 
-    fn flush(&mut self, out: &mut Vec<ReadyPicture>) -> Result<(), String> {
+    fn continue_deferred(&mut self, out: &mut Vec<ReadyPicture>) -> Result<CodecStep, String> {
+        let mut decoded_any = false;
         while let Some(def) = self.deferred.pop_front() {
-            let (status, defer_tail) = self.decode_buffer(&def.data, def.pts_us, out)?;
-            if status == DecodeStatus::Unsupported {
-                return Ok(());
-            }
+            let allow_defer_ok = self.deferred.is_empty();
+            let (step, defer_tail) =
+                self.decode_buffer(&def.data, def.pts_us, allow_defer_ok, out)?;
             if let Some(tail) = defer_tail {
                 self.deferred.push_front(DeferredPacket {
                     data: tail,
                     pts_us: def.pts_us,
                 });
-                return Ok(());
+                if matches!(step, CodecStep::Ok) {
+                    return Ok(CodecStep::Ok);
+                }
             }
+            match step {
+                CodecStep::Ok => decoded_any = true,
+                CodecStep::NeedMoreData => {}
+                CodecStep::NeedDrain(kind) => return Ok(CodecStep::NeedDrain(kind)),
+                CodecStep::Unsupported(reason) => {
+                    self.deferred.clear();
+                    return Ok(CodecStep::Unsupported(reason));
+                }
+            }
+        }
+        if decoded_any || !out.is_empty() {
+            Ok(CodecStep::Ok)
+        } else {
+            Ok(CodecStep::NeedMoreData)
+        }
+    }
+
+    fn has_deferred(&self) -> bool {
+        !self.deferred.is_empty()
+    }
+
+    fn flush(&mut self, out: &mut Vec<ReadyPicture>) -> Result<CodecStep, String> {
+        if self.has_deferred() {
+            return self.continue_deferred(out);
         }
         self.decoder
             .flush()
             .map_err(|e| format!("H.265 flush error: {e}"))?;
         let _ = self.drain_events(out);
-        Ok(())
+        Ok(CodecStep::Ok)
     }
 
     fn reset(&mut self) -> Result<(), String> {
         self.deferred.clear();
         self.pending_display.clear();
+        self.awaiting_irap = false;
+        self.consecutive_parse_errors = 0;
         // Flush `cros-codecs` into `DecodingState::Reset` so parsed VPS/SPS/PPS
         // stay cached for seek/loop resume without re-sending extradata.
         let flush_ok = self.decoder.flush().is_ok();
@@ -1999,6 +2132,11 @@ impl CodecPipeline for H265VkDecoder {
         }
         // SAFETY: `&mut self` guarantees no `H265Backend` callback is active.
         let state = unsafe { &mut *self.shared.get() };
+        // Preserve `pending_config` when `flush()` kept `cros-codecs`'s already-negotiated SPS;
+        // only reset it to `active_config` if the stateless decoder was recreated fresh.
+        if !flush_ok {
+            state.pending_config = state.active_config;
+        }
         state.unsupported_reason = None;
         state.bypass_new_picture_slot_check = false;
         state.slots.reset();
@@ -2165,11 +2303,18 @@ pub(crate) fn validate_session_caps(
     let coded_w = u32::from(sps.width());
     let coded_h = u32::from(sps.height());
     if coded_w == 0 || coded_h == 0 {
-        return Err("H.265 SPS has zero coded dimensions".to_owned());
+        return Err("Vulkan Video h265: SPS has zero coded dimensions".to_owned());
+    }
+    if sps.chroma_format_idc != 0 && sps.bit_depth_luma_minus8 != sps.bit_depth_chroma_minus8 {
+        return Err(format!(
+            "Vulkan Video h265: mismatched luma ({}-bit) and chroma ({}-bit) bit depths unsupported",
+            8u8.saturating_add(sps.bit_depth_luma_minus8),
+            8u8.saturating_add(sps.bit_depth_chroma_minus8)
+        ));
     }
     if coded_w < caps.min_coded_extent.width || coded_h < caps.min_coded_extent.height {
         return Err(format!(
-            "H.265 coded size {coded_w}x{coded_h} below GPU min {}x{}",
+            "Vulkan Video h265: coded size {coded_w}x{coded_h} below GPU min {}x{}",
             caps.min_coded_extent.width, caps.min_coded_extent.height
         ));
     }
@@ -2177,17 +2322,17 @@ pub(crate) fn validate_session_caps(
     let backed_h = align_up(coded_h, caps.picture_access_granularity.height);
     if backed_w > caps.max_coded_extent.width || backed_h > caps.max_coded_extent.height {
         return Err(format!(
-            "H.265 coded size {backed_w}x{backed_h} exceeds GPU max {}x{}",
+            "Vulkan Video h265: coded size {backed_w}x{backed_h} exceeds GPU max {}x{}",
             caps.max_coded_extent.width, caps.max_coded_extent.height
         ));
     }
     let dpb_slots = compute_dpb_slots(sps, caps.max_dpb_slots)?;
     if caps.max_active_refs == 0 {
-        return Err("GPU reports maxActiveReferencePictures == 0 for H.265".to_owned());
+        return Err("Vulkan Video h265: GPU reports maxActiveReferencePictures == 0".to_owned());
     }
     let max_active_refs = caps
         .max_active_refs
-        .min(dpb_slots)
+        .min(dpb_slots.saturating_sub(1))
         .min(vk::STD_VIDEO_H265_MAX_NUM_LIST_REF as u32)
         .max(1);
     Ok(SessionConfig {
@@ -2227,15 +2372,32 @@ pub(crate) fn compute_dpb_slots(sps: &Sps, max_dpb_slots: u32) -> Result<u32, St
     Ok(needed)
 }
 
-/// Extract display crop rectangle, subsampling, bit depth, and VUI color metadata from `sps`.
-pub(crate) fn extract_picture_meta(sps: &Sps) -> PictureMeta {
+/// Compute visible conformance crop rectangle `(x, y, w, h)` directly from SPS
+/// `conf_win_*` offsets using checked/saturating arithmetic (never panics on malformed crops).
+pub(crate) fn compute_crop_rect(sps: &Sps) -> (u32, u32, u32, u32) {
     let coded_w = u32::from(sps.width()).max(1);
     let coded_h = u32::from(sps.height()).max(1);
-    let rect = sps.visible_rectangle();
-    let crop_x = rect.min.x.min(coded_w - 1);
-    let crop_y = rect.min.y.min(coded_h - 1);
-    let crop_w = rect.max.x.max(1).min(coded_w - crop_x);
-    let crop_h = rect.max.y.max(1).min(coded_h - crop_y);
+    if !sps.conformance_window_flag {
+        return (0, 0, coded_w, coded_h);
+    }
+    let (sub_w, sub_h) = match sps.chroma_format_idc {
+        1 => (2u32, 2u32),
+        2 => (2u32, 1u32),
+        _ => (1u32, 1u32),
+    };
+    let left = sps.conf_win_left_offset.saturating_mul(sub_w);
+    let right = sps.conf_win_right_offset.saturating_mul(sub_w);
+    let top = sps.conf_win_top_offset.saturating_mul(sub_h);
+    let bottom = sps.conf_win_bottom_offset.saturating_mul(sub_h);
+    if left.saturating_add(right) >= coded_w || top.saturating_add(bottom) >= coded_h {
+        return (0, 0, coded_w, coded_h);
+    }
+    (left, top, coded_w - left - right, coded_h - top - bottom)
+}
+
+/// Extract display crop rectangle, subsampling, bit depth, and VUI color metadata from `sps`.
+pub(crate) fn extract_picture_meta(sps: &Sps) -> PictureMeta {
+    let (crop_x, crop_y, crop_w, crop_h) = compute_crop_rect(sps);
 
     let (sub_x, sub_y) = match sps.chroma_format_idc {
         0 | 3 => (1, 1),
@@ -2255,7 +2417,12 @@ pub(crate) fn extract_picture_meta(sps: &Sps) -> PictureMeta {
         && vui.video_signal_type_present_flag
         && vui.colour_description_present_flag
     {
-        ColorMatrix::from_h273(vui.matrix_coeffs.min(255) as u8, crop_h)
+        let m = ColorMatrix::from_h273(vui.matrix_coeffs.min(255) as u8, crop_h);
+        if m == ColorMatrix::Identity && sps.chroma_format_idc != 3 {
+            ColorMatrix::from_h273(2, crop_h)
+        } else {
+            m
+        }
     } else {
         ColorMatrix::from_h273(2, crop_h)
     };
@@ -2704,10 +2871,16 @@ pub(crate) fn build_std_picture_info_with<L: RefSlotLookup>(
         0
     };
 
+    // Per ITU-T H.265 §7.4.2.2, an SLNR picture is only non-reference within its own
+    // sub-layer; higher temporal sub-layers may still reference it when TemporalId < HighestTid.
+    let is_reference = !picture_data.nalu_type.is_slnr()
+        || (sps.max_sub_layers_minus1 > 0
+            && slice.nalu.header.nuh_temporal_id() < sps.max_sub_layers_minus1);
+
     let flags = vk::StdVideoDecodeH265PictureInfoFlags::default()
         .with_IrapPicFlag(picture_data.nalu_type.is_irap())
         .with_IdrPicFlag(picture_data.nalu_type.is_idr())
-        .with_IsReference(!picture_data.nalu_type.is_slnr())
+        .with_IsReference(is_reference)
         .with_short_term_ref_pic_set_sps_flag(hdr.short_term_ref_pic_set_sps_flag);
 
     vk::StdVideoDecodeH265PictureInfo {
@@ -2758,6 +2931,22 @@ pub(crate) fn find_annex_b_start(data: &[u8]) -> Option<usize> {
 fn peek_nalu_type(data: &[u8]) -> Option<NaluType> {
     let mut cursor = std::io::Cursor::new(data);
     Nalu::next(&mut cursor).ok().map(|n| n.header.type_)
+}
+
+fn is_non_irap_vcl_nalu(nt: NaluType) -> bool {
+    matches!(
+        nt,
+        NaluType::TrailN
+            | NaluType::TrailR
+            | NaluType::TsaN
+            | NaluType::TsaR
+            | NaluType::StsaN
+            | NaluType::StsaR
+            | NaluType::RadlN
+            | NaluType::RadlR
+            | NaluType::RaslN
+            | NaluType::RaslR
+    )
 }
 
 #[cfg(test)]
@@ -3412,6 +3601,8 @@ mod tests {
             dst_format: vk::VK_FORMAT_G8_B8R8_2PLANE_420_UNORM,
             dpb_supports_sampled: true,
             dst_supports_sampled: true,
+            dpb_supports_transfer_src: true,
+            dst_supports_transfer_src: true,
             use_distinct: false,
             use_layered_dpb: false,
             film_grain_supported: false,
@@ -3427,7 +3618,33 @@ mod tests {
 
         let cfg = validate_session_caps(&sps, &base_caps).unwrap();
         assert_eq!(cfg.dpb_slots, 6);
-        assert_eq!(cfg.max_active_refs, 6);
+        assert_eq!(cfg.max_active_refs, 5);
+
+        // Malformed conformance window exceeding coded extent must never panic.
+        let mut sps_bad_crop = sps.clone();
+        sps_bad_crop.chroma_format_idc = 1;
+        sps_bad_crop.conformance_window_flag = true;
+        sps_bad_crop.conf_win_left_offset = 1000;
+        sps_bad_crop.conf_win_right_offset = 1000;
+        assert_eq!(compute_crop_rect(&sps_bad_crop), (0, 0, 1920, 1088));
+
+        // Non-4:4:4 Identity matrix_coeffs falls back to BT.709/BT.601; 4:4:4 keeps Identity.
+        let mut sps_id = sps.clone();
+        sps_id.chroma_format_idc = 1;
+        sps_id.vui_parameters_present_flag = true;
+        sps_id.vui_parameters.video_signal_type_present_flag = true;
+        sps_id.vui_parameters.colour_description_present_flag = true;
+        sps_id.vui_parameters.matrix_coeffs = 0; // Identity
+        assert_eq!(extract_picture_meta(&sps_id).matrix, ColorMatrix::Bt709);
+        sps_id.chroma_format_idc = 3;
+        assert_eq!(extract_picture_meta(&sps_id).matrix, ColorMatrix::Identity);
+
+        // Mismatched luma/chroma bit depth on non-monochrome stream is rejected cleanly.
+        let mut sps_mismatch = sps.clone();
+        sps_mismatch.chroma_format_idc = 1;
+        sps_mismatch.bit_depth_luma_minus8 = 2;
+        sps_mismatch.bit_depth_chroma_minus8 = 0;
+        assert!(validate_session_caps(&sps_mismatch, &base_caps).is_err());
 
         // Below min_coded_extent must return Err -> DecodeStatus::Unsupported (VUID-07145).
         let mut sps_small = sps.clone();
@@ -3538,7 +3755,7 @@ mod tests {
         }
 
         struct MockBackend {
-            frame_stub: Arc<VkFrameStub>,
+            unit_frame: Arc<()>,
             reclaim: Arc<SlotReclaim>,
             backing: Box<H265ParamsBacking>,
             stream_info: Option<StreamInfo>,
@@ -3551,7 +3768,7 @@ mod tests {
             fn stream_info(&self) -> Option<&StreamInfo> {
                 self.stream_info.as_ref()
             }
-            fn reset_backend(&mut self) -> anyhow::Result<()> {
+            fn reset_backend(&mut self) -> Result<(), String> {
                 Ok(())
             }
         }
@@ -3587,7 +3804,7 @@ mod tests {
             fn new_picture(
                 &mut self,
                 timestamp: u64,
-                _alloc_cb: &mut dyn FnMut() -> Option<VkFrameStub>,
+                _alloc_cb: &mut dyn FnMut() -> Option<()>,
             ) -> NewPictureResult<Self::Picture> {
                 Ok(PendingPicture::new(timestamp))
             }
@@ -3671,7 +3888,7 @@ mod tests {
                     slice_bytes: picture.slice_buf.len(),
                 });
                 Ok(H265Handle {
-                    frame: Arc::clone(&self.frame_stub),
+                    frame: Arc::clone(&self.unit_frame),
                     lease,
                     target: DisplayTarget::DpbSlot(slot),
                     timestamp: picture.poc as u64,
@@ -3690,7 +3907,7 @@ mod tests {
 
         let recorded = Rc::new(std::cell::RefCell::new(Vec::new()));
         let backend = MockBackend {
-            frame_stub: Arc::new(VkFrameStub),
+            unit_frame: Arc::new(()),
             reclaim: Arc::new(SlotReclaim::default()),
             backing: Box::new(H265ParamsBacking::default()),
             stream_info: None,
@@ -3702,7 +3919,7 @@ mod tests {
         let mut display_pocs = Vec::new();
         let mut offset = 0usize;
         while offset < STREAM.len() {
-            let mut alloc = || Some(VkFrameStub);
+            let mut alloc = || Some(());
             match dec.decode(0, &STREAM[offset..], &mut alloc) {
                 Ok(n) => {
                     offset += n;

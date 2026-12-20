@@ -1,13 +1,13 @@
-# noshare-cover 2.0 architecture
+# noshare-cover 2.4 architecture
 
 ## Why not "pure Rust"
 
 A Hyprland plugin is a `.so` tied to the C++ ABI of one Hyprland build. Drawing into a
 screencopy frame needs a hook on the private method `Screenshare::CScreenshareFrame::renderMonitor`
-plus render pass classes (`CTexPassElement`, `CRectPassElement`), window/layer rules
-(`Desktop::Rule`) and config values (`Config::Values`). Hyprland has no C API for any of
-that, and its C++ ABI can't be called from Rust reliably (`SP<>` templates, virtual classes,
-header versions). So: **all logic lives in Rust, with a thin C++ layer only where the C++
+plus render pass classes (`CTexPassElement`, `CRectPassElement`, custom GLES 3.00 NV12 pass),
+window/layer rules (`Desktop::Rule`) and config values (`Config::Values`). Hyprland has no C API
+for any of that, and its C++ ABI can't be called from Rust reliably (`SP<>` templates, virtual
+classes, header versions). So: **all logic lives in Rust, with a thin C++ layer only where the C++
 ABI is unavoidable.** The layer (`shim/`, a file per job, see `shim/shim.hpp`) has no media
 logic.
 
@@ -16,25 +16,38 @@ logic.
   CScreenshareFrame │ renderMonitor ──hook──▶ shim/capture.cpp          │
                     │                         │ config, window/layer     │
                     │                         │ rules, geometry,         │
-                    │                         │ textures, render pass    │
+                    │                         │ paint + paint_media +    │
+                    │                         │ paint_border +           │
+                    │                         │ paint_nv12 + GLsync      │
                     └─────────────────────────┼──────────────────────────┘
                                               │ C ABI (include/noshare_cover.h)
                     ┌─────────────────────────▼──────── Rust (src/) ─────┐
                     │ ffi.rs      entry points, panic guards              │
-                    │ registry.rs covers: cache, epoch, errors, eviction  │
+                    │ registry.rs covers: cache, rule cache, epoch, gc    │
                     │ config.rs   settings, rule overrides, backend, GPU  │
-                    │ media/      still (png/jpg) · gif · video           │
-                    │   video/    demux → decode → YUV→BGRA · worker      │
-                    │ gpu.rs      render node selection                   │
-                    │ frame.rs    frame: BGRA pixels or dmabuf            │
+                    │ dl.rs       PinnedLibrary / OwnedLibrary (dlopen)   │
+                    │ media/      still (png_dec/jpg) · gif · video       │
+                    │   video/    demux → decode → NV12/BGRA · worker     │
+                    │ gpu.rs      render node selection & runtime_status  │
+                    │ frame.rs    frame: NV12/BGRA, dmabuf, opaque_fd     │
                     │ extra.rs    public API for other plugins            │
                     └────────────────────────────────────────────────────┘
 ```
 
-The VA-API decoder is a separate small library, `vaapi-helper` (cros-codecs over libva).
-Its bytes are embedded into the plugin at build time and it is loaded from a memfd with
-dlopen the first time a GPU video is opened. libva/libgbm are dependencies of the helper
-only: without libva there is no VA-API, but the plugin still loads and uses the CPU.
+Hardware decoding (Vulkan Video + VA-API) lives in a separate small library, `gpu-helper`
+(`noshare-cover-gpu`, C ABI v7), built from a zero-dep `gpu-helper/vk-sys` crate, `gpu-helper/vk-core`,
+zero-dep `vendor/cros-codecs` parsers, split `vendor/cros-codecs-vaapi`, and pruned `vendor/cros-libva`.
+Its uncompressed bytes are embedded into the plugin's `.rodata` at build time (via `.incbin` or
+`include_bytes!`, kept uncompressed so Nix's runtime closure scanner retains `/nix/store/...`
+paths) and loaded lazily from a `memfd` via `OwnedLibrary` on the first GPU video, then unloaded
+automatically when the last GPU decoder closes. Every system dependency (`libvulkan.so.1`,
+`libva.so.2`, `libva-drm.so.2`, `libgbm.so.1`) is loaded at runtime via `dlopen`
+(`RTLD_NODELETE`), so `gpu-helper` has zero non-libc `DT_NEEDED` dependencies and the plugin
+requires no `nasm`, `libva`, `gbm`, or FFmpeg headers at build time. The C++ paint path is split
+into `paint.cpp`, `paint_media.cpp`, `paint_border.cpp` (isolating `std::format`), and
+`paint_nv12.cpp`; `Cargo.toml` uses `lto = "off"` with per-crate optimization levels and
+`Makefile` compiles C++ with `-Os -pipe`, links with `-Wl,-s`, auto-detects `ld.lld`, and keeps
+legacy CUDA `nvdec` opt-in (`NSC_NVDEC=1`).
 
 ## A screencopy frame
 
@@ -48,31 +61,54 @@ only: without libva there is no VA-API, but the plugin still loads and uses the 
    box.
 3. For every window and layer with `no_screen_share`: geometry as Hyprland computes it,
    rule overrides → `nsc_resolve` → frame. A surface's rules are collected once per frame
-   (`CRuleCache`), however often the frame asks for them. Covers with the same (file, speed,
-   loop) share one source and one texture; a source is polled once per frame however many
-   windows show it. Every request says how large the cover is drawn; the source gets the
-   largest size asked for lately and may hand out smaller frames (see Video).
-4. Frame → texture: pixels via `createTexture(drmFormat, pixels, stride, size)` /
-   `ITexture::update`, dmabuf via `createTexture(SDMABUFAttrs)`, once per decoder buffer: the
-   decoder puts its frames into a few buffers in turn (`buffer_id`), and a texture imported
-   from one shows whatever was decoded into it last. The texture is only updated when
-   `generation` changes. A dmabuf Hyprland can't import is refused
-   (`nsc_refuse_video_memory`): the cover sends pixels from then on.
+   (`CRuleCache`), however often the frame asks for them, and `registry.rs` caches resolved
+   `(rule_path, rule_speed, rule_loop, rule_fps) -> PlayParams` so steady-state frame lookups do zero
+   heap allocations and zero `getenv("HOME")` calls. Covers with the same (file, speed, loop, fps)
+   share one source and one texture; a source is polled once per frame however many windows
+   show it. Every request says how large the cover is drawn; the source gets the largest size
+   asked for lately and may hand out smaller frames (see Video).
+4. Frame → texture:
+   - **CPU NV12 (`DRM_FORMAT_NV12`, 2 planes)**, **GPU 2-plane NV12 `OPAQUE_FD`
+     (`NSC_FRAME_OPAQUE_FD`, `GL_EXT_memory_object_fd` optimal tiling `GL_R8` + `GL_RG8`)**,
+     and **GPU 2-plane NV12 DMA-BUF (`DRM_FORMAT_R8` + `DRM_FORMAT_GR88`)**: handled by
+     `shim/paint_nv12.cpp` (`CNv12PassElement`, `#version 300 es` shader with cached YUV
+     uniforms and `u_filterOff`: 1-tap `GL_LINEAR` when `<= 2x` shrink, 4-tap box filter on Y
+     when `> 2x`). CPU NV12 uses an adaptive 1-slot `GL_R8`/`GL_RG8` texture pair gated by a
+     non-blocking `GLsync` (lazily allocating slot 1 only when the GPU is still reading slot 0,
+     reclaiming slot 1 after 5 s). GPU NV12 imports each `buffer_id` into a 6-slot LRU
+     (matching `MAX_OUT = 5`, zero mid-stream churn) via `glImportMemoryFdEXT` (using
+     `F_DUPFD_CLOEXEC` + `GL_DEDICATED_MEMORY_OBJECT_EXT` for `OPAQUE_FD`) or `EGLImageKHR`
+     (for DMA-BUF), gating buffer-token return on `GLsync` (deduped by `(cover_id, Arc::ptr_eq)`
+     and polled early in `pumpTick` whenever `hasPendingTokens()` is true). Shared R8+GR88
+     modifiers (`nsc_set_nv12_modifiers`) and GL driver/device UUIDs (`nsc_set_gl_uuids`) are
+     queried once and matched against Vulkan's `VkPhysicalDeviceIDProperties`. Transient CPU
+     fallback frames preserve the cover's GPU NV12 cache; on HDR/wide-gamut targets or GL errors,
+     the shim calls `nsc_refuse_cpu_nv12` / `nsc_refuse_video_memory` and falls back to BGRA.
+   - **BGRA / RGB**: CPU pixels (`DRM_FORMAT_ARGB8888` or opaque `DRM_FORMAT_XRGB8888`) via
+     `createTexture` / `ITexture::update` (adaptive 1-slot + `GLsync` for animated updates),
+     single-plane RGB dmabuf via `createTexture(SDMABUFAttrs)` cached in a 6-slot LRU per
+     cover. Evicted decoder buffer IDs are drained each frame via `nsc_take_evicted_buffers` so
+     stale GPU textures are freed immediately. Blur effects cap workbuffers to 2 ping-pong
+     targets using sub-rect viewports.
 5. Rectangles from other plugins (gloview's overview tiles) get black or the window's cover.
-6. `nsc_end_frame`: covers nobody showed for 5 s (including the default cover) are closed
-   (for video that stops the thread); one on a captured monitor that doesn't repaint counts
-   as shown while the pump asks about it (see 7). Once capture stops, `nsc_gc(true)` evicts
-   all remaining covers off the render thread and follow-up `nsc_gc(false)` calls reap the
-   finished background workers so idle memory and GPU usage drop to zero. A video or GIF
-   source is never closed on the render thread: a video joins its decode thread, which can
-   be in the middle of a frame, so it is closed on a thread of its own (joined on unload).
-7. While a monitor is being shared and shows a media cover, a timer (the pump) asks the core
-   when each cover on it has its next frame (`nsc_next_frame_ms`), damages the cover's box
-   when the frame is there and sleeps until the next one is due: the monitor repaints at the
-   cover's frame rate, and not at all for a still. Hyprland only produces capture frames when
-   the monitor repaints, so a video cover would otherwise stall on a static monitor. The
-   question also keeps a video decoding between two frames, and has the core look at the
-   file of a shown cover once a second: a file replaced on disk or a missing one that
+6. `nsc_end_frame`: covers untouched for >2 s during active capture trigger soft-idle (`idle(true)`)
+   to release GPU/scratch buffers promptly; covers nobody showed for 5 s (including the default
+   cover) are closed (for video that stops the thread); one on a captured monitor that doesn't
+   repaint counts as shown while the pump asks about it (see 7). Once capture stops, `nsc_gc(true)`
+   evicts all remaining covers off the render thread and follow-up `nsc_gc(false)` calls reap the
+   finished background workers so idle memory and GPU usage drop to zero. A video or GIF source is
+   never closed on the render thread: retiring loaders and closing video sources run on a
+   background reaper thread (joined on unload).
+7. While a monitor is being shared and shows a media cover, a microsecond `CEventLoopTimer`
+   (the pump) asks the core when each cover on it has its next frame (`nsc_next_frame_us`),
+   polls pending `GLsync` tokens early when `hasPendingTokens()` is true, damages the cover's
+   box when the frame is there and sleeps until the next one is due (`syncPumpAfterFrame`
+   evaluates `minUs` and prunes `< 0` covers before arming, using a 500 us follow-up when a
+   frame is already ready right after render): the monitor repaints at the cover's frame rate
+   (or its `fps` cap), and not at all for a still or failed cover. Hyprland only produces
+   capture frames when the monitor repaints, so a video cover would otherwise stall on a static
+   monitor. The question also keeps a video decoding between two frames, and has the core look
+   at the file of a shown cover once a second: a file replaced on disk or a missing one that
    appeared (once it stops changing), or a broken one that was fixed, is opened again, and
    the box is damaged when the new picture is there. A new source gets a new cover id, so
    the layer never shows the old texture for it.
@@ -84,7 +120,7 @@ only: without libva there is no VA-API, but the plugin still loads and uses the 
 ## Video
 
 One thread per source. Only the latest decoded frame is exposed (no queue, no memory
-growth). The thread sleeps when nobody asks for frames for 400 ms, also while it waits
+growth). The thread sleeps when nobody asks for frames for 1200 ms, also while it waits
 for a frame that is a long way off (such a frame in video memory is let go of, so the
 decoder gets its buffer back, unless the video doesn't loop and it may be the last one);
 after waking up the clock restarts from the current frame instead of catching up. A
@@ -105,37 +141,76 @@ duration the file no longer reaches (a file cut short) or that may be another tr
 longer track (a picture with a song under it) is read again only once per the file's
 duration, as nothing changes on screen in between.
 
-Backend (`backend` in the config): `auto` tries non-CUDA GPUs first (VA-API on AMD/Intel,
-zero-copy on the compositor's GPU), then software decoders (rav1d, openh264, libvpx), and
-only falls back to NVIDIA NVDEC for codecs without a CPU decoder (HEVC) unless `gpu_device`
-pins a render node explicitly; loading `libcuda`/`libnvcuvid` inside the compositor retains
-a persistent CUDA context and VRAM without zero-copy dmabuf export. `gpu` tries all GPUs
-including NVDEC and never falls back to CPU; `cpu` is software only. `gpu_device` pins a
-render node; otherwise the compositor's GPU comes first (via its DRM device number), then
-the other `/dev/dri/renderD*` nodes. Every refusal is explained in a message the user sees.
+Backend (`backend` in the config):
+- `auto`: locality-first, zero-CUDA priority. On an NVIDIA compositor GPU when `cpu_nv12` is
+  available, small covers (`<= 1280x720` or single-frame loops) prefer CPU NV12 first (with
+  Vulkan Video as spare) to avoid waking GPU decode clocks and VRAM for tiny clips, while
+  higher-resolution covers (`> 1280x720`) prefer Vulkan Video first. On AMD/Intel GPUs, `auto`
+  tries Vulkan Video then VA-API on the compositor GPU, then awake secondary GPUs
+  (`power/runtime_status != suspended`), then the ordered CPU cascade:
+  - H.264: `libavcodec` (supports High 10 / 4:2:2 / 4:4:4) -> `libopenh264`
+  - HEVC: `libavcodec`
+  - AV1: `libdav1d` -> `libavcodec`
+  - VP8/VP9: `libvpx` -> `libavcodec`
+  `auto` never loads `libcuda`/`libnvcuvid` or `nvidia-vaapi-driver`.
+- `gpu`: Vulkan Video and non-NVIDIA VA-API across GPUs; never falls back to CPU and never loads
+  CUDA.
+- `cpu`: software cascade only (codec + resolution tuned thread counts, zero-RAM `Weak<[u8]>`
+  duplicate-frame skip, and 1-frame looped freeze).
+- `vulkan` (`vk`), `vaapi` (`va`), `nvdec` (`cuda`, opt-in build via `make NSC_NVDEC=1`):
+  explicit opt-in backends.
+All CPU and driver libraries are loaded via `src/dl.rs::PinnedLibrary` (`RTLD_NODELETE`, using
+non-generic `sym_ptr`); `libavcodec` resolves `libavutil` symbols directly from its own
+`DT_NEEDED` graph so mismatched major versions can never mix. On NixOS, `flake.nix` injects
+verified store paths through `option_env!("NSC_LIB_*")`. If an earlier decoder rejects a stream
+before producing its first frame (e.g. unsupported profile), `Pipeline` drops it cleanly and
+cascades to the next spare, preserving all failure reasons if every candidate fails. Failed
+covers report `next_frame_in = -1` so the pump never spins.
 
-A frame reaches the layer one of two ways.
+Frame-rate cap (`fps` / `no_screen_share_cover_fps`, `0..=240`, `0` = native): stored in
+`nsc_settings.max_fps` (offset 12, zero-growth 48 B struct) and `nsc_play_request.rule_fps`,
+enforced by a shared wall-time phase-locked `FpsGate` in `src/clock.rs`:
+- Vulkan Video drops capped (and `DROP_LATE`) frames pre-copy/compute via `nsc_vk_drop_ready`.
+- CPU decoders keep reference frames decoding intact while skipping `Converter::convert()`.
+- GIFs composite skipped delta rects onto `canvas` while skipping scaling, `Arc` copy, and upload.
 
-As pixels: YUV → BGRA on the worker thread (`yuv::Converter`, one per decoder). Samples above
-8 bit are cut to 8 first; on x86-64 with AVX2 rows are converted 8 pixels at a time with the
-scalar code's integer math (identical output, about 0.6 ms for 1080p on one thread; without
-AVX2 large frames are split across up to 4 threads). A video shown smaller than it is gets
-halved (2x2 averages) as often as it still covers the size it is drawn at, so less is
-converted and uploaded. Output buffers are reused, not allocated per frame, and given back
-when nobody watches.
+A frame reaches the layer one of three ways:
 
-In video memory: VA-API on the compositor's own GPU. The helper has the GPU's video processor
-(VPP) convert each decoded NV12 frame into an RGB surface of the size it is drawn at and
-exports that as a dma-buf; the layer imports it. Nothing is copied to system memory, except
-a frame whose stream names the BT.2020 matrix: Intel's iHD, AMD's VPE and Mesa's compositor
-before 26.2 would convert it with BT.709, so it takes the pixel path. The
-picture belongs to its frame until the frame is dropped, then its token goes back to the
-helper with the next packet. The colours, which the helper reads from the stream's headers
-(a stream that names no matrix gets BT.709 from 720 lines up, BT.601 below), are given to
-the VPP explicitly (matrix and range only, same primaries and transfer on both sides), so the
-result matches the pixel path. iHD and VPE take the matrix from the primaries, so a BT.601
-frame names BT.601 primaries; Mesa's compositor before 26.2 still converts it with BT.709.
-NVDEC keeps copying: its frames can't be exported as dma-bufs.
+1. **Vulkan Video in video memory** (compositor's GPU, NVIDIA/AMD/Intel): pure-Rust Vulkan 1.4
+   video decode inside `gpu-helper` (`vk-sys` + `vk-core` via `dlopen`). Uses tight H.264 DPB
+   sizing with transparent session-grow fallback, defer-tail `Ok` + non-eager `flush()`, a
+   dedicated `COMPUTE | TRANSFER` queue on NVIDIA (avoiding 3D GRCTX VRAM), raw `pthread`
+   context init (no TLS pinning across `dlclose`), independent-axis 64 px output bucketing with
+   pow2 snap, duplicate `show_existing_frame` skipping (VP9/AV1), and **pace-before-convert**
+   (`PACE_LEAD = 3 ms`, `PACE_SLACK = 300 us`, `sync.cv` cold-open frame 0): `nsc_vk_decode`
+   decodes into the DPB ready queue, the worker sleeps until `due - 3 ms`, drops any stale
+   unconsumed non-CPU `st.latest`, then `nsc_vk_convert_next` writes into an `OutputRing`
+   (`RING_TARGET = 2`, `MAX_OUT = 5`, `FREE_KEEP = 2` with 16-release hysteresis so steady-state
+   VRAM stays at 2 slots with zero 60 fps thrash or `BgraStaging` spills, and `commit_dmabuf()`
+   drops any staging buffer immediately). For zero-copy NV12 export it prefers 2-plane DMA-BUF
+   (`R8`+`GR88` modifiers), then **`OPAQUE_FD` 2-plane `VK_IMAGE_TILING_OPTIMAL` NV12** (when
+   Vulkan `VkPhysicalDeviceIDProperties` matches the compositor's GL UUIDs, bypassing
+   linear/scratch intermediates on NVIDIA), then lazy Tier-2 scratch / tiled RGBA8 DMA-BUF.
+   Whenever `decode_queue` (`QF 3`) supports `VK_QUEUE_TRANSFER_BIT` and the stream is 8-bit
+   4:2:0 with `src_px <= 1.5 * dst_px`, Y+UV `vkCmdCopyImage` runs **directly on `decode_queue`**
+   into `SAMPLED_BIT | TRANSFER_DST_BIT` (no `STORAGE_BIT`) `OPAQUE_FD` NV12 images (0% SM, zero
+   QFOT, zero SPIR-V shader compile or compute pool allocation); `QF 2` compute downscale (with
+   binary `VkSemaphore` handoff) runs only for `> 1.5x` shrinks and 10-bit streams (compact
+   8-bit NV12 output). On idle or unload, `VkDevice` + `VkInstance` tear down completely.
+2. **VA-API in video memory** (compositor's non-NVIDIA GPU): `gpu-helper` (`cros-codecs-vaapi`)
+   converts decoded NV12 surfaces via VPP into a 4-slot RGB DMA-BUF ring (trimmed on idle;
+   BT.2020 falls back to pixels so colours stay accurate). `libva`, `libva-drm`, and `libgbm`
+   are all `dlopen`-ed.
+3. **CPU pixels (NV12 primary, BGRA fallback)**: `yuv::Converter` downscales oversized frames
+   with independent-axis 64 px bucketing + pow2 snap using an AVX2 `vpshufb` (`HBlock16`)
+   horizontal resampler and fused 1-pass AVX2 `blend_interleave_uv_row` across 4:2:0, 4:2:2,
+   4:4:4, 4:4:0, Mono, and 8/10/12/16-bit inputs (streaming 2-row 10-bit reduction and AVX2
+   10-bit 4:4:4 packing with zero `deep` scratch). When `cpu_nv12` is active (GLES 3.00
+   compositor, non-Identity matrix), AVX2/scalar routines pack Y and interleaved UV directly
+   into `CpuFormat::Nv12` (1.5 bytes/px, no CPU matrix math) for `shim/paint_nv12.cpp`.
+   Otherwise it converts to premultiplied BGRA (`DRM_FORMAT_XRGB8888` for opaque video/stills)
+   using AVX2/scalar integer math. Fresh allocations use `alloc_arc_filled` (avoiding redundant
+   zero-fill) and output buffers are pooled and released on idle.
 
 ## Coexisting with other plugins
 
@@ -168,24 +243,24 @@ back and never has to keep a dlopen handle that would pin noshare-cover in memor
 
 | Part | State |
 |---|---|
-| Config, window and layer rules (flat Lua fields), `backend`, `gpu_device` | ✅ tests + live Hyprland |
-| PNG / JPEG / GIF | ✅ tests + live Hyprland |
-| MP4/MOV, WebM/MKV demuxers | ✅ tests on real files |
-| CPU: AV1 (rav1d), H.264 (openh264), VP8/VP9 (libvpx), YUV→BGRA (AVX2 and scalar, halving) | ✅ tests on real files + live Hyprland |
-| NVDEC (dlopen, driver parser, NV12/P016 copy) | ⚠️ builds, struct layouts checked against ffnvcodec-headers; not run on a GPU |
-| VA-API (vaapi-helper on cros-codecs, embedded, loaded from memfd) | ✅ H.264, VP9, AV1 on an AMD iGPU (radeonsi), tests with `NSC_TEST_GPU`; 8-bit only |
-| VA-API frames in video memory (VPP → RGB dma-buf → Hyprland texture) | ✅ radeonsi: `NSC_TEST_GPU` tests against the CPU's picture, `tests/e2e/video-memory.sh` in a Hyprland on that GPU; ⚠️ not run on Intel |
-| Repaint pump by frame time | ✅ `tests/e2e/pump.sh`: 10 and 30 fps covers, a still; ⚠️ a still replaced on disk: written, not run yet |
-| `shim/` (0.57.x) | ✅ builds and runs on 0.57.0 |
+| Config, window and layer rules (flat Lua fields), `fps` cap, `backend` (`auto`/`gpu`/`cpu`/`vulkan`/`vaapi`/`nvdec`), `gpu_device` | ✅ tests + live Hyprland |
+| PNG (`png_dec` over `fdeflate`) / JPEG / GIF (with `FpsGate`) | ✅ tests + live Hyprland |
+| MP4/MOV (pruned zero-dep `re_mp4`), WebM/MKV demuxers | ✅ tests on real files |
+| CPU: `libavcodec` (H.264 High/High10/4:2:2/4:4:4, HEVC, VP8/VP9, AV1), `libdav1d` (AV1), `libvpx` (VP8/VP9), `openh264` (H.264 8-bit); AVX2 `HBlock16` + fused UV downscaling, NV12 packing & BGRA fallback, `Weak` duplicate-frame skip, pre-convert `FpsGate` | ✅ CPU unit & synthetic codec suite |
+| GLES 3.00 NV12 shader (`shim/paint_nv12.cpp`, 1-tap/4-tap `u_filterOff`), 2-plane `OPAQUE_FD` & DMA-BUF import (6-slot LRU), adaptive 1-slot + `GLsync` CPU NV12 | ✅ builds cleanly, falls back to BGRA on HDR/non-GLES3 |
+| Vulkan Video (`gpu-helper` ABI v7, `vk-sys` + `vk-core`, zero CUDA, `QF 3` direct `OPAQUE_FD` NV12 `<= 1.5x`, `VkSemaphore` compute handoff, pace-before-convert, `nsc_vk_drop_ready`, 2-slot hysteresis ring) | ✅ pure-CPU unit suite + live NVIDIA/AMD testing |
+| VA-API (`gpu-helper` ABI v7 on split `cros-codecs-vaapi`, pruned `cros-libva`, pure dlopen `libva` + `libgbm`) | ✅ H.264, VP9, AV1 on AMD iGPU (radeonsi), 8-bit |
+| NVDEC (opt-in `make NSC_NVDEC=1`, dlopen `libcuda`/`libnvcuvid`) | ⚠️ builds, struct layouts checked against ffnvcodec-headers |
+| Microsecond repaint pump (`nsc_next_frame_us`, `FpsGate`) | ✅ `tests/e2e/pump.sh`: 10 and 30 fps covers, a still |
+| `shim/` (0.57.x) | ✅ builds and runs on 0.57.0..0.57.2+ |
 | Together with gloview | ✅ `tests/e2e/with-gloview.sh`: both load orders, unload/reload, overview tiles |
 | Unload/load, leaks | ✅ `tests/e2e/run.sh`: 8 cycles, threads and RSS stable |
-| Packaging: hyprpm, Arch PKGBUILD, Nix flake | ✅ makepkg; nix build against 0.57.0 in CI; hyprpm pins 0.56.x to the last version that supports it |
+| Packaging: hyprpm, Arch PKGBUILD, Nix flake (zero `nasm`/`libva`/`gbm` build deps, verified `NSC_LIB_*` paths) | ✅ makepkg; nix build against 0.57.0 in CI; hyprpm pins 0.56.x |
 
 ## What to check on a real machine
 
-- NVDEC on NVIDIA and VA-API on Intel/AMD (`backend = "gpu"`, `NOSHARE_COVER_DEBUG`);
-- VA-API frames in video memory on Intel (iHD): `tests/e2e/video-memory.sh`, and the trace
-  line `from video memory ... imported: ok`;
-- long video runs (hours): Hyprland RSS and fd count stay flat;
+- Vulkan Video on NVIDIA/AMD/Intel (`backend = "vulkan"`, `NOSHARE_COVER_DEBUG`) and VA-API on Intel/AMD (`backend = "vaapi"`);
+- 2-plane NV12 DMA-BUF import on NVIDIA/AMD/Intel (`from video memory ... imported: ok`);
+- long video runs (hours): Hyprland RSS, VRAM, and fd count stay flat;
 - two GPUs with `gpu_device`;
 - portal-based capture (OBS, Discord) on a static monitor while working on another one.

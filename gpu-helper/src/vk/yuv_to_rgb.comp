@@ -2,22 +2,90 @@
 
 // Universal Vulkan 1.1 Core (SPIR-V 1.3) compute shader:
 // 2-plane YCbCr (NV12 R8+R8G8, P010/P012/P016 R16+R16G16; 4:2:0 / 4:2:2 /
-// 4:4:4 / 4:0:0) -> RGBA8 or BGRA8 storage image.
+// 4:4:4 / 4:0:0) -> RGBA8/BGRA8 storage image, OR (with -DOUTPUT_NV12)
+// 2-plane 8-bit 4:2:0 NV12 (r8 Y + rg8 UV) storage images.
 //
 // Color matrix (BT.601/709/2020, limited/full, 8/10/12/16-bit, Identity GBR,
 // Mono), R/B channel swap, display crop anti-bleed, chroma siting, downscale,
-// and Y-flip are all encoded branchlessly in the 128-byte push-constant block.
+// and Y-flip are all encoded branchlessly in the push-constant block.
 //
 // Offline regeneration (requires glslc, spirv-opt, spirv-val):
 //   RGBA8 variant (OpCapability Shader only):
 //     glslc -fshader-stage=compute -Os --target-env=vulkan1.1 gpu-helper/src/vk/yuv_to_rgb.comp -o - | spirv-opt -Os --strip-debug --strip-nonsemantic - -o /tmp/rgba8.spv && spirv-val --target-env vulkan1.1 /tmp/rgba8.spv
 //   FORMATLESS variant (adds StorageImageWriteWithoutFormat for native BGRA8):
 //     glslc -DFORMATLESS_DST -fshader-stage=compute -Os --target-env=vulkan1.1 gpu-helper/src/vk/yuv_to_rgb.comp -o - | spirv-opt -Os --strip-debug --strip-nonsemantic - -o /tmp/formatless.spv && spirv-val --target-env vulkan1.1 /tmp/formatless.spv
+//   NV12 variant (adds StorageImageExtendedFormats for r8 + rg8):
+//     glslc -DOUTPUT_NV12 -fshader-stage=compute -Os --target-env=vulkan1.1 gpu-helper/src/vk/yuv_to_rgb.comp -o - | spirv-opt -Os --strip-debug --strip-nonsemantic - -o /tmp/nv12.spv && spirv-val --target-env vulkan1.1 /tmp/nv12.spv
 
 layout(local_size_x = 16, local_size_y = 8, local_size_z = 1) in;
 
 layout(set = 0, binding = 0) uniform sampler2D u_y;
 layout(set = 0, binding = 1) uniform sampler2D u_uv;
+
+#ifdef OUTPUT_NV12
+layout(set = 0, binding = 2, r8) writeonly uniform image2D u_dst_y;
+layout(set = 0, binding = 3, rg8) writeonly uniform image2D u_dst_uv;
+
+// 80 bytes total (<= 128-byte Vulkan 1.0 mandatory maxPushConstantsSize).
+layout(push_constant) uniform Nv12Params {
+    uvec2 dst_size;      // offset  0: luma output (width, height) in pixels
+    uint  flags;         // offset  8: bit0=box_y_2x2, bit1=box_c_2x2, bit2=is_mono
+    float sample_scale;  // offset 12: 8b=1.0, >8b limited=65535/65280, >8b full=65535/max_u16
+    vec4  uv_y_xform;    // offset 16: (origin.x, origin.y, step.x, step.y) for Y pixel pos + 0.5
+    vec4  uv_y_clamp;    // offset 32: (min.x, min.y, max.x, max.y)
+    vec4  uv_c_xform;    // offset 48: (origin.x, origin.y, step.x, step.y) for UV (pos>>1) + 0.5
+    vec4  uv_c_clamp;    // offset 64: (min.x, min.y, max.x, max.y)
+} pc;
+
+void main() {
+    uvec2 pos = gl_GlobalInvocationID.xy;
+    if (pos.x >= pc.dst_size.x || pos.y >= pc.dst_size.y) {
+        return;
+    }
+
+    vec2 dst_f = vec2(pos) + 0.5;
+    vec2 uy = pc.uv_y_xform.xy + dst_f * pc.uv_y_xform.zw;
+    float y_raw;
+    if ((pc.flags & 1u) != 0u) {
+        vec2 dy = pc.uv_y_xform.zw * 0.25;
+        y_raw = 0.25 * (
+            textureLod(u_y, clamp(uy - dy, pc.uv_y_clamp.xy, pc.uv_y_clamp.zw), 0.0).r +
+            textureLod(u_y, clamp(uy + vec2(dy.x, -dy.y), pc.uv_y_clamp.xy, pc.uv_y_clamp.zw), 0.0).r +
+            textureLod(u_y, clamp(uy + vec2(-dy.x, dy.y), pc.uv_y_clamp.xy, pc.uv_y_clamp.zw), 0.0).r +
+            textureLod(u_y, clamp(uy + dy, pc.uv_y_clamp.xy, pc.uv_y_clamp.zw), 0.0).r
+        );
+    } else {
+        y_raw = textureLod(u_y, clamp(uy, pc.uv_y_clamp.xy, pc.uv_y_clamp.zw), 0.0).r;
+    }
+    float y_out = clamp(y_raw * pc.sample_scale, 0.0, 1.0);
+    imageStore(u_dst_y, ivec2(pos), vec4(y_out, 0.0, 0.0, 1.0));
+
+    if (((pos.x | pos.y) & 1u) == 0u) {
+        uvec2 cpos = pos >> 1u;
+        vec2 uv_out;
+        if ((pc.flags & 4u) != 0u) {
+            uv_out = vec2(128.0 / 255.0);
+        } else {
+            vec2 cf = vec2(cpos) + 0.5;
+            vec2 uc = pc.uv_c_xform.xy + cf * pc.uv_c_xform.zw;
+            vec2 uv_raw;
+            if ((pc.flags & 2u) != 0u) {
+                vec2 dc = pc.uv_c_xform.zw * 0.25;
+                uv_raw = 0.25 * (
+                    textureLod(u_uv, clamp(uc - dc, pc.uv_c_clamp.xy, pc.uv_c_clamp.zw), 0.0).rg +
+                    textureLod(u_uv, clamp(uc + vec2(dc.x, -dc.y), pc.uv_c_clamp.xy, pc.uv_c_clamp.zw), 0.0).rg +
+                    textureLod(u_uv, clamp(uc + vec2(-dc.x, dc.y), pc.uv_c_clamp.xy, pc.uv_c_clamp.zw), 0.0).rg +
+                    textureLod(u_uv, clamp(uc + dc, pc.uv_c_clamp.xy, pc.uv_c_clamp.zw), 0.0).rg
+                );
+            } else {
+                uv_raw = textureLod(u_uv, clamp(uc, pc.uv_c_clamp.xy, pc.uv_c_clamp.zw), 0.0).rg;
+            }
+            uv_out = clamp(uv_raw * pc.sample_scale, 0.0, 1.0);
+        }
+        imageStore(u_dst_uv, ivec2(cpos), vec4(uv_out, 0.0, 1.0));
+    }
+}
+#else
 #ifdef FORMATLESS_DST
 layout(set = 0, binding = 2) writeonly uniform image2D u_dst;
 #else
@@ -75,3 +143,4 @@ void main() {
     vec3 rgb = clamp(vec3(dot(pc.row0, yuv1), dot(pc.row1, yuv1), dot(pc.row2, yuv1)), 0.0, 1.0);
     imageStore(u_dst, ivec2(pos), vec4(rgb, 1.0));
 }
+#endif

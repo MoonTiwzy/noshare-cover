@@ -1,15 +1,10 @@
-use byteorder::{BigEndian, ReadBytesExt};
-#[cfg(feature = "json")]
-use serde::Serialize;
+use crate::byteorder::{BigEndian, ReadBytesExt};
 use std::io::{Read, Seek};
 
 use crate::mp4box::{
-    box_start, read_box_header_ext, skip_bytes_to, BoxType, Mp4Box, ReadBox, Result,
-    HEADER_EXT_SIZE, HEADER_SIZE,
-};
+    box_start, read_box_header_ext, skip_bytes_to, ReadBox, Result,};
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
-#[cfg_attr(feature = "json", derive(Serialize))]
 pub struct TfhdBox {
     pub version: u8,
     pub flags: u32,
@@ -30,49 +25,6 @@ impl TfhdBox {
     pub const FLAG_DURATION_IS_EMPTY: u32 = 0x10000;
     pub const FLAG_DEFAULT_BASE_IS_MOOF: u32 = 0x20000;
 
-    pub fn get_type(&self) -> BoxType {
-        BoxType::TfhdBox
-    }
-
-    pub fn get_size(&self) -> u64 {
-        let mut sum = HEADER_SIZE + HEADER_EXT_SIZE + 4;
-        if Self::FLAG_BASE_DATA_OFFSET & self.flags > 0 {
-            sum += 8;
-        }
-        if Self::FLAG_SAMPLE_DESCRIPTION_INDEX & self.flags > 0 {
-            sum += 4;
-        }
-        if Self::FLAG_DEFAULT_SAMPLE_DURATION & self.flags > 0 {
-            sum += 4;
-        }
-        if Self::FLAG_DEFAULT_SAMPLE_SIZE & self.flags > 0 {
-            sum += 4;
-        }
-        if Self::FLAG_DEFAULT_SAMPLE_FLAGS & self.flags > 0 {
-            sum += 4;
-        }
-        sum
-    }
-}
-
-impl Mp4Box for TfhdBox {
-    fn box_type(&self) -> BoxType {
-        self.get_type()
-    }
-
-    fn box_size(&self) -> u64 {
-        self.get_size()
-    }
-
-    #[cfg(feature = "json")]
-    fn to_json(&self) -> Result<String> {
-        Ok(serde_json::to_string(&self).expect("Failed to convert to JSON"))
-    }
-
-    fn summary(&self) -> Result<String> {
-        let s = format!("track_id={}", self.track_id);
-        Ok(s)
-    }
 }
 
 impl<R: Read + Seek> ReadBox<&mut R> for TfhdBox {

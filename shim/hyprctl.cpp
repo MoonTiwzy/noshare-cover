@@ -39,50 +39,64 @@ namespace nsc {
 
         std::vector<SWrapped> g_wrapped;
 
-        std::string withFields(std::string text, bool json, bool activeOnly) {
-            std::vector<SRuleValues>     rules; // owns the paths the infos point to
-            std::vector<nsc_window_info> infos;
-            bool                         anyHidden = false;
-            const auto                   addWindow = [&](const PHLWINDOW& w) {
+        std::optional<std::string> withFields(const std::string& text, bool json, bool activeOnly) {
+            struct SPendingInfo {
+                uint64_t              address = 0;
+                std::optional<size_t> ruleIdx;
+            };
+            std::vector<SRuleValues>  rules; // owns the paths infos[] points to
+            std::vector<SPendingInfo> pending;
+            const auto                addWindow = [&](const PHLWINDOW& w) {
                 if (!w)
                     return;
                 const bool hidden = w->m_ruleApplicator && w->m_ruleApplicator->noScreenShare().valueOrDefault();
                 if (!hidden) {
+                    pending.push_back({reinterpret_cast<uintptr_t>(w.get()), std::nullopt});
+                    return;
+                }
+                const size_t idx = rules.size();
+                rules.emplace_back(ruleValuesFor(w));
+                pending.push_back({reinterpret_cast<uintptr_t>(w.get()), idx});
+            };
+            if (activeOnly) {
+                const auto w = Desktop::focusState() ? Desktop::focusState()->window() : nullptr;
+                if (!w)
+                    return std::nullopt;
+                addWindow(w);
+            } else {
+                const auto& ws = Desktop::windowState();
+                if (!ws)
+                    return std::nullopt;
+                const auto& windows = ws->windows();
+                pending.reserve(windows.size());
+                for (const auto& w : windows)
+                    addWindow(w);
+            }
+            // Build infos only after rules finishes populating so c_str() pointers never invalidate.
+            std::vector<nsc_window_info> infos;
+            infos.reserve(pending.size());
+            for (const auto& p : pending) {
+                if (!p.ruleIdx) {
                     infos.push_back({
-                        .address   = reinterpret_cast<uintptr_t>(w.get()),
+                        .address   = p.address,
                         .rule_path = nullptr,
                         .kind      = SCoverKind::MEDIA,
                         .amount    = 0,
                         .hidden    = false,
                     });
-                    return;
+                } else {
+                    const auto& r    = rules[*p.ruleIdx];
+                    const auto  kind = coverKind(r);
+                    infos.push_back({
+                        .address   = p.address,
+                        .rule_path = r.path ? r.path->c_str() : nullptr,
+                        .kind      = kind.kind,
+                        .amount    = kind.amount,
+                        .hidden    = true,
+                    });
                 }
-                anyHidden        = true;
-                const auto& r    = rules.emplace_back(ruleValuesFor(w));
-                const auto  kind = coverKind(r);
-                infos.push_back({
-                    .address   = reinterpret_cast<uintptr_t>(w.get()),
-                    .rule_path = r.path ? r.path->c_str() : nullptr,
-                    .kind      = kind.kind,
-                    .amount    = kind.amount,
-                    .hidden    = true,
-                });
-            };
-            if (activeOnly) {
-                const auto w = Desktop::focusState() ? Desktop::focusState()->window() : nullptr;
-                if (!w)
-                    return text;
-                rules.reserve(1);
-                infos.reserve(1);
-                addWindow(w);
-            } else {
-                const auto& windows = Desktop::windowState()->windows();
-                rules.reserve(windows.size());
-                infos.reserve(windows.size());
-                for (const auto& w : windows)
-                    addWindow(w);
             }
-            if (anyHidden)
+            if (!rules.empty())
                 pushSettings(); // the default cover's file is the core's to name
             std::string out(text.size() + infos.size() * 160, '\0');
             auto        n = nsc_annotate_clients(text.data(), text.size(), json, infos.data(), infos.size(), out.data(), out.size());
@@ -91,7 +105,7 @@ namespace nsc {
                 n = nsc_annotate_clients(text.data(), text.size(), json, infos.data(), infos.size(), out.data(), out.size());
             }
             if (n == 0 || n > out.size())
-                return text;
+                return std::nullopt;
             out.resize(n);
             return out;
         }
@@ -106,8 +120,14 @@ namespace nsc {
 
             IPC::Socket1::SResponse operator()(const IPC::Socket1::SRequest& request) const {
                 auto response = (*original)(request);
-                if (auto* text = std::get_if<std::string>(&response.result))
-                    *text = withFields(std::move(*text), request.format == IPC::Socket1::FORMAT_JSON, activeOnly);
+                try {
+                    if (auto* text = std::get_if<std::string>(&response.result)) {
+                        if (auto annotated = withFields(*text, request.format == IPC::Socket1::FORMAT_JSON, activeOnly))
+                            *text = std::move(*annotated);
+                    }
+                } catch (...) {
+                    NSC_TRACE("hyprctl: exception while annotating response\n");
+                }
                 return response;
             }
         };

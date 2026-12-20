@@ -1,0 +1,19 @@
+[package]
+edition = "2021"
+name = "cros-codecs-vaapi"
+version = "0.0.6"
+authors = ["The ChromiumOS Authors"]
+description = "VA-API stateless video decoder backend and VP8/VP9/AV1 VA-API decoders (split from cros-codecs)"
+license = "BSD-3-Clause"
+repository = "https://github.com/chromeos/cros-codecs"
+publish = false
+autoexamples = false
+autotests = false
+
+[dependencies]
+cros-codecs = { path = "../cros-codecs" }
+libva = { package = "cros-libva", path = "../cros-libva" }
+
+[lints.rust]
+mismatched_lifetime_syntaxes = "allow"
+unexpected_cfgs = { level = "warn", priority = 0, check-cfg = ['cfg(fuzzing)'] }

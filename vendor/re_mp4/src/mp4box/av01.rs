@@ -1,60 +1,24 @@
-use byteorder::{BigEndian, ReadBytesExt};
-#[cfg(feature = "json")]
-use serde::Serialize;
+use crate::byteorder::{BigEndian, ReadBytesExt};
 use std::io::{Read, Seek};
 
-#[cfg(feature = "json")]
-use crate::mp4box::value_u32;
 use crate::mp4box::{
-    box_start, skip_box, skip_bytes, skip_bytes_to, BoxHeader, BoxType, Error, FixedPointU16,
-    Mp4Box, RawBox, ReadBox, Result, HEADER_SIZE,
+    box_start, skip_box, skip_bytes, skip_bytes_to, BoxHeader, BoxType, Error, FixedPointU16, RawBox, ReadBox, Result, HEADER_SIZE,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(feature = "json", derive(Serialize))]
 pub struct Av01Box {
     pub data_reference_index: u16,
     pub width: u16,
     pub height: u16,
 
-    #[cfg_attr(feature = "json", serde(with = "value_u32"))]
     pub horizresolution: FixedPointU16,
 
-    #[cfg_attr(feature = "json", serde(with = "value_u32"))]
     pub vertresolution: FixedPointU16,
     pub frame_count: u16,
     pub depth: u16, // This is usually 24, even for HDR with bit_depth=10
     pub av1c: RawBox<Av1CBox>,
 }
 
-impl Av01Box {
-    pub fn get_type(&self) -> BoxType {
-        BoxType::Av01Box
-    }
-
-    pub fn get_size(&self) -> u64 {
-        HEADER_SIZE + 8 + 70 + self.av1c.box_size()
-    }
-}
-
-impl Mp4Box for Av01Box {
-    fn box_type(&self) -> BoxType {
-        self.get_type()
-    }
-
-    fn box_size(&self) -> u64 {
-        self.get_size()
-    }
-
-    #[cfg(feature = "json")]
-    fn to_json(&self) -> Result<String> {
-        Ok(serde_json::to_string(&self).expect("Failed to convert to JSON"))
-    }
-
-    fn summary(&self) -> Result<String> {
-        Ok(("todo").into())
-    }
-}
 
 impl<R: Read + Seek> ReadBox<&mut R> for Av01Box {
     fn read_box(reader: &mut R, size: u64) -> Result<Self> {
@@ -115,7 +79,6 @@ impl<R: Read + Seek> ReadBox<&mut R> for Av01Box {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
-#[cfg_attr(feature = "json", derive(Serialize))]
 pub struct Av1CBox {
     pub profile: u8,
     pub level: u8,
@@ -128,25 +91,6 @@ pub struct Av1CBox {
     pub initial_presentation_delay_present: bool,
     pub initial_presentation_delay_minus_one: u8,
     pub config_obus: Vec<u8>, // Holds the variable-length configOBUs
-}
-
-impl Mp4Box for Av1CBox {
-    fn box_type(&self) -> BoxType {
-        BoxType::Av1CBox
-    }
-
-    fn box_size(&self) -> u64 {
-        4 + self.config_obus.len() as u64
-    }
-
-    #[cfg(feature = "json")]
-    fn to_json(&self) -> Result<String> {
-        Ok(serde_json::to_string(&self).expect("Failed to convert to JSON"))
-    }
-
-    fn summary(&self) -> Result<String> {
-        Ok(("todo").into())
-    }
 }
 
 impl<R: Read + Seek> ReadBox<&mut R> for Av1CBox {

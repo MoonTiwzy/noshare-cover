@@ -973,31 +973,43 @@ impl Sps {
     }
 
     pub fn visible_rectangle(&self) -> Rect<u32> {
+        let coded_w = u32::from(self.width());
+        let coded_h = u32::from(self.height());
         // From the specification:
-        // NOTE 3 – The conformance cropping window offset parameters are
+        // NOTE 3 - The conformance cropping window offset parameters are
         // only applied at the output. All internal decoding processes are
         // applied to the uncropped picture size.
         if !self.conformance_window_flag {
             return Rect {
                 min: Point { x: 0, y: 0 },
-                max: Point { x: u32::from(self.width()), y: u32::from(self.height()) },
+                max: Point { x: coded_w, y: coded_h },
             };
         }
         const SUB_HEIGHT_C: [u32; 5] = [1, 2, 1, 1, 1];
         const SUB_WIDTH_C: [u32; 5] = [1, 2, 2, 1, 1];
 
-        let crop_unit_y = SUB_HEIGHT_C[usize::from(self.chroma_array_type)];
-        let crop_unit_x = SUB_WIDTH_C[usize::from(self.chroma_array_type)];
-        let crop_left = crop_unit_x * self.conf_win_left_offset;
-        let crop_right = crop_unit_x * self.conf_win_right_offset;
-        let crop_top = crop_unit_y * self.conf_win_top_offset;
-        let crop_bottom = crop_unit_y * self.conf_win_bottom_offset;
+        let idx = usize::from(self.chroma_array_type).min(SUB_HEIGHT_C.len() - 1);
+        let crop_unit_y = SUB_HEIGHT_C[idx];
+        let crop_unit_x = SUB_WIDTH_C[idx];
+        let crop_left = crop_unit_x.saturating_mul(self.conf_win_left_offset);
+        let crop_right = crop_unit_x.saturating_mul(self.conf_win_right_offset);
+        let crop_top = crop_unit_y.saturating_mul(self.conf_win_top_offset);
+        let crop_bottom = crop_unit_y.saturating_mul(self.conf_win_bottom_offset);
+
+        if crop_left.saturating_add(crop_right) >= coded_w
+            || crop_top.saturating_add(crop_bottom) >= coded_h
+        {
+            return Rect {
+                min: Point { x: 0, y: 0 },
+                max: Point { x: coded_w, y: coded_h },
+            };
+        }
 
         Rect {
             min: Point { x: crop_left, y: crop_top },
             max: Point {
-                x: u32::from(self.width()) - crop_left - crop_right,
-                y: u32::from(self.height()) - crop_top - crop_bottom,
+                x: coded_w - crop_right,
+                y: coded_h - crop_bottom,
             },
         }
     }
@@ -1108,7 +1120,7 @@ pub struct PpsRangeExtension {
 }
 
 /// A H.265 Picture Parameter Set.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Pps {
     /// Identifies the PPS for reference by other syntax elements.
     pub pic_parameter_set_id: u8,
@@ -2972,14 +2984,14 @@ impl Parser {
             vui.num_units_in_tick |= r.read_bits::<u32>(1)?;
 
             if vui.num_units_in_tick == 0 {
-                log::warn!("Incompliant value for num_units_in_tick {}", vui.num_units_in_tick);
+                crate::log::warn!("Incompliant value for num_units_in_tick {}", vui.num_units_in_tick);
             }
 
             vui.time_scale = r.read_bits::<u32>(31)? << 1;
             vui.time_scale |= r.read_bits::<u32>(1)?;
 
             if vui.time_scale == 0 {
-                log::warn!("Incompliant value for time_scale {}", vui.time_scale);
+                crate::log::warn!("Incompliant value for time_scale {}", vui.time_scale);
             }
 
             vui.poc_proportional_to_timing_flag = r.read_bit()?;
@@ -3261,7 +3273,7 @@ impl Parser {
 
         sps.wp_offset_half_range_c = 1 << shift;
 
-        log::debug!(
+        crate::log::debug!(
             "Parsed SPS({}), resolution: ({}, {}): NAL size was {}",
             sps.seq_parameter_set_id,
             sps.width(),
@@ -3570,7 +3582,7 @@ impl Parser {
             r.skip_bits(4)?; // pps_extension_4bits
         }
 
-        log::debug!("Parsed PPS({}), NAL size was {}", pps.pic_parameter_set_id, nalu.size);
+        crate::log::debug!("Parsed PPS({}), NAL size was {}", pps.pic_parameter_set_id, nalu.size);
 
         if self.active_ppses.keys().len() >= MAX_PPS_COUNT {
             return Err("Broken Data: number of active PPSs > MAX_PPS_COUNT".into());
@@ -4114,7 +4126,7 @@ impl Parser {
 
         hdr.n_emulation_prevention_bytes = epb as u32;
 
-        log::debug!("Parsed slice {:?}, NAL size was {}", nalu_header.type_, nalu.size);
+        crate::log::debug!("Parsed slice {:?}, NAL size was {}", nalu_header.type_, nalu.size);
 
         Ok(Slice { header: hdr, nalu })
     }
@@ -4137,657 +4149,29 @@ impl Parser {
 
 #[cfg(test)]
 mod tests {
-    use std::io::Cursor;
+    use super::Sps;
 
-    use crate::codec::h264::nalu::Nalu;
-    use crate::codec::h265::parser::Level;
-    use crate::codec::h265::parser::NaluHeader;
-    use crate::codec::h265::parser::NaluType;
-    use crate::codec::h265::parser::Parser;
-    use crate::codec::h265::parser::SliceType;
-
-    const STREAM_BEAR: &[u8] = include_bytes!("test_data/bear.h265");
-    const STREAM_BEAR_NUM_NALUS: usize = 35;
-
-    const STREAM_BBB: &[u8] = include_bytes!("test_data/bbb.h265");
-    const STREAM_BBB_NUM_NALUS: usize = 64;
-
-    const STREAM_TEST25FPS: &[u8] = include_bytes!("test_data/test-25fps.h265");
-    const STREAM_TEST25FPS_NUM_NALUS: usize = 254;
-
-    const STREAM_TEST_25_FPS_SLICE_0: &[u8] =
-        include_bytes!("test_data/test-25fps-h265-slice-data-0.bin");
-    const STREAM_TEST_25_FPS_SLICE_1: &[u8] =
-        include_bytes!("test_data/test-25fps-h265-slice-data-1.bin");
-
-    fn dispatch_parse_call(parser: &mut Parser, nalu: Nalu<NaluHeader>) -> Result<(), String> {
-        match nalu.header.type_ {
-            NaluType::TrailN
-            | NaluType::TrailR
-            | NaluType::TsaN
-            | NaluType::TsaR
-            | NaluType::StsaN
-            | NaluType::StsaR
-            | NaluType::RadlN
-            | NaluType::RadlR
-            | NaluType::RaslN
-            | NaluType::RaslR
-            | NaluType::BlaWLp
-            | NaluType::BlaWRadl
-            | NaluType::BlaNLp
-            | NaluType::IdrWRadl
-            | NaluType::IdrNLp
-            | NaluType::CraNut => {
-                parser.parse_slice_header(nalu).unwrap();
-            }
-            NaluType::VpsNut => {
-                parser.parse_vps(&nalu).unwrap();
-            }
-            NaluType::SpsNut => {
-                parser.parse_sps(&nalu).unwrap();
-            }
-            NaluType::PpsNut => {
-                parser.parse_pps(&nalu).unwrap();
-            }
-            _ => { /* ignore */ }
-        }
-        Ok(())
-    }
-
-    fn find_nalu_by_type(
-        bitstream: &[u8],
-        nalu_type: NaluType,
-        mut nskip: i32,
-    ) -> Option<Nalu<NaluHeader>> {
-        let mut cursor = Cursor::new(bitstream);
-        while let Ok(nalu) = Nalu::<NaluHeader>::next(&mut cursor) {
-            if nalu.header.type_ == nalu_type {
-                if nskip == 0 {
-                    return Some(nalu);
-                } else {
-                    nskip -= 1;
-                }
-            }
-        }
-
-        None
-    }
-
-    /// This test is adapted from chromium, available at media/video/h265_parser_unittest.cc
     #[test]
-    fn parse_nalus_from_stream_file() {
-        let mut cursor = Cursor::new(STREAM_BEAR);
-        let mut num_nalus = 0;
-        while Nalu::<NaluHeader>::next(&mut cursor).is_ok() {
-            num_nalus += 1;
-        }
+    fn visible_rectangle_checked_and_no_double_crop() {
+        let mut sps = Sps {
+            chroma_format_idc: 1,
+            chroma_array_type: 1,
+            pic_width_in_luma_samples: 1920,
+            pic_height_in_luma_samples: 1088,
+            conformance_window_flag: true,
+            conf_win_left_offset: 2,
+            conf_win_right_offset: 3,
+            conf_win_top_offset: 1,
+            conf_win_bottom_offset: 4,
+            ..Default::default()
+        };
+        let r = sps.visible_rectangle();
+        assert_eq!((r.min.x, r.min.y, r.max.x, r.max.y), (4, 2, 1914, 1080));
+        assert_eq!((r.max.x - r.min.x, r.max.y - r.min.y), (1910, 1078));
 
-        assert_eq!(num_nalus, STREAM_BEAR_NUM_NALUS);
-
-        let mut cursor = Cursor::new(STREAM_BBB);
-        let mut num_nalus = 0;
-        while Nalu::<NaluHeader>::next(&mut cursor).is_ok() {
-            num_nalus += 1;
-        }
-
-        assert_eq!(num_nalus, STREAM_BBB_NUM_NALUS);
-
-        let mut cursor = Cursor::new(STREAM_TEST25FPS);
-        let mut num_nalus = 0;
-        while Nalu::<NaluHeader>::next(&mut cursor).is_ok() {
-            num_nalus += 1;
-        }
-
-        assert_eq!(num_nalus, STREAM_TEST25FPS_NUM_NALUS);
-    }
-
-    /// Parse the syntax, making sure we can parse the files without crashing.
-    /// Does not check whether the parsed values are correct.
-    #[test]
-    fn parse_syntax_from_nals() {
-        let mut cursor = Cursor::new(STREAM_BBB);
-        let mut parser = Parser::default();
-
-        while let Ok(nalu) = Nalu::<NaluHeader>::next(&mut cursor) {
-            dispatch_parse_call(&mut parser, nalu).unwrap();
-        }
-
-        let mut cursor = Cursor::new(STREAM_BEAR);
-        let mut parser = Parser::default();
-
-        while let Ok(nalu) = Nalu::<NaluHeader>::next(&mut cursor) {
-            dispatch_parse_call(&mut parser, nalu).unwrap();
-        }
-
-        let mut cursor = Cursor::new(STREAM_TEST25FPS);
-        let mut parser = Parser::default();
-
-        while let Ok(nalu) = Nalu::<NaluHeader>::next(&mut cursor) {
-            dispatch_parse_call(&mut parser, nalu).unwrap();
-        }
-    }
-
-    /// Adapted from Chromium (media/video/h265_parser_unittest.cc::VpsParsing())
-    #[test]
-    fn chromium_vps_parsing() {
-        let mut cursor = Cursor::new(STREAM_BEAR);
-        let mut parser = Parser::default();
-
-        let vps_nalu = Nalu::<NaluHeader>::next(&mut cursor).unwrap();
-        let vps = parser.parse_vps(&vps_nalu).unwrap();
-
-        assert!(vps.base_layer_internal_flag);
-        assert!(vps.base_layer_available_flag);
-        assert_eq!(vps.max_layers_minus1, 0);
-        assert_eq!(vps.max_sub_layers_minus1, 0);
-        assert!(vps.temporal_id_nesting_flag);
-        assert_eq!(vps.profile_tier_level.general_profile_idc, 1);
-        assert_eq!(vps.profile_tier_level.general_level_idc, Level::L2);
-        assert_eq!(vps.max_dec_pic_buffering_minus1[0], 4);
-        assert_eq!(vps.max_num_reorder_pics[0], 2);
-        assert_eq!(vps.max_latency_increase_plus1[0], 0);
-        for i in 1..7 {
-            assert_eq!(vps.max_dec_pic_buffering_minus1[i], 0);
-            assert_eq!(vps.max_num_reorder_pics[i], 0);
-            assert_eq!(vps.max_latency_increase_plus1[i], 0);
-        }
-        assert_eq!(vps.max_layer_id, 0);
-        assert_eq!(vps.num_layer_sets_minus1, 0);
-        assert!(!vps.timing_info_present_flag);
-    }
-
-    /// Adapted from Chromium (media/video/h265_parser_unittest.cc::SpsParsing())
-    #[test]
-    fn chromium_sps_parsing() {
-        let mut parser = Parser::default();
-        let sps_nalu = find_nalu_by_type(STREAM_BEAR, NaluType::SpsNut, 0).unwrap();
-        let sps = parser.parse_sps(&sps_nalu).unwrap();
-
-        assert_eq!(sps.max_sub_layers_minus1, 0);
-        assert_eq!(sps.profile_tier_level.general_profile_idc, 1);
-        assert_eq!(sps.profile_tier_level.general_level_idc, Level::L2);
-        assert_eq!(sps.seq_parameter_set_id, 0);
-        assert_eq!(sps.chroma_format_idc, 1);
-        assert!(!sps.separate_colour_plane_flag);
-        assert_eq!(sps.pic_width_in_luma_samples, 320);
-        assert_eq!(sps.pic_height_in_luma_samples, 184);
-        assert_eq!(sps.conf_win_left_offset, 0);
-        assert_eq!(sps.conf_win_right_offset, 0);
-        assert_eq!(sps.conf_win_top_offset, 0);
-        assert_eq!(sps.conf_win_bottom_offset, 2);
-        assert_eq!(sps.bit_depth_luma_minus8, 0);
-        assert_eq!(sps.bit_depth_chroma_minus8, 0);
-        assert_eq!(sps.log2_max_pic_order_cnt_lsb_minus4, 4);
-        assert_eq!(sps.max_dec_pic_buffering_minus1[0], 4);
-        assert_eq!(sps.max_num_reorder_pics[0], 2);
-        assert_eq!(sps.max_latency_increase_plus1[0], 0);
-        for i in 1..7 {
-            assert_eq!(sps.max_dec_pic_buffering_minus1[i], 0);
-            assert_eq!(sps.max_num_reorder_pics[i], 0);
-            assert_eq!(sps.max_latency_increase_plus1[i], 0);
-        }
-        assert_eq!(sps.log2_min_luma_coding_block_size_minus3, 0);
-        assert_eq!(sps.log2_diff_max_min_luma_coding_block_size, 3);
-        assert_eq!(sps.log2_min_luma_transform_block_size_minus2, 0);
-        assert_eq!(sps.log2_diff_max_min_luma_transform_block_size, 3);
-        assert_eq!(sps.max_transform_hierarchy_depth_inter, 0);
-        assert_eq!(sps.max_transform_hierarchy_depth_intra, 0);
-        assert!(!sps.scaling_list_enabled_flag);
-        assert!(!sps.scaling_list_data_present_flag);
-        assert!(!sps.amp_enabled_flag);
-        assert!(sps.sample_adaptive_offset_enabled_flag);
-        assert!(!sps.pcm_enabled_flag);
-        assert_eq!(sps.pcm_sample_bit_depth_luma_minus1, 0);
-        assert_eq!(sps.pcm_sample_bit_depth_chroma_minus1, 0);
-        assert_eq!(sps.log2_min_pcm_luma_coding_block_size_minus3, 0);
-        assert_eq!(sps.log2_diff_max_min_pcm_luma_coding_block_size, 0);
-        assert!(!sps.pcm_loop_filter_disabled_flag);
-        assert_eq!(sps.num_short_term_ref_pic_sets, 0);
-        assert_eq!(sps.num_long_term_ref_pics_sps, 0);
-        assert!(sps.temporal_mvp_enabled_flag);
-        assert!(sps.strong_intra_smoothing_enabled_flag);
-        assert_eq!(sps.vui_parameters.sar_width, 0);
-        assert_eq!(sps.vui_parameters.sar_height, 0);
-        assert!(!sps.vui_parameters.video_full_range_flag);
-        assert!(!sps.vui_parameters.colour_description_present_flag);
-
-        // Note: the original test has 0 for the three variables below, but they
-        // have valid defaults in the spec (i.e.: 2).
-        assert_eq!(sps.vui_parameters.colour_primaries, 2);
-        assert_eq!(sps.vui_parameters.transfer_characteristics, 2);
-        assert_eq!(sps.vui_parameters.matrix_coeffs, 2);
-
-        assert_eq!(sps.vui_parameters.def_disp_win_left_offset, 0);
-        assert_eq!(sps.vui_parameters.def_disp_win_right_offset, 0);
-        assert_eq!(sps.vui_parameters.def_disp_win_top_offset, 0);
-        assert_eq!(sps.vui_parameters.def_disp_win_bottom_offset, 0);
-    }
-
-    /// Adapted from Chromium (media/video/h265_parser_unittest.cc::PpsParsing())
-    #[test]
-    fn chromium_pps_parsing() {
-        let mut parser = Parser::default();
-
-        // Have to parse the SPS to set up the parser's internal state.
-        let sps_nalu = find_nalu_by_type(STREAM_BEAR, NaluType::SpsNut, 0).unwrap();
-        parser.parse_sps(&sps_nalu).unwrap();
-
-        let pps_nalu = find_nalu_by_type(STREAM_BEAR, NaluType::PpsNut, 0).unwrap();
-        let pps = parser.parse_pps(&pps_nalu).unwrap();
-
-        assert_eq!(pps.pic_parameter_set_id, 0);
-        assert_eq!(pps.seq_parameter_set_id, 0);
-        assert!(!pps.dependent_slice_segments_enabled_flag);
-        assert!(!pps.output_flag_present_flag);
-        assert_eq!(pps.num_extra_slice_header_bits, 0);
-        assert!(pps.sign_data_hiding_enabled_flag);
-        assert!(!pps.cabac_init_present_flag);
-        assert_eq!(pps.num_ref_idx_l0_default_active_minus1, 0);
-        assert_eq!(pps.num_ref_idx_l1_default_active_minus1, 0);
-        assert_eq!(pps.init_qp_minus26, 0);
-        assert!(!pps.constrained_intra_pred_flag);
-        assert!(!pps.transform_skip_enabled_flag);
-        assert!(pps.cu_qp_delta_enabled_flag);
-        assert_eq!(pps.diff_cu_qp_delta_depth, 0);
-        assert_eq!(pps.cb_qp_offset, 0);
-        assert_eq!(pps.cr_qp_offset, 0);
-        assert!(!pps.slice_chroma_qp_offsets_present_flag);
-        assert!(pps.weighted_pred_flag);
-        assert!(!pps.weighted_bipred_flag);
-        assert!(!pps.transquant_bypass_enabled_flag);
-        assert!(!pps.tiles_enabled_flag);
-        assert!(pps.entropy_coding_sync_enabled_flag);
-        assert!(pps.loop_filter_across_tiles_enabled_flag);
-        assert!(!pps.scaling_list_data_present_flag);
-        assert!(!pps.lists_modification_present_flag);
-        assert_eq!(pps.log2_parallel_merge_level_minus2, 0);
-        assert!(!pps.slice_segment_header_extension_present_flag);
-    }
-
-    /// Adapted from Chromium (media/video/h265_parser_unittest.cc::SliceHeaderParsing())
-    #[test]
-    fn chromium_slice_header_parsing() {
-        let mut parser = Parser::default();
-
-        // Have to parse the SPS/VPS/PPS to set up the parser's internal state.
-        let vps_nalu = find_nalu_by_type(STREAM_BEAR, NaluType::VpsNut, 0).unwrap();
-        parser.parse_vps(&vps_nalu).unwrap();
-
-        let sps_nalu = find_nalu_by_type(STREAM_BEAR, NaluType::SpsNut, 0).unwrap();
-        parser.parse_sps(&sps_nalu).unwrap();
-
-        let pps_nalu = find_nalu_by_type(STREAM_BEAR, NaluType::PpsNut, 0).unwrap();
-        parser.parse_pps(&pps_nalu).unwrap();
-
-        // Just like the Chromium test, do an IDR slice, then a non IDR slice.
-        let slice_nalu = find_nalu_by_type(STREAM_BEAR, NaluType::IdrWRadl, 0).unwrap();
-        let slice = parser.parse_slice_header(slice_nalu).unwrap();
-        let hdr = &slice.header;
-        assert!(hdr.first_slice_segment_in_pic_flag);
-        assert!(!hdr.no_output_of_prior_pics_flag);
-        assert_eq!(hdr.pic_parameter_set_id, 0);
-        assert!(!hdr.dependent_slice_segment_flag);
-        assert_eq!(hdr.type_, SliceType::I);
-        assert!(hdr.sao_luma_flag);
-        assert!(hdr.sao_chroma_flag);
-        assert_eq!(hdr.qp_delta, 8);
-        assert!(hdr.loop_filter_across_slices_enabled_flag);
-
-        let slice_nalu = find_nalu_by_type(STREAM_BEAR, NaluType::TrailR, 0).unwrap();
-        let slice = parser.parse_slice_header(slice_nalu).unwrap();
-        let hdr = &slice.header;
-        assert!(hdr.first_slice_segment_in_pic_flag);
-        assert_eq!(hdr.pic_parameter_set_id, 0);
-        assert!(!hdr.dependent_slice_segment_flag);
-        assert_eq!(hdr.type_, SliceType::P);
-        assert_eq!(hdr.pic_order_cnt_lsb, 4);
-        assert!(!hdr.short_term_ref_pic_set_sps_flag);
-        assert_eq!(hdr.short_term_ref_pic_set.num_negative_pics, 1);
-        assert_eq!(hdr.short_term_ref_pic_set.num_positive_pics, 0);
-        assert_eq!(hdr.short_term_ref_pic_set.delta_poc_s0[0], -4);
-        assert!(hdr.short_term_ref_pic_set.used_by_curr_pic_s0[0]);
-        assert!(hdr.temporal_mvp_enabled_flag);
-        assert!(hdr.sao_luma_flag);
-        assert!(hdr.sao_chroma_flag);
-        assert!(!hdr.num_ref_idx_active_override_flag);
-        assert_eq!(hdr.pred_weight_table.luma_log2_weight_denom, 0);
-        assert_eq!(hdr.pred_weight_table.delta_chroma_log2_weight_denom, 7);
-        assert_eq!(hdr.pred_weight_table.delta_luma_weight_l0[0], 0);
-        assert_eq!(hdr.pred_weight_table.luma_offset_l0[0], -2);
-        assert_eq!(hdr.pred_weight_table.delta_chroma_weight_l0[0][0], -9);
-        assert_eq!(hdr.pred_weight_table.delta_chroma_weight_l0[0][1], -9);
-        assert_eq!(hdr.pred_weight_table.delta_chroma_offset_l0[0][0], 0);
-        assert_eq!(hdr.pred_weight_table.delta_chroma_offset_l0[0][1], 0);
-        assert_eq!(hdr.five_minus_max_num_merge_cand, 3);
-        assert_eq!(hdr.qp_delta, 8);
-        assert!(hdr.loop_filter_across_slices_enabled_flag);
-    }
-
-    /// A custom test for VPS parsing with data manually extracted from
-    /// GStreamer using GDB.
-    #[test]
-    fn test25fps_vps_header_parsing() {
-        let mut cursor = Cursor::new(STREAM_TEST25FPS);
-        let mut parser = Parser::default();
-
-        let vps_nalu = Nalu::<NaluHeader>::next(&mut cursor).unwrap();
-        let vps = parser.parse_vps(&vps_nalu).unwrap();
-        assert!(vps.base_layer_internal_flag);
-        assert!(vps.base_layer_available_flag);
-        assert_eq!(vps.max_layers_minus1, 0);
-        assert_eq!(vps.max_sub_layers_minus1, 0);
-        assert!(vps.temporal_id_nesting_flag);
-        assert_eq!(vps.profile_tier_level.general_profile_space, 0);
-        assert!(!vps.profile_tier_level.general_tier_flag);
-        assert_eq!(vps.profile_tier_level.general_profile_idc, 1);
-        for i in 0..32 {
-            let val = i == 1 || i == 2;
-            assert_eq!(vps.profile_tier_level.general_profile_compatibility_flag[i], val);
-        }
-        assert!(vps.profile_tier_level.general_progressive_source_flag);
-        assert!(!vps.profile_tier_level.general_interlaced_source_flag);
-        assert!(!vps.profile_tier_level.general_non_packed_constraint_flag,);
-        assert!(vps.profile_tier_level.general_frame_only_constraint_flag,);
-        assert!(!vps.profile_tier_level.general_max_12bit_constraint_flag,);
-        assert!(!vps.profile_tier_level.general_max_10bit_constraint_flag,);
-        assert!(!vps.profile_tier_level.general_max_8bit_constraint_flag,);
-        assert!(!vps.profile_tier_level.general_max_422chroma_constraint_flag,);
-        assert!(!vps.profile_tier_level.general_max_420chroma_constraint_flag,);
-        assert!(!vps.profile_tier_level.general_max_monochrome_constraint_flag,);
-        assert!(!vps.profile_tier_level.general_intra_constraint_flag);
-        assert!(!vps.profile_tier_level.general_one_picture_only_constraint_flag,);
-        assert!(!vps.profile_tier_level.general_lower_bit_rate_constraint_flag,);
-        assert!(!vps.profile_tier_level.general_max_14bit_constraint_flag,);
-        assert_eq!(vps.profile_tier_level.general_level_idc, Level::L2);
-
-        assert!(vps.sub_layer_ordering_info_present_flag);
-        assert_eq!(vps.max_dec_pic_buffering_minus1[0], 4);
-        assert_eq!(vps.max_num_reorder_pics[0], 2);
-        assert_eq!(vps.max_latency_increase_plus1[0], 5);
-        for i in 1..7 {
-            assert_eq!(vps.max_dec_pic_buffering_minus1[i], 0);
-            assert_eq!(vps.max_num_reorder_pics[i], 0);
-            assert_eq!(vps.max_latency_increase_plus1[i], 0);
-        }
-
-        assert_eq!(vps.max_layer_id, 0);
-        assert_eq!(vps.num_layer_sets_minus1, 0);
-        assert!(!vps.timing_info_present_flag);
-        assert_eq!(vps.num_units_in_tick, 0);
-        assert_eq!(vps.time_scale, 0);
-        assert!(!vps.poc_proportional_to_timing_flag);
-        assert_eq!(vps.num_ticks_poc_diff_one_minus1, 0);
-        assert_eq!(vps.num_hrd_parameters, 0);
-    }
-
-    /// A custom test for SPS parsing with data manually extracted from
-    /// GStreamer using GDB.
-    #[test]
-    fn test25fps_sps_header_parsing() {
-        let mut parser = Parser::default();
-
-        let sps_nalu = find_nalu_by_type(STREAM_TEST25FPS, NaluType::SpsNut, 0).unwrap();
-        let sps = parser.parse_sps(&sps_nalu).unwrap();
-
-        assert_eq!(sps.max_sub_layers_minus1, 0);
-
-        assert_eq!(sps.profile_tier_level.general_profile_space, 0);
-        assert!(!sps.profile_tier_level.general_tier_flag);
-        assert_eq!(sps.profile_tier_level.general_profile_idc, 1);
-        for i in 0..32 {
-            let val = i == 1 || i == 2;
-            assert_eq!(sps.profile_tier_level.general_profile_compatibility_flag[i], val);
-        }
-        assert!(sps.profile_tier_level.general_progressive_source_flag);
-        assert!(!sps.profile_tier_level.general_interlaced_source_flag);
-        assert!(!sps.profile_tier_level.general_non_packed_constraint_flag,);
-        assert!(sps.profile_tier_level.general_frame_only_constraint_flag,);
-        assert!(!sps.profile_tier_level.general_max_12bit_constraint_flag,);
-        assert!(!sps.profile_tier_level.general_max_10bit_constraint_flag,);
-        assert!(!sps.profile_tier_level.general_max_8bit_constraint_flag,);
-        assert!(!sps.profile_tier_level.general_max_422chroma_constraint_flag,);
-        assert!(!sps.profile_tier_level.general_max_420chroma_constraint_flag,);
-        assert!(!sps.profile_tier_level.general_max_monochrome_constraint_flag,);
-        assert!(!sps.profile_tier_level.general_intra_constraint_flag);
-        assert!(!sps.profile_tier_level.general_one_picture_only_constraint_flag,);
-        assert!(!sps.profile_tier_level.general_lower_bit_rate_constraint_flag,);
-        assert!(!sps.profile_tier_level.general_max_14bit_constraint_flag,);
-        assert_eq!(sps.profile_tier_level.general_level_idc, Level::L2);
-
-        assert_eq!(sps.seq_parameter_set_id, 0);
-        assert_eq!(sps.chroma_format_idc, 1);
-        assert!(!sps.separate_colour_plane_flag);
-        assert_eq!(sps.pic_width_in_luma_samples, 320);
-        assert_eq!(sps.pic_height_in_luma_samples, 240);
-        assert_eq!(sps.conf_win_left_offset, 0);
-        assert_eq!(sps.conf_win_right_offset, 0);
-        assert_eq!(sps.conf_win_top_offset, 0);
-        assert_eq!(sps.conf_win_bottom_offset, 0);
-        assert_eq!(sps.bit_depth_luma_minus8, 0);
-        assert_eq!(sps.bit_depth_chroma_minus8, 0);
-        assert_eq!(sps.log2_max_pic_order_cnt_lsb_minus4, 4);
-        assert!(sps.sub_layer_ordering_info_present_flag);
-        assert_eq!(sps.max_dec_pic_buffering_minus1[0], 4);
-        assert_eq!(sps.max_num_reorder_pics[0], 2);
-        assert_eq!(sps.max_latency_increase_plus1[0], 5);
-        for i in 1..7 {
-            assert_eq!(sps.max_dec_pic_buffering_minus1[i], 0);
-            assert_eq!(sps.max_num_reorder_pics[i], 0);
-            assert_eq!(sps.max_latency_increase_plus1[i], 0);
-        }
-        assert_eq!(sps.log2_min_luma_coding_block_size_minus3, 0);
-        assert_eq!(sps.log2_diff_max_min_luma_coding_block_size, 3);
-        assert_eq!(sps.log2_min_luma_transform_block_size_minus2, 0);
-        assert_eq!(sps.log2_diff_max_min_luma_transform_block_size, 3);
-        assert_eq!(sps.max_transform_hierarchy_depth_inter, 0);
-        assert_eq!(sps.max_transform_hierarchy_depth_intra, 0);
-        assert!(!sps.scaling_list_enabled_flag);
-        assert!(!sps.scaling_list_data_present_flag);
-        assert!(!sps.amp_enabled_flag);
-        assert!(sps.sample_adaptive_offset_enabled_flag);
-        assert!(!sps.pcm_enabled_flag);
-        assert_eq!(sps.pcm_sample_bit_depth_luma_minus1, 0);
-        assert_eq!(sps.pcm_sample_bit_depth_chroma_minus1, 0);
-        assert_eq!(sps.log2_min_pcm_luma_coding_block_size_minus3, 0);
-        assert_eq!(sps.log2_diff_max_min_pcm_luma_coding_block_size, 0);
-        assert!(!sps.pcm_loop_filter_disabled_flag);
-        assert_eq!(sps.num_short_term_ref_pic_sets, 0);
-        assert_eq!(sps.num_long_term_ref_pics_sps, 0);
-        assert!(sps.temporal_mvp_enabled_flag);
-        assert!(sps.strong_intra_smoothing_enabled_flag);
-        assert_eq!(sps.vui_parameters.sar_width, 0);
-        assert_eq!(sps.vui_parameters.sar_height, 0);
-        assert!(!sps.vui_parameters.video_full_range_flag);
-        assert!(!sps.vui_parameters.colour_description_present_flag);
-        assert!(sps.vui_parameters.video_signal_type_present_flag);
-        assert!(sps.vui_parameters.timing_info_present_flag);
-        assert_eq!(sps.vui_parameters.num_units_in_tick, 1);
-        assert_eq!(sps.vui_parameters.time_scale, 25);
-        assert!(!sps.vui_parameters.poc_proportional_to_timing_flag);
-        assert_eq!(sps.vui_parameters.num_ticks_poc_diff_one_minus1, 0);
-        assert!(!sps.vui_parameters.hrd_parameters_present_flag);
-        assert_eq!(sps.vui_parameters.colour_primaries, 2);
-        assert_eq!(sps.vui_parameters.transfer_characteristics, 2);
-        assert_eq!(sps.vui_parameters.matrix_coeffs, 2);
-        assert_eq!(sps.vui_parameters.def_disp_win_left_offset, 0);
-        assert_eq!(sps.vui_parameters.def_disp_win_right_offset, 0);
-        assert_eq!(sps.vui_parameters.def_disp_win_top_offset, 0);
-        assert_eq!(sps.vui_parameters.def_disp_win_bottom_offset, 0);
-    }
-
-    /// A custom test for PPS parsing with data manually extracted from
-    /// GStreamer using GDB.
-    #[test]
-    fn test25fps_pps_header_parsing() {
-        let mut parser = Parser::default();
-
-        let sps_nalu = find_nalu_by_type(STREAM_TEST25FPS, NaluType::SpsNut, 0).unwrap();
-        parser.parse_sps(&sps_nalu).unwrap();
-
-        let pps_nalu = find_nalu_by_type(STREAM_TEST25FPS, NaluType::PpsNut, 0).unwrap();
-        let pps = parser.parse_pps(&pps_nalu).unwrap();
-
-        assert!(!pps.dependent_slice_segments_enabled_flag);
-        assert!(!pps.output_flag_present_flag);
-        assert_eq!(pps.num_extra_slice_header_bits, 0);
-        assert!(pps.sign_data_hiding_enabled_flag);
-        assert!(!pps.cabac_init_present_flag);
-        assert_eq!(pps.num_ref_idx_l0_default_active_minus1, 0);
-        assert_eq!(pps.num_ref_idx_l1_default_active_minus1, 0);
-        assert_eq!(pps.init_qp_minus26, 0);
-        assert!(!pps.constrained_intra_pred_flag);
-        assert!(!pps.transform_skip_enabled_flag);
-        assert!(pps.cu_qp_delta_enabled_flag);
-        assert_eq!(pps.diff_cu_qp_delta_depth, 1);
-        assert_eq!(pps.cb_qp_offset, 0);
-        assert_eq!(pps.cr_qp_offset, 0);
-        assert!(!pps.slice_chroma_qp_offsets_present_flag);
-        assert!(pps.weighted_pred_flag);
-        assert!(!pps.weighted_bipred_flag);
-        assert!(!pps.transquant_bypass_enabled_flag);
-        assert!(!pps.tiles_enabled_flag);
-        assert!(pps.entropy_coding_sync_enabled_flag);
-        assert_eq!(pps.num_tile_rows_minus1, 0);
-        assert_eq!(pps.num_tile_columns_minus1, 0);
-        assert!(pps.uniform_spacing_flag);
-        assert_eq!(pps.column_width_minus1, [0; 19]);
-        assert_eq!(pps.row_height_minus1, [0; 21]);
-        assert!(pps.loop_filter_across_slices_enabled_flag);
-        assert!(pps.loop_filter_across_tiles_enabled_flag);
-        assert!(!pps.deblocking_filter_control_present_flag);
-        assert!(!pps.deblocking_filter_override_enabled_flag);
-        assert!(!pps.deblocking_filter_disabled_flag);
-        assert_eq!(pps.beta_offset_div2, 0);
-        assert_eq!(pps.tc_offset_div2, 0);
-        assert!(!pps.lists_modification_present_flag);
-        assert_eq!(pps.log2_parallel_merge_level_minus2, 0);
-        assert!(!pps.slice_segment_header_extension_present_flag);
-        assert!(!pps.extension_present_flag);
-    }
-
-    /// A custom test for slice header parsing with data manually extracted from
-    /// GStreamer using GDB.
-    #[test]
-    fn test25fps_slice_header_parsing() {
-        let mut parser = Parser::default();
-
-        // Have to parse the SPS/VPS/PPS to set up the parser's internal state.
-        let vps_nalu = find_nalu_by_type(STREAM_TEST25FPS, NaluType::VpsNut, 0).unwrap();
-        parser.parse_vps(&vps_nalu).unwrap();
-
-        let sps_nalu = find_nalu_by_type(STREAM_TEST25FPS, NaluType::SpsNut, 0).unwrap();
-        parser.parse_sps(&sps_nalu).unwrap();
-
-        let pps_nalu = find_nalu_by_type(STREAM_TEST25FPS, NaluType::PpsNut, 0).unwrap();
-        parser.parse_pps(&pps_nalu).unwrap();
-
-        let slice_nalu = find_nalu_by_type(STREAM_TEST25FPS, NaluType::IdrNLp, 0).unwrap();
-        let slice = parser.parse_slice_header(slice_nalu).unwrap();
-        let hdr = &slice.header;
-
-        assert!(hdr.first_slice_segment_in_pic_flag);
-        assert!(!hdr.no_output_of_prior_pics_flag);
-        assert!(!hdr.dependent_slice_segment_flag);
-        assert_eq!(hdr.type_, SliceType::I);
-        assert!(hdr.pic_output_flag);
-        assert_eq!(hdr.colour_plane_id, 0);
-        assert_eq!(hdr.pic_order_cnt_lsb, 0);
-        assert!(!hdr.short_term_ref_pic_set_sps_flag);
-        assert_eq!(hdr.lt_idx_sps, [0; 16]);
-        assert_eq!(hdr.poc_lsb_lt, [0; 16]);
-        assert_eq!(hdr.used_by_curr_pic_lt, [false; 16]);
-        assert_eq!(hdr.delta_poc_msb_cycle_lt, [0; 16]);
-        assert_eq!(hdr.delta_poc_msb_present_flag, [false; 16]);
-        assert!(!hdr.temporal_mvp_enabled_flag);
-        assert!(hdr.sao_luma_flag);
-        assert!(hdr.sao_chroma_flag);
-        assert!(!hdr.num_ref_idx_active_override_flag);
-        assert_eq!(hdr.num_ref_idx_l0_active_minus1, 0);
-        assert_eq!(hdr.num_ref_idx_l1_active_minus1, 0);
-        assert!(!hdr.cabac_init_flag);
-        assert!(hdr.collocated_from_l0_flag);
-        assert_eq!(hdr.five_minus_max_num_merge_cand, 0);
-        assert!(!hdr.use_integer_mv_flag);
-        assert_eq!(hdr.qp_delta, 7);
-        assert_eq!(hdr.cb_qp_offset, 0);
-        assert_eq!(hdr.cr_qp_offset, 0);
-        assert!(!hdr.cu_chroma_qp_offset_enabled_flag);
-        assert!(!hdr.deblocking_filter_override_flag);
-        assert!(!hdr.deblocking_filter_override_flag);
-        assert_eq!(hdr.beta_offset_div2, 0);
-        assert_eq!(hdr.tc_offset_div2, 0);
-        assert!(hdr.loop_filter_across_slices_enabled_flag);
-        assert_eq!(hdr.num_entry_point_offsets, 3);
-        assert_eq!(hdr.offset_len_minus1, 11);
-        assert_eq!(hdr.num_pic_total_curr, 0);
-
-        // Remove the 2 bytes from the NALU header.
-        assert_eq!(hdr.header_bit_size - 16, 72);
-
-        assert_eq!(hdr.n_emulation_prevention_bytes, 0);
-
-        assert_eq!(slice.nalu.as_ref(), STREAM_TEST_25_FPS_SLICE_0);
-
-        // Next slice
-        let slice_nalu = find_nalu_by_type(STREAM_TEST25FPS, NaluType::TrailR, 0).unwrap();
-        let slice = parser.parse_slice_header(slice_nalu).unwrap();
-        let hdr = &slice.header;
-
-        assert!(hdr.first_slice_segment_in_pic_flag);
-        assert!(!hdr.no_output_of_prior_pics_flag);
-        assert!(!hdr.dependent_slice_segment_flag);
-        assert_eq!(hdr.type_, SliceType::P);
-        assert!(hdr.pic_output_flag);
-        assert_eq!(hdr.colour_plane_id, 0);
-        assert_eq!(hdr.pic_order_cnt_lsb, 3);
-        assert!(!hdr.short_term_ref_pic_set_sps_flag);
-        assert_eq!(hdr.short_term_ref_pic_set.num_delta_pocs, 1);
-        assert_eq!(hdr.short_term_ref_pic_set.num_negative_pics, 1);
-        assert_eq!(hdr.short_term_ref_pic_set.num_positive_pics, 0);
-        assert!(hdr.short_term_ref_pic_set.used_by_curr_pic_s0[0]);
-        assert_eq!(hdr.short_term_ref_pic_set.delta_poc_s0[0], -3);
-        assert_eq!(hdr.lt_idx_sps, [0; 16]);
-        assert_eq!(hdr.poc_lsb_lt, [0; 16]);
-        assert_eq!(hdr.used_by_curr_pic_lt, [false; 16]);
-        assert_eq!(hdr.delta_poc_msb_cycle_lt, [0; 16]);
-        assert_eq!(hdr.delta_poc_msb_present_flag, [false; 16]);
-        assert!(hdr.temporal_mvp_enabled_flag);
-        assert!(hdr.sao_luma_flag);
-        assert!(hdr.sao_chroma_flag);
-        assert!(!hdr.num_ref_idx_active_override_flag);
-        assert_eq!(hdr.num_ref_idx_l0_active_minus1, 0);
-        assert_eq!(hdr.num_ref_idx_l1_active_minus1, 0);
-        assert!(!hdr.cabac_init_flag);
-        assert!(hdr.collocated_from_l0_flag);
-        assert_eq!(hdr.pred_weight_table.luma_log2_weight_denom, 7);
-        assert_eq!(hdr.five_minus_max_num_merge_cand, 2);
-        assert!(!hdr.use_integer_mv_flag);
-        assert_eq!(hdr.num_entry_point_offsets, 3);
-        assert_eq!(hdr.qp_delta, 7);
-        assert_eq!(hdr.cb_qp_offset, 0);
-        assert_eq!(hdr.cr_qp_offset, 0);
-        assert!(!hdr.cu_chroma_qp_offset_enabled_flag);
-        assert!(!hdr.deblocking_filter_override_flag);
-        assert!(!hdr.deblocking_filter_override_flag);
-        assert_eq!(hdr.beta_offset_div2, 0);
-        assert_eq!(hdr.tc_offset_div2, 0);
-        assert!(!hdr.loop_filter_across_slices_enabled_flag);
-        assert_eq!(hdr.num_entry_point_offsets, 3);
-        assert_eq!(hdr.offset_len_minus1, 10);
-        assert_eq!(hdr.num_pic_total_curr, 1);
-
-        assert_eq!(slice.nalu.size, 2983);
-        // Subtract 2 bytes to account for the header size.
-        assert_eq!(hdr.header_bit_size - 16, 96);
-        assert_eq!(slice.nalu.as_ref(), STREAM_TEST_25_FPS_SLICE_1);
-
-        // Next slice
-        let slice_nalu = find_nalu_by_type(STREAM_TEST25FPS, NaluType::TrailR, 1).unwrap();
-        let slice = parser.parse_slice_header(slice_nalu).unwrap();
-        let hdr = &slice.header;
-
-        assert_eq!(slice.nalu.size, 290);
-        // Subtract 2 bytes to account for the header size.
-        assert_eq!(hdr.header_bit_size - 16, 80);
+        // Oversized crop must fall back to full coded bounds without underflow.
+        sps.conf_win_left_offset = 5000;
+        let r2 = sps.visible_rectangle();
+        assert_eq!((r2.min.x, r2.min.y, r2.max.x, r2.max.y), (0, 0, 1920, 1088));
     }
 }

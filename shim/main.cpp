@@ -1,12 +1,14 @@
 // Plugin entry points, the public API for other plugins, and Hyprland's events.
 
 #include "shim.hpp"
+#include "paint_nv12.hpp"
 
 #include <array>
 #include <cstdlib>
 #include <stdexcept>
 #include <utility>
 
+#include "config/ConfigValue.hpp"
 #include "desktop/state/LayerState.hpp"
 #include "desktop/state/WindowState.hpp"
 #include "event/EventBus.hpp"
@@ -29,6 +31,12 @@ namespace nsc {
         CHyprSignalListener g_onScreenshareState;
         CHyprSignalListener g_onMonitorRemoved;
 
+        // Kept in main.cpp (which already instantiates std::format for PluginAPI) so
+        // config.cpp doesn't pay for CConfigValue's RASSERT/std::format template bloat.
+        std::optional<CConfigValue<Config::INTEGER>> g_cfgBlurEnabled;
+        std::optional<CConfigValue<Config::INTEGER>> g_cfgBlurSize;
+        std::optional<CConfigValue<Config::INTEGER>> g_cfgBlurPasses;
+
         // Everything PLUGIN_EXIT undoes. Also run when PLUGIN_INIT throws: Hyprland then
         // unloads the plugin with eject=true and does NOT call PLUGIN_EXIT, so anything
         // registered before the throw (signal listeners, timers, rule effects) would be left
@@ -49,7 +57,11 @@ namespace nsc {
             // API clients (gloview) drop our pointers and may take over renderMonitor.
             nsc_api_notify_gone();
             releasePaint();
+            nv12::releaseAll();
             nsc_shutdown(); // stops and joins decode threads, clears extra rects
+            g_cfgBlurEnabled.reset();
+            g_cfgBlurSize.reset();
+            g_cfgBlurPasses.reset();
             unregisterConfig();
             g_handle = nullptr;
             if (g_trace)
@@ -76,6 +88,16 @@ namespace nsc {
                 throw std::runtime_error("noshare-cover: core init failed");
 
             registerConfig();
+            g_cfgBlurEnabled.emplace("decoration:blur:enabled");
+            g_cfgBlurSize.emplace("decoration:blur:size");
+            g_cfgBlurPasses.emplace("decoration:blur:passes");
+            if (nv12::supported()) {
+                const auto mods = nv12::queryDmaBufModifiers();
+                nsc_set_nv12_modifiers(mods.data(), mods.size());
+                const auto uuids = nv12::queryGlUuids();
+                if (uuids.valid)
+                    nsc_set_gl_uuids(uuids.driver.data(), uuids.devices.empty() ? nullptr : uuids.devices[0].data(), uuids.devices.size());
+            }
 
             g_onWindowClose = Event::bus()->m_events.window.close.listen([](PHLWINDOW w) { onWindowClose(w); });
             g_onLayerClose  = Event::bus()->m_events.layer.closed.listen([](PHLLS l) { onLayerClose(l); });
@@ -93,10 +115,14 @@ namespace nsc {
                     onMonitorRemoved(mon);
             });
             // windows already open when the plugin loads (hyprpm reload, config reload)
-            for (const auto& w : Desktop::windowState()->windows())
-                onWindow(w);
-            for (const auto& l : Desktop::layerState()->layers())
-                onLayer(l);
+            if (const auto& ws = Desktop::windowState()) {
+                for (const auto& w : ws->windows())
+                    onWindow(w);
+            }
+            if (const auto& ls = Desktop::layerState()) {
+                for (const auto& l : ls->layers())
+                    onLayer(l);
+            }
 
             g_onReload = Event::bus()->m_events.config.reloaded.listen([] {
                 forgetCaptureClients();
@@ -126,10 +152,26 @@ namespace nsc {
         return v && *v ? std::fopen(v, "a") : nullptr;
     }();
 
+    bool blurEnabled() {
+        return g_cfgBlurEnabled && g_cfgBlurEnabled->good() && **g_cfgBlurEnabled != 0;
+    }
+
+    int blurSize() {
+        if (!g_cfgBlurSize || !g_cfgBlurSize->good())
+            return 0;
+        if (g_cfgBlurPasses && g_cfgBlurPasses->good() && **g_cfgBlurPasses <= 0)
+            return 0;
+        return static_cast<int>(**g_cfgBlurSize);
+    }
+
     void drainNotifications() {
-        std::array<char, 512> buf{};
-        while (nsc_take_notification(buf.data(), buf.size()) > 0)
-            notify(buf.data());
+        std::array<char, 1024> buf{};
+        while (const size_t n = nsc_take_notification(buf.data(), buf.size())) {
+            std::string msg(buf.data(), n);
+            if (n >= buf.size() - 4)
+                msg += "...";
+            notify(msg);
+        }
     }
 
 } // namespace nsc

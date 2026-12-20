@@ -10,13 +10,19 @@ use std::path::{Path, PathBuf};
 /// Where to decode video.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Backend {
-    /// GPU if present and it supports the codec, otherwise CPU.
+    /// GPU if present and it supports the codec, otherwise CPU (never CUDA/NVDEC).
     #[default]
     Auto,
-    /// GPU only. On failure it is an error, no silent fallback to CPU.
+    /// GPU only (Vulkan / non-NVIDIA VA-API). No silent fallback to CPU or CUDA.
     Gpu,
     /// CPU only.
     Cpu,
+    /// Vulkan Video only.
+    Vulkan,
+    /// VA-API only (explicit opt-in; allows NVIDIA VA-API).
+    Vaapi,
+    /// NVDEC / CUDA only (explicit opt-in; allocates a CUDA context in VRAM).
+    Nvdec,
 }
 
 impl Backend {
@@ -27,9 +33,20 @@ impl Backend {
             "" | "auto" => Some(Self::Auto),
             "gpu" | "hw" | "hardware" => Some(Self::Gpu),
             "cpu" | "sw" | "software" => Some(Self::Cpu),
+            "vulkan" | "vk" => Some(Self::Vulkan),
+            "vaapi" | "va" => Some(Self::Vaapi),
+            "nvdec" | "cuda" => Some(Self::Nvdec),
             _ => None,
         }
     }
+}
+
+/// OpenGL context driver and device UUIDs queried from `GL_EXT_memory_object`,
+/// used to match Vulkan Video `OPAQUE_FD` exports against the compositor's GL device.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GlUuids {
+    pub driver: [u8; 16],
+    pub devices: Vec<[u8; 16]>,
 }
 
 /// Global plugin settings (already parsed and validated).
@@ -39,6 +56,8 @@ pub struct Settings {
     pub path_cover: PathBuf,
     pub looped: bool,
     pub speed: f64,
+    /// Output frame-rate cap in frames per second (`0` = native/unlimited, clamped `0..=240`).
+    pub max_fps: u16,
     pub backend: Backend,
     /// Specific render node (`/dev/dri/renderD129`). `None` picks one automatically.
     pub gpu_device: Option<PathBuf>,
@@ -46,6 +65,13 @@ pub struct Settings {
     /// A video decoded on that GPU is shown straight from video memory, unless its stream
     /// names the BT.2020 matrix.
     pub compositor: Option<PathBuf>,
+    /// Compositor supports direct GLES3 NV12 (`GL_R8` + `GL_RG8`) upload for CPU video frames.
+    pub cpu_nv12: bool,
+    /// DRM format modifiers supported by the compositor for both `DRM_FORMAT_R8` and
+    /// `DRM_FORMAT_GR88` (non-external-only), used for 2-plane GPU NV12 DMA-BUF export.
+    pub nv12_mods: Vec<u64>,
+    /// OpenGL driver/device UUIDs for `GL_EXT_memory_object_fd` (`OPAQUE_FD`) NV12 interop.
+    pub gl_uuids: Option<GlUuids>,
 }
 
 impl Default for Settings {
@@ -54,9 +80,13 @@ impl Default for Settings {
             path_cover: default_media_path(),
             looped: true,
             speed: 1.0,
+            max_fps: 0,
             backend: Backend::Auto,
             gpu_device: None,
             compositor: None,
+            cpu_nv12: false,
+            nv12_mods: Vec::new(),
+            gl_uuids: None,
         }
     }
 }
@@ -69,10 +99,13 @@ pub struct RawSettings<'a> {
     /// The config names an effect instead of a file: there is no default cover at all.
     pub no_file: bool,
     pub speed: f64,
+    pub max_fps: u16,
     pub backend: &'a str,
     pub gpu_device: &'a str,
     /// Device number of the compositor's DRM node, 0 if unknown.
     pub render_dev: u64,
+    /// Compositor supports direct GLES3 NV12 upload for CPU video frames.
+    pub cpu_nv12: bool,
 }
 
 /// Config error: shown to the user, defaults are used instead.
@@ -87,7 +120,7 @@ impl std::fmt::Display for ConfigError {
             Self::UnknownBackend(b) => {
                 write!(
                     f,
-                    "noshare-cover: unknown backend \"{b}\", expected auto, gpu or cpu"
+                    "noshare-cover: unknown backend \"{b}\", expected auto, gpu, cpu, vulkan, vaapi or nvdec"
                 )
             }
         }
@@ -121,9 +154,13 @@ impl Settings {
             path_cover,
             looped: raw.looped,
             speed: sanitize_speed(raw.speed),
+            max_fps: sanitize_max_fps(i64::from(raw.max_fps)),
             backend,
             gpu_device,
             compositor: crate::gpu::device_of_dev(raw.render_dev),
+            cpu_nv12: raw.cpu_nv12,
+            nv12_mods: Vec::new(),
+            gl_uuids: None,
         };
         (settings, err)
     }
@@ -134,6 +171,7 @@ impl Settings {
             path: self.path_cover.clone(),
             speed: self.speed,
             looped: self.looped,
+            max_fps: self.max_fps,
         }
     }
 }
@@ -145,6 +183,8 @@ pub struct PlayParams {
     pub path: PathBuf,
     pub speed: f64,
     pub looped: bool,
+    /// Output frame-rate cap (`0` = native/unlimited, clamped `0..=240`).
+    pub max_fps: u16,
 }
 
 impl PlayParams {
@@ -166,6 +206,29 @@ impl PlayParams {
         }
         self
     }
+
+    /// Apply all rule overrides including optional `fps`. Returns a warning message if
+    /// `fps` was non-empty and invalid (keeping the inherited `max_fps` in that case).
+    pub fn with_rule_full(
+        mut self,
+        path: Option<&str>,
+        speed: Option<&str>,
+        looped: Option<&str>,
+        fps: Option<&str>,
+    ) -> (Self, Option<String>) {
+        self = self.with_rule(path, speed, looped);
+        let mut warn = None;
+        if let Some(f) = fps.map(str::trim).filter(|f| !f.is_empty()) {
+            if let Some(parsed) = parse_max_fps(f) {
+                self.max_fps = parsed;
+            } else {
+                warn = Some(format!(
+                    "noshare-cover: invalid rule fps \"{f}\", expected integer 0..={MAX_FPS_LIMIT}"
+                ));
+            }
+        }
+        (self, warn)
+    }
 }
 
 // speed is compared bitwise: 1.0 and 1.0000001 are different keys, which is fine;
@@ -175,6 +238,7 @@ impl PartialEq for PlayParams {
         self.path == other.path
             && self.speed.to_bits() == other.speed.to_bits()
             && self.looped == other.looped
+            && self.max_fps == other.max_fps
     }
 }
 impl Eq for PlayParams {}
@@ -183,7 +247,32 @@ impl Hash for PlayParams {
         self.path.hash(state);
         self.speed.to_bits().hash(state);
         self.looped.hash(state);
+        self.max_fps.hash(state);
     }
+}
+
+/// Upper bound on `fps` / `no_screen_share_cover_fps` cap (`0` = native/unlimited).
+pub const MAX_FPS_LIMIT: u16 = 240;
+
+/// Clamps an FPS cap to `0..=240` (`<= 0` means native/unlimited).
+pub fn sanitize_max_fps(fps: i64) -> u16 {
+    if fps <= 0 {
+        0
+    } else {
+        fps.min(i64::from(MAX_FPS_LIMIT)) as u16
+    }
+}
+
+/// Parses a rule `fps` override (`"0"`, `"off"`, `"unlimited"`, `"native"`, or an integer).
+pub fn parse_max_fps(raw: &str) -> Option<u16> {
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("off")
+        || trimmed.eq_ignore_ascii_case("unlimited")
+        || trimmed.eq_ignore_ascii_case("native")
+    {
+        return Some(0);
+    }
+    trimmed.parse::<i64>().ok().map(sanitize_max_fps)
 }
 
 /// Speed ≤ 0, NaN and infinity become 1.0; the rest is kept within what the time
@@ -282,8 +371,15 @@ mod tests {
     fn backend_parse() {
         assert_eq!(Backend::parse(""), Some(Backend::Auto));
         assert_eq!(Backend::parse(" GPU "), Some(Backend::Gpu));
+        assert_eq!(Backend::parse("hw"), Some(Backend::Gpu));
         assert_eq!(Backend::parse("cpu"), Some(Backend::Cpu));
-        assert_eq!(Backend::parse("cuda"), None);
+        assert_eq!(Backend::parse("vulkan"), Some(Backend::Vulkan));
+        assert_eq!(Backend::parse("vk"), Some(Backend::Vulkan));
+        assert_eq!(Backend::parse("vaapi"), Some(Backend::Vaapi));
+        assert_eq!(Backend::parse("va"), Some(Backend::Vaapi));
+        assert_eq!(Backend::parse("nvdec"), Some(Backend::Nvdec));
+        assert_eq!(Backend::parse("cuda"), Some(Backend::Nvdec));
+        assert_eq!(Backend::parse("dxva"), None);
     }
 
     #[test]
@@ -293,13 +389,17 @@ mod tests {
             looped: true,
             no_file: false,
             speed: 1.0,
-            backend: "vulkan",
+            max_fps: 300,
+            backend: "dxva",
             gpu_device: "",
             render_dev: 0,
+            cpu_nv12: true,
         };
         let (s, err) = Settings::from_raw(&raw);
         assert_eq!(s.backend, Backend::Auto);
-        assert_eq!(err, Some(ConfigError::UnknownBackend("vulkan".into())));
+        assert!(s.cpu_nv12);
+        assert_eq!(s.max_fps, MAX_FPS_LIMIT);
+        assert_eq!(err, Some(ConfigError::UnknownBackend("dxva".into())));
     }
 
     #[test]
@@ -326,13 +426,26 @@ mod tests {
             path: "/a.gif".into(),
             speed: 1.0,
             looped: true,
+            max_fps: 30,
         };
         let p = base.clone().with_rule(Some(""), Some("2"), Some("off"));
         assert_eq!(p.path, PathBuf::from("/a.gif"));
         assert_eq!(p.speed, 2.0);
         assert!(!p.looped);
-        let bad = base.with_rule(None, Some("-1"), None);
+        assert_eq!(p.max_fps, 30);
+        let bad = base.clone().with_rule(None, Some("-1"), None);
         assert_eq!(bad.speed, 1.0);
+
+        // Rule fps override: 0 = unlimited, >240 clamps, invalid warns and keeps inherited
+        let (p_unlim, w0) = base.clone().with_rule_full(None, None, None, Some("0"));
+        assert_eq!(p_unlim.max_fps, 0);
+        assert!(w0.is_none());
+        let (p_clamp, w1) = base.clone().with_rule_full(None, None, None, Some("500"));
+        assert_eq!(p_clamp.max_fps, MAX_FPS_LIMIT);
+        assert!(w1.is_none());
+        let (p_bad, w2) = base.with_rule_full(None, None, None, Some("fast"));
+        assert_eq!(p_bad.max_fps, 30);
+        assert!(w2.is_some());
     }
 
     #[test]

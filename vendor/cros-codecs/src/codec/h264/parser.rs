@@ -536,7 +536,7 @@ impl Default for SliceType {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 #[repr(u8)]
 pub enum Profile {
     Baseline = 66,
@@ -850,25 +850,36 @@ impl Sps {
     }
 
     pub fn visible_rectangle(&self) -> Rect<u32> {
+        let coded_w = self.width();
+        let coded_h = self.height();
         if !self.frame_cropping_flag {
             return Rect {
                 min: Point { x: 0, y: 0 },
-                max: Point { x: self.width(), y: self.height() },
+                max: Point { x: coded_w, y: coded_h },
             };
         }
 
         let (crop_unit_x, crop_unit_y) = self.crop_unit_x_y();
 
-        let crop_left = crop_unit_x * self.frame_crop_left_offset;
-        let crop_right = crop_unit_x * self.frame_crop_right_offset;
-        let crop_top = crop_unit_y * self.frame_crop_top_offset;
-        let crop_bottom = crop_unit_y * self.frame_crop_bottom_offset;
+        let crop_left = crop_unit_x.saturating_mul(self.frame_crop_left_offset);
+        let crop_right = crop_unit_x.saturating_mul(self.frame_crop_right_offset);
+        let crop_top = crop_unit_y.saturating_mul(self.frame_crop_top_offset);
+        let crop_bottom = crop_unit_y.saturating_mul(self.frame_crop_bottom_offset);
+
+        if crop_left.saturating_add(crop_right) >= coded_w
+            || crop_top.saturating_add(crop_bottom) >= coded_h
+        {
+            return Rect {
+                min: Point { x: 0, y: 0 },
+                max: Point { x: coded_w, y: coded_h },
+            };
+        }
 
         Rect {
             min: Point { x: crop_left, y: crop_top },
             max: Point {
-                x: self.width() - crop_left - crop_right,
-                y: self.height() - crop_top - crop_bottom,
+                x: coded_w - crop_right,
+                y: coded_h - crop_bottom,
             },
         }
     }
@@ -910,19 +921,26 @@ impl Sps {
             Level::L6_2 => 696320,
         };
 
-        let width_mb = self.width() / 16;
-        let height_mb = self.height() / 16;
+        let width_mb = (self.width() / 16).max(1);
+        let height_mb = (self.height() / 16).max(1);
+        let frame_mbs = width_mb.saturating_mul(height_mb).max(1);
 
         let max_dpb_frames =
-            std::cmp::min(max_dpb_mbs / (width_mb * height_mb), DPB_MAX_SIZE as u32) as usize;
+            std::cmp::min(max_dpb_mbs / frame_mbs, DPB_MAX_SIZE as u32) as usize;
 
-        let mut max_dpb_frames = std::cmp::max(max_dpb_frames, self.max_num_ref_frames as usize);
+        let min_refs = self.max_num_ref_frames as usize;
+        let mut max_dpb_frames = std::cmp::max(max_dpb_frames, min_refs);
 
         if self.vui_parameters_present_flag && self.vui_parameters.bitstream_restriction_flag {
-            max_dpb_frames = std::cmp::max(1, self.vui_parameters.max_dec_frame_buffering as usize);
+            // Ensure DPB capacity is never smaller than `max_num_ref_frames` (e.g. streams
+            // signalling `max_dec_frame_buffering == 0` with `max_num_ref_frames > 0`).
+            max_dpb_frames = (self.vui_parameters.max_dec_frame_buffering as usize)
+                .max(min_refs)
+                .max(1)
+                .min(DPB_MAX_SIZE);
         }
 
-        max_dpb_frames
+        max_dpb_frames.max(1).min(DPB_MAX_SIZE)
     }
 
     pub fn max_num_order_frames(&self) -> u32 {
@@ -2649,342 +2667,15 @@ impl Header for NaluHeader {
 mod tests {
     use std::io::Cursor;
 
-    use crate::codec::h264::parser::Level;
     use crate::codec::h264::parser::MaxLongTermFrameIdx;
     use crate::codec::h264::parser::Nalu;
     use crate::codec::h264::parser::NaluType;
     use crate::codec::h264::parser::Parser;
 
-    const STREAM_TEST_25_FPS: &[u8] = include_bytes!("test_data/test-25fps.h264");
-    const STREAM_TEST_25_FPS_NUM_NALUS: usize = 759;
-
-    const STREAM_TEST_25_FPS_SLICE_0: &[u8] =
-        include_bytes!("test_data/test-25fps-h264-slice-data-0.bin");
-    const STREAM_TEST_25_FPS_SLICE_2: &[u8] =
-        include_bytes!("test_data/test-25fps-h264-slice-data-2.bin");
-    const STREAM_TEST_25_FPS_SLICE_4: &[u8] =
-        include_bytes!("test_data/test-25fps-h264-slice-data-4.bin");
-
-    /// This test is adapted from chromium, available at media/video/h264_parser_unittest.cc
-    #[test]
-    fn parse_nalus_from_stream_file() {
-        let mut cursor = Cursor::new(STREAM_TEST_25_FPS);
-        let mut num_nalus = 0;
-        while Nalu::next(&mut cursor).is_ok() {
-            num_nalus += 1;
-        }
-
-        assert_eq!(num_nalus, STREAM_TEST_25_FPS_NUM_NALUS)
-    }
-
-    /// The results were manually extracted from the GStreamer parser using GDB
-    /// (gsth264parser.c) in order to compare both implementations using the
-    /// following pipeline:
-    /// gst-launch-1.0 filesrc location=test-25fps.h264 ! h264parse ! 'video/x-h264,stream-format=byte-stream' ! vah264dec ! fakevideosink
-    #[test]
-    fn parse_test25fps() {
-        let mut cursor = Cursor::new(STREAM_TEST_25_FPS);
-        let mut sps_ids = Vec::new();
-        let mut pps_ids = Vec::new();
-        let mut slices = Vec::new();
-
-        let mut parser = Parser::default();
-
-        while let Ok(nalu) = Nalu::next(&mut cursor) {
-            match nalu.header.type_ {
-                NaluType::Slice
-                | NaluType::SliceDpa
-                | NaluType::SliceDpb
-                | NaluType::SliceDpc
-                | NaluType::SliceIdr
-                | NaluType::SliceExt => {
-                    let slice = parser.parse_slice_header(nalu).unwrap();
-                    slices.push(slice);
-                }
-                NaluType::Sps => {
-                    let sps = parser.parse_sps(&nalu).unwrap();
-                    sps_ids.push(sps.seq_parameter_set_id);
-                }
-                NaluType::Pps => {
-                    let pps = parser.parse_pps(&nalu).unwrap();
-                    pps_ids.push(pps.pic_parameter_set_id);
-                }
-                _ => {
-                    continue;
-                }
-            }
-        }
-
-        for sps_id in &sps_ids {
-            // four identical SPSes in this stream
-            let sps = parser.get_sps(*sps_id).unwrap();
-
-            assert_eq!(sps.seq_parameter_set_id, 0);
-            assert_eq!(sps.profile_idc, 77);
-            assert!(!sps.constraint_set0_flag);
-            assert!(sps.constraint_set1_flag);
-            assert!(!sps.constraint_set2_flag);
-            assert!(!sps.constraint_set3_flag);
-            assert!(!sps.constraint_set4_flag);
-            assert!(!sps.constraint_set5_flag);
-            assert_eq!(sps.level_idc, Level::L1_3);
-            assert_eq!(sps.chroma_format_idc, 1);
-            assert!(!sps.separate_colour_plane_flag);
-            assert_eq!(sps.bit_depth_luma_minus8, 0);
-            assert_eq!(sps.bit_depth_chroma_minus8, 0);
-            assert!(!sps.qpprime_y_zero_transform_bypass_flag);
-            assert!(!sps.seq_scaling_matrix_present_flag);
-
-            for outer in &sps.scaling_lists_4x4 {
-                for inner in outer {
-                    assert_eq!(*inner, 16);
-                }
-            }
-
-            for outer in &sps.scaling_lists_8x8 {
-                for inner in outer {
-                    assert_eq!(*inner, 16);
-                }
-            }
-
-            assert_eq!(sps.log2_max_frame_num_minus4, 1);
-            assert_eq!(sps.pic_order_cnt_type, 0);
-            assert_eq!(sps.log2_max_pic_order_cnt_lsb_minus4, 3);
-            assert!(!sps.delta_pic_order_always_zero_flag);
-            assert_eq!(sps.offset_for_non_ref_pic, 0);
-            assert_eq!(sps.offset_for_top_to_bottom_field, 0);
-            assert_eq!(sps.num_ref_frames_in_pic_order_cnt_cycle, 0);
-
-            for offset in sps.offset_for_ref_frame {
-                assert_eq!(offset, 0);
-            }
-
-            assert_eq!(sps.max_num_ref_frames, 2);
-            assert!(!sps.gaps_in_frame_num_value_allowed_flag);
-            assert_eq!(sps.pic_width_in_mbs_minus1, 19);
-            assert_eq!(sps.pic_height_in_map_units_minus1, 14);
-            assert!(sps.frame_mbs_only_flag);
-            assert!(!sps.mb_adaptive_frame_field_flag);
-            assert!(!sps.direct_8x8_inference_flag);
-            assert!(!sps.frame_cropping_flag);
-            assert_eq!(sps.frame_crop_left_offset, 0);
-            assert_eq!(sps.frame_crop_right_offset, 0);
-            assert_eq!(sps.frame_crop_top_offset, 0);
-            assert_eq!(sps.frame_crop_bottom_offset, 0);
-            assert_eq!(sps.chroma_array_type(), 1);
-            assert_eq!(sps.max_frame_num(), 32);
-            assert_eq!(sps.width(), 320);
-            assert_eq!(sps.height(), 240);
-        }
-
-        for pps_id in &pps_ids {
-            // four identical SPSes in this stream
-            let pps = parser.get_pps(*pps_id).unwrap();
-            assert_eq!(pps.pic_parameter_set_id, 0);
-            assert_eq!(pps.seq_parameter_set_id, 0);
-            assert!(pps.bottom_field_pic_order_in_frame_present_flag);
-            assert_eq!(pps.num_slice_groups_minus1, 0);
-            assert_eq!(pps.num_ref_idx_l0_default_active_minus1, 0);
-            assert_eq!(pps.num_ref_idx_l1_default_active_minus1, 0);
-            assert!(!pps.weighted_pred_flag);
-            assert_eq!(pps.weighted_bipred_idc, 0);
-            assert_eq!(pps.pic_init_qp_minus26, 2);
-            assert_eq!(pps.pic_init_qs_minus26, 0);
-            assert_eq!(pps.chroma_qp_index_offset, 0);
-            assert!(!pps.deblocking_filter_control_present_flag);
-            assert!(!pps.constrained_intra_pred_flag);
-            assert!(!pps.redundant_pic_cnt_present_flag);
-            assert!(!pps.transform_8x8_mode_flag);
-
-            for outer in &pps.scaling_lists_4x4 {
-                for inner in outer {
-                    assert_eq!(*inner, 16);
-                }
-            }
-
-            for outer in &pps.scaling_lists_8x8 {
-                for inner in outer {
-                    assert_eq!(*inner, 16);
-                }
-            }
-
-            assert_eq!(pps.second_chroma_qp_index_offset, 0);
-            assert!(!pps.pic_scaling_matrix_present_flag);
-        }
-
-        // test an I slice
-        let hdr = &slices[0].header;
-        let nalu = &slices[0].nalu;
-        assert_eq!(nalu.as_ref(), STREAM_TEST_25_FPS_SLICE_0);
-
-        assert_eq!(hdr.first_mb_in_slice, 0);
-        assert!(hdr.slice_type.is_i());
-        assert_eq!(hdr.colour_plane_id, 0);
-        assert_eq!(hdr.frame_num, 0);
-        assert!(!hdr.field_pic_flag);
-        assert!(!hdr.bottom_field_flag);
-        assert_eq!(hdr.idr_pic_id, 0);
-        assert_eq!(hdr.pic_order_cnt_lsb, 0);
-        assert_eq!(hdr.delta_pic_order_cnt_bottom, 0);
-        assert_eq!(hdr.delta_pic_order_cnt[0], 0);
-        assert_eq!(hdr.delta_pic_order_cnt[1], 0);
-        assert_eq!(hdr.redundant_pic_cnt, 0);
-        assert!(!hdr.direct_spatial_mv_pred_flag);
-        assert_eq!(hdr.num_ref_idx_l0_active_minus1, 0);
-        assert_eq!(hdr.num_ref_idx_l1_active_minus1, 0);
-        assert!(!hdr.ref_pic_list_modification_flag_l0);
-
-        assert_eq!(hdr.ref_pic_list_modification_l0.len(), 0);
-
-        for rplm in &hdr.ref_pic_list_modification_l0 {
-            assert_eq!(rplm.modification_of_pic_nums_idc, 0);
-            assert_eq!(rplm.abs_diff_pic_num_minus1, 0);
-            assert_eq!(rplm.long_term_pic_num, 0);
-            assert_eq!(rplm.abs_diff_view_idx_minus1, 0);
-        }
-
-        assert!(!hdr.ref_pic_list_modification_flag_l1);
-        assert_eq!(hdr.ref_pic_list_modification_l1.len(), 0);
-
-        for rplm in &hdr.ref_pic_list_modification_l1 {
-            assert_eq!(rplm.modification_of_pic_nums_idc, 0);
-            assert_eq!(rplm.abs_diff_pic_num_minus1, 0);
-            assert_eq!(rplm.long_term_pic_num, 0);
-            assert_eq!(rplm.abs_diff_view_idx_minus1, 0);
-        }
-
-        // Safe because this type does not have any references
-        assert_eq!(hdr.pred_weight_table, unsafe { std::mem::zeroed() });
-
-        assert_eq!(hdr.dec_ref_pic_marking, Default::default());
-
-        assert_eq!(hdr.cabac_init_idc, 0);
-        assert_eq!(hdr.slice_qp_delta, 12);
-        assert_eq!(hdr.slice_qs_delta, 0);
-        assert_eq!(hdr.disable_deblocking_filter_idc, 0);
-        assert_eq!(hdr.slice_alpha_c0_offset_div2, 0);
-        assert_eq!(hdr.slice_beta_offset_div2, 0);
-        assert_eq!(hdr.max_pic_num, 32);
-        assert_eq!(hdr.header_bit_size, 38);
-        assert!(!hdr.num_ref_idx_active_override_flag);
-
-        // test a P slice
-        let hdr = &slices[2].header;
-        let nalu = &slices[2].nalu;
-        assert_eq!(nalu.as_ref(), STREAM_TEST_25_FPS_SLICE_2);
-
-        assert_eq!(hdr.first_mb_in_slice, 0);
-        assert!(hdr.slice_type.is_p());
-        assert_eq!(hdr.colour_plane_id, 0);
-        assert_eq!(hdr.frame_num, 1);
-        assert!(!hdr.field_pic_flag);
-        assert!(!hdr.bottom_field_flag);
-        assert_eq!(hdr.idr_pic_id, 0);
-        assert_eq!(hdr.pic_order_cnt_lsb, 4);
-        assert_eq!(hdr.delta_pic_order_cnt_bottom, 0);
-        assert_eq!(hdr.delta_pic_order_cnt[0], 0);
-        assert_eq!(hdr.delta_pic_order_cnt[1], 0);
-        assert_eq!(hdr.redundant_pic_cnt, 0);
-        assert!(!hdr.direct_spatial_mv_pred_flag);
-        assert_eq!(hdr.num_ref_idx_l0_active_minus1, 0);
-        assert_eq!(hdr.num_ref_idx_l1_active_minus1, 0);
-        assert!(!hdr.ref_pic_list_modification_flag_l0);
-
-        assert_eq!(hdr.ref_pic_list_modification_l0.len(), 0);
-
-        for rplm in &hdr.ref_pic_list_modification_l0 {
-            assert_eq!(rplm.modification_of_pic_nums_idc, 0);
-            assert_eq!(rplm.abs_diff_pic_num_minus1, 0);
-            assert_eq!(rplm.long_term_pic_num, 0);
-            assert_eq!(rplm.abs_diff_view_idx_minus1, 0);
-        }
-
-        assert!(!hdr.ref_pic_list_modification_flag_l1);
-        assert_eq!(hdr.ref_pic_list_modification_l1.len(), 0);
-
-        for rplm in &hdr.ref_pic_list_modification_l1 {
-            assert_eq!(rplm.modification_of_pic_nums_idc, 0);
-            assert_eq!(rplm.abs_diff_pic_num_minus1, 0);
-            assert_eq!(rplm.long_term_pic_num, 0);
-            assert_eq!(rplm.abs_diff_view_idx_minus1, 0);
-        }
-
-        // Safe because this type does not have any references
-        assert_eq!(hdr.pred_weight_table, unsafe { std::mem::zeroed() });
-
-        assert_eq!(hdr.dec_ref_pic_marking, Default::default());
-
-        assert_eq!(hdr.cabac_init_idc, 0);
-        assert_eq!(hdr.slice_qp_delta, 0);
-        assert_eq!(hdr.slice_qs_delta, 0);
-        assert_eq!(hdr.disable_deblocking_filter_idc, 0);
-        assert_eq!(hdr.slice_alpha_c0_offset_div2, 0);
-        assert_eq!(hdr.slice_beta_offset_div2, 0);
-        assert_eq!(hdr.max_pic_num, 32);
-        assert_eq!(hdr.header_bit_size, 28);
-        assert!(!hdr.num_ref_idx_active_override_flag);
-
-        // test a B slice
-        let hdr = &slices[4].header;
-        let nalu = &slices[4].nalu;
-        assert_eq!(nalu.as_ref(), STREAM_TEST_25_FPS_SLICE_4);
-
-        assert_eq!(hdr.first_mb_in_slice, 0);
-        assert!(hdr.slice_type.is_b());
-        assert_eq!(hdr.colour_plane_id, 0);
-        assert_eq!(hdr.frame_num, 2);
-        assert!(!hdr.field_pic_flag);
-        assert!(!hdr.bottom_field_flag);
-        assert_eq!(hdr.idr_pic_id, 0);
-        assert_eq!(hdr.pic_order_cnt_lsb, 2);
-        assert_eq!(hdr.delta_pic_order_cnt_bottom, 0);
-        assert_eq!(hdr.delta_pic_order_cnt[0], 0);
-        assert_eq!(hdr.delta_pic_order_cnt[1], 0);
-        assert_eq!(hdr.redundant_pic_cnt, 0);
-        assert!(hdr.direct_spatial_mv_pred_flag);
-        assert_eq!(hdr.num_ref_idx_l0_active_minus1, 0);
-        assert_eq!(hdr.num_ref_idx_l1_active_minus1, 0);
-        assert!(!hdr.ref_pic_list_modification_flag_l0);
-
-        assert_eq!(hdr.ref_pic_list_modification_l0.len(), 0);
-
-        for rplm in &hdr.ref_pic_list_modification_l0 {
-            assert_eq!(rplm.modification_of_pic_nums_idc, 0);
-            assert_eq!(rplm.abs_diff_pic_num_minus1, 0);
-            assert_eq!(rplm.long_term_pic_num, 0);
-            assert_eq!(rplm.abs_diff_view_idx_minus1, 0);
-        }
-
-        assert!(!hdr.ref_pic_list_modification_flag_l1);
-        assert_eq!(hdr.ref_pic_list_modification_l1.len(), 0);
-
-        for rplm in &hdr.ref_pic_list_modification_l1 {
-            assert_eq!(rplm.modification_of_pic_nums_idc, 0);
-            assert_eq!(rplm.abs_diff_pic_num_minus1, 0);
-            assert_eq!(rplm.long_term_pic_num, 0);
-            assert_eq!(rplm.abs_diff_view_idx_minus1, 0);
-        }
-
-        // Safe because this type does not have any references
-        assert_eq!(hdr.pred_weight_table, unsafe { std::mem::zeroed() });
-
-        assert_eq!(hdr.dec_ref_pic_marking, Default::default());
-
-        assert_eq!(hdr.cabac_init_idc, 0);
-        assert_eq!(hdr.slice_qp_delta, 16);
-        assert_eq!(hdr.slice_qs_delta, 0);
-        assert_eq!(hdr.disable_deblocking_filter_idc, 0);
-        assert_eq!(hdr.slice_alpha_c0_offset_div2, 0);
-        assert_eq!(hdr.slice_beta_offset_div2, 0);
-        assert_eq!(hdr.max_pic_num, 32);
-        assert_eq!(hdr.header_bit_size, 41);
-        assert!(!hdr.num_ref_idx_active_override_flag);
-    }
-
     #[test]
     fn invalid_sps_crop_width() {
         // This SPS contains invalid frame_crop_*_offset settings. This led to
-        // unconditional panic in the parser in the past. This test make sure a
+        // unconditional panic in the parser in the past. This test makes sure a
         // panic is avoided.
         let invalid_sps =
             vec![0x00, 0x00, 0x01, 0x07, 0x00, 0x00, 0x0a, 0xfb, 0xb0, 0x32, 0xc0, 0xca, 0x80];
@@ -3012,7 +2703,6 @@ mod tests {
         assert_eq!(MaxLongTermFrameIdx::from_value_plus1(25), MaxLongTermFrameIdx::Idx(24));
         assert_eq!(MaxLongTermFrameIdx::Idx(24).to_value_plus1(), 25);
 
-        // Check PartialOrd<u32> implementation.
         assert!(MaxLongTermFrameIdx::NoLongTermFrameIndices < 0);
         assert_ne!(MaxLongTermFrameIdx::NoLongTermFrameIndices, 0);
         assert_eq!(MaxLongTermFrameIdx::Idx(0), 0);

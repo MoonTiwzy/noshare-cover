@@ -4,15 +4,13 @@
 
 use std::rc::Rc;
 
-use log::error;
-
 use crate::bindings;
 use crate::buffer::Buffer;
 use crate::buffer::BufferType;
 use crate::display::Display;
+use crate::log_error as error;
 use crate::va_check;
 use crate::Config;
-use crate::EncCodedBuffer;
 use crate::Surface;
 use crate::SurfaceMemoryDescriptor;
 use crate::VaError;
@@ -82,11 +80,6 @@ impl Context {
     pub fn create_buffer(self: &Rc<Self>, type_: BufferType) -> Result<Buffer, VaError> {
         Buffer::new(Rc::clone(self), type_)
     }
-
-    /// Create a new buffer of type `type_`.
-    pub fn create_enc_coded(self: &Rc<Self>, size: usize) -> Result<EncCodedBuffer, VaError> {
-        EncCodedBuffer::new(Rc::clone(self), size)
-    }
 }
 
 impl Drop for Context {
@@ -95,8 +88,8 @@ impl Drop for Context {
         let status =
             va_check(unsafe { bindings::vaDestroyContext(self.display.handle(), self.id) });
 
-        if status.is_err() {
-            error!("vaDestroyContext failed: {}", status.unwrap_err());
+        if let Err(_err) = status {
+            error!("vaDestroyContext failed: {}", _err);
         }
     }
 }

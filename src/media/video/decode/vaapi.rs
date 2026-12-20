@@ -29,6 +29,7 @@ fn helper_codec(codec: &Codec) -> Option<u32> {
 
 pub struct VaapiDecoder {
     h: Arc<GpuHelper>,
+    fns: VaapiFns,
     handle: *mut c_void,
     conv: Converter,
     released: Released,
@@ -67,16 +68,11 @@ impl VaapiDecoder {
         }
         Ok(Self {
             h,
+            fns,
             handle,
             conv: Converter::default(),
             released: Released::default(),
         })
-    }
-
-    fn fns(&self) -> &VaapiFns {
-        self.h
-            .vaapi()
-            .expect("VaapiDecoder opened with VaapiFns present")
     }
 
     /// Whether frames stay in video memory, and if not, the helper's reason.
@@ -84,7 +80,7 @@ impl VaapiDecoder {
     pub fn in_video_memory(&self) -> (bool, String) {
         let mut buf = [0 as c_char; 512];
         // SAFETY: handle is alive; the buffer is 512 bytes.
-        let on = unsafe { (self.fns().note)(self.handle, buf.as_mut_ptr(), buf.len()) };
+        let on = unsafe { (self.fns.note)(self.handle, buf.as_mut_ptr(), buf.len()) };
         let why = unsafe { CStr::from_ptr(buf.as_ptr()) }
             .to_string_lossy()
             .into_owned();
@@ -94,7 +90,7 @@ impl VaapiDecoder {
     /// Hand the pictures nobody shows any more back to the helper.
     fn give_back(&mut self) {
         let tokens = std::mem::take(&mut *self.released.lock().unwrap_or_else(|e| e.into_inner()));
-        let release_fn = self.fns().release;
+        let release_fn = self.fns.release;
         for token in tokens {
             // SAFETY: handle is alive; we are on the decoder thread.
             unsafe { release_fn(self.handle, token) };
@@ -104,10 +100,15 @@ impl VaapiDecoder {
     fn last_error(&self) -> String {
         let mut buf = [0 as c_char; 512];
         // SAFETY: handle is alive; the buffer is 512 bytes.
-        unsafe { (self.fns().error)(self.handle, buf.as_mut_ptr(), buf.len()) };
-        unsafe { CStr::from_ptr(buf.as_ptr()) }
+        unsafe { (self.fns.error)(self.handle, buf.as_mut_ptr(), buf.len()) };
+        let msg = unsafe { CStr::from_ptr(buf.as_ptr()) }
             .to_string_lossy()
-            .into_owned()
+            .into_owned();
+        if msg.is_empty() {
+            "VA-API: decode failed".into()
+        } else {
+            msg
+        }
     }
 }
 
@@ -124,11 +125,12 @@ impl Decoder for VaapiDecoder {
 
     fn decode_into(&mut self, packet: &Packet, out: &mut VecDeque<DecodedFrame>) -> PipeResult<()> {
         self.give_back();
-        let decode_fn = self.fns().decode;
+        let decode_fn = self.fns.decode;
         let mut sink = Sink {
             frames: out,
             conv: &mut self.conv,
             released: &self.released,
+            epoch: self.h.epoch(),
         };
         let pts_us = i64::try_from(packet.pts.as_micros()).unwrap_or(i64::MAX);
         // SAFETY: the packet and sink outlive the call; the callback is synchronous.
@@ -156,11 +158,12 @@ impl Decoder for VaapiDecoder {
 
     fn flush_into(&mut self, out: &mut VecDeque<DecodedFrame>) -> PipeResult<()> {
         self.give_back();
-        let flush_fn = self.fns().flush;
+        let flush_fn = self.fns.flush;
         let mut sink = Sink {
             frames: out,
             conv: &mut self.conv,
             released: &self.released,
+            epoch: self.h.epoch(),
         };
         // SAFETY: same as in decode.
         let r = unsafe { flush_fn(self.handle, on_gpu_frame, (&raw mut sink).cast()) };
@@ -171,26 +174,51 @@ impl Decoder for VaapiDecoder {
     }
 
     fn reset(&mut self) {
+        self.give_back();
         // SAFETY: handle is alive.
-        unsafe { (self.fns().reset)(self.handle) };
+        unsafe { (self.fns.reset)(self.handle) };
     }
 
     fn set_target(&mut self, width: u32, height: u32) {
         self.conv.set_target(width, height);
         // SAFETY: handle is alive.
-        unsafe { (self.fns().set_target)(self.handle, width, height) };
+        unsafe { (self.fns.set_target)(self.handle, width, height) };
+    }
+
+    fn set_output_nv12(&mut self, enable: bool) {
+        self.conv.set_output_nv12(enable);
     }
 
     fn idle(&mut self) {
         self.conv.idle();
         self.give_back();
         // SAFETY: handle is alive; we are on the decoder thread.
-        unsafe { (self.fns().idle)(self.handle) };
+        unsafe { (self.fns.idle)(self.handle) };
     }
 
     fn refuse_video_memory(&mut self) {
         // SAFETY: handle is alive. The pictures still out stay valid until dropped.
-        unsafe { (self.fns().export)(self.handle, false) };
+        unsafe { (self.fns.export)(self.handle, false) };
+    }
+
+    fn take_evicted_buffers(&mut self) -> Vec<u64> {
+        let mut out = Vec::new();
+        let mut buf = [0u64; 32];
+        loop {
+            // SAFETY: handle is alive; `buf` has capacity 32.
+            let n = unsafe { (self.fns.take_evicted)(self.handle, buf.as_mut_ptr(), buf.len()) };
+            let count = n.min(buf.len());
+            for &raw_id in &buf[..count] {
+                let id = self.h.remap_buffer_id(raw_id);
+                if id != 0 {
+                    out.push(id);
+                }
+            }
+            if n < buf.len() {
+                break;
+            }
+        }
+        out
     }
 }
 
@@ -198,7 +226,7 @@ impl Drop for VaapiDecoder {
     fn drop(&mut self) {
         self.give_back();
         // SAFETY: closed exactly once; the helper is unloaded with the last Arc.
-        unsafe { (self.fns().close)(self.handle) };
+        unsafe { (self.fns.close)(self.handle) };
     }
 }
 
@@ -219,13 +247,13 @@ mod tests {
     }
 
     /// The pixels of a frame in video memory, as BGRA.
-    #[cfg(all(nsc_gpu_embedded, feature = "cpu-h264"))]
+    #[cfg(all(any(nsc_gpu_incbin, nsc_gpu_embedded), feature = "cpu-h264"))]
     fn read_back(dec: &VaapiDecoder, d: &crate::frame::DmaBufFrame) -> Vec<u8> {
         let mut px = vec![0u8; (d.width * d.height * 4) as usize];
         // SAFETY: handle is alive; the buffer is as large as said. Strip the
         // reload-epoch upper bits added by gpu_helper::remap_buffer_id.
         let raw_id = d.buffer & 0xFFFF_FFFF;
-        let r = unsafe { (dec.fns().read)(dec.handle, raw_id, px.as_mut_ptr(), px.len()) };
+        let r = unsafe { (dec.fns.read)(dec.handle, raw_id, px.as_mut_ptr(), px.len()) };
         assert_eq!(r, 0, "{}", dec.last_error());
         if &d.fourcc.to_le_bytes() == b"XB24" {
             for p in px.as_chunks_mut::<4>().0 {
@@ -236,7 +264,7 @@ mod tests {
     }
 
     /// Mean absolute difference of the colour channels of two BGRA pictures.
-    #[cfg(all(nsc_gpu_embedded, feature = "cpu-h264"))]
+    #[cfg(all(any(nsc_gpu_incbin, nsc_gpu_embedded), feature = "cpu-h264"))]
     fn mean_diff(a: &[u8], b: &[u8]) -> f64 {
         let sum: u64 = a
             .as_chunks::<4>()
@@ -251,7 +279,7 @@ mod tests {
     /// A frame converted by the GPU's video processor is the picture the CPU path makes
     /// of it: same matrix, same range, no other colour mapping. On the render node in
     /// NSC_TEST_GPU with the clips in NSC_TEST_MEDIA; skipped without them.
-    #[cfg(all(nsc_gpu_embedded, feature = "cpu-h264"))]
+    #[cfg(all(any(nsc_gpu_incbin, nsc_gpu_embedded), feature = "cpu-h264"))]
     #[test]
     fn a_frame_in_video_memory_looks_like_the_cpu_one() {
         use crate::media::video::decode::h264::H264Decoder;
@@ -351,8 +379,8 @@ mod tests {
             fds: [-1; 4],
             offsets: [0; 4],
             strides: [strides.0 as u32, strides.1 as u32, 0, 0],
-            matrix,
-            full_range: u8::from(full_range),
+            color_matrix: matrix,
+            color_range: u8::from(full_range),
             _pad: [0; 2],
         };
         (f, ys, uvs)
@@ -365,6 +393,7 @@ mod tests {
             frames: &mut frames,
             conv: &mut conv,
             released: &released,
+            epoch: 1,
         };
         // SAFETY: the sink and the frame (with its planes) outlive the call.
         unsafe { on_gpu_frame((&raw mut sink).cast(), f) };
@@ -440,7 +469,10 @@ mod tests {
             .unwrap();
         eprintln!("VA-API without a device: {e}");
         assert!(!e.is_empty());
-        #[cfg(nsc_gpu_embedded)]
-        assert!(e.contains("VA-API on") || e.contains("libva"), "{e}");
+        #[cfg(any(nsc_gpu_incbin, nsc_gpu_embedded))]
+        assert!(
+            e.contains("VA-API on") || e.contains("libva") || e.contains("libgbm"),
+            "{e}"
+        );
     }
 }

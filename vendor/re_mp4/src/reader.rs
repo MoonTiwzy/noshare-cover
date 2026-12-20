@@ -2,8 +2,8 @@ use std::collections::BTreeMap;
 use std::io::{Read, Seek};
 
 use crate::{
-    skip_box, BoxHeader, BoxType, ElstEntry, EmsgBox, Error, FourCC, FtypBox, MdhdBox, MoofBox,
-    MoovBox, ReadBox, Result, StsdBoxContent, TfhdBox, TrackId, TrackKind, TrakBox, TrunBox,
+    skip_box, BoxHeader, BoxType, ElstEntry, Error, FourCC, FtypBox, MdhdBox, MoofBox, MoovBox,
+    ReadBox, Result, StsdBoxContent, TfhdBox, TrackId, TrackKind, TrakBox, TrunBox,
 };
 
 #[derive(Debug)]
@@ -11,25 +11,17 @@ pub struct Mp4 {
     pub ftyp: FtypBox,
     pub moov: MoovBox,
     pub moofs: Vec<MoofBox>,
-    pub emsgs: Vec<EmsgBox>,
     tracks: BTreeMap<TrackId, Track>,
 }
 
 impl Mp4 {
     /// Parses the contents of a byte slice as MP4 data.
     ///
-    /// Sample ranges returned by the resulting [`Mp4`] should be used with the same input buffer.
-    pub fn read_bytes(bytes: &[u8]) -> Result<Self> {
-        let mp4 = Self::read(std::io::Cursor::new(bytes), bytes.len() as u64)?;
-        Ok(mp4)
-    }
-
-    /// Reads the contents of a file as MP4 data, and returns both the parsed MP4 and its raw data.
-    ///
-    /// Sample ranges returned by the resulting [`Mp4`] should be used with the same input buffer.
-    pub fn read_file(file_path: impl AsRef<std::path::Path>) -> Result<(Self, Vec<u8>)> {
-        let bytes = std::fs::read(file_path)?;
-        Ok((Self::read_bytes(&bytes)?, bytes))
+    /// Generic over `AsRef<[u8]>` so release builds that never call `read_bytes` do not
+    /// monomorphize all `ReadBox<&mut Cursor<&[u8]>>` impls into `libre_mp4.rlib`.
+    pub fn read_bytes<B: AsRef<[u8]>>(bytes: B) -> Result<Self> {
+        let slice = bytes.as_ref();
+        Self::read(std::io::Cursor::new(slice), slice.len() as u64)
     }
 
     pub fn read<R: Read + Seek>(reader: R, size: u64) -> Result<Self> {
@@ -55,7 +47,6 @@ impl Mp4 {
         let mut moov = None;
         let mut moofs = Vec::new();
         let mut moof_offsets = Vec::new();
-        let mut emsgs = Vec::new();
 
         let mut current = start;
         while current < size {
@@ -93,12 +84,7 @@ impl Mp4 {
                     moofs.push(moof);
                     moof_offsets.push(moof_offset);
                 }
-                BoxType::EmsgBox => {
-                    let emsg = EmsgBox::read_box(&mut reader, s)?;
-                    emsgs.push(emsg);
-                }
                 _ => {
-                    // XXX warn!()
                     skip_box(&mut reader, s)?;
                 }
             }
@@ -116,7 +102,6 @@ impl Mp4 {
             ftyp,
             moov,
             moofs,
-            emsgs,
             tracks: Default::default(),
         };
 
@@ -133,14 +118,14 @@ impl Mp4 {
         &self.tracks
     }
 
-    /// Whether the file has any audio track (`hdlr == "soun"` or audio `stsd`), checked
-    /// from `moov` without walking audio sample tables.
+    /// Whether the file has any audio track (`hdlr == "soun"`), checked from `moov`
+    /// without walking audio sample tables.
     pub fn has_audio_track(&self) -> bool {
         const SOUN: FourCC = FourCC { value: *b"soun" };
-        self.moov.traks.iter().any(|trak| {
-            trak.mdia.hdlr.handler_type == SOUN
-                || trak.mdia.minf.stbl.stsd.kind() == Some(TrackKind::Audio)
-        })
+        self.moov
+            .traks
+            .iter()
+            .any(|trak| trak.mdia.hdlr.handler_type == SOUN)
     }
 
     /// Movie header (`mvhd`) timescale, in which `elst` `segment_duration` values are expressed.
@@ -761,10 +746,11 @@ impl Track {
             }
             StsdBoxContent::Vp08(content) => Some(content.vpcc.raw.clone()),
             StsdBoxContent::Vp09(content) => Some(content.vpcc.raw.clone()),
-            StsdBoxContent::Mp4a(_) | StsdBoxContent::Tx3g(_) | StsdBoxContent::Unknown(_) => None,
+            StsdBoxContent::Unknown(_) => None,
         }
     }
 
+    #[cfg(test)]
     pub fn codec_string(&self, mp4: &Mp4) -> Option<String> {
         self.trak(mp4).mdia.minf.stbl.stsd.contents.codec_string()
     }
@@ -806,13 +792,6 @@ pub struct Sample {
 
     /// Duration of the sample in time units.
     pub duration: u64,
-}
-
-impl Sample {
-    /// Returns the range of bytes in the input data that this sample covers.
-    pub fn byte_range(&self) -> std::ops::Range<usize> {
-        self.offset as usize..(self.offset + self.size) as usize
-    }
 }
 
 impl std::fmt::Debug for Track {

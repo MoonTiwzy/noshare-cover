@@ -3,14 +3,12 @@
 // found in the LICENSE file.
 
 use std::ffi::CStr;
+use std::fmt;
 use std::fs::File;
 use std::io;
 use std::os::unix::io::AsRawFd;
 use std::path::Path;
-use std::path::PathBuf;
 use std::rc::Rc;
-
-use thiserror::Error;
 
 use crate::bindings;
 use crate::config::Config;
@@ -20,45 +18,6 @@ use crate::va_check;
 use crate::SurfaceMemoryDescriptor;
 use crate::UsageHint;
 use crate::VaError;
-
-/// Iterates over existing DRM devices.
-///
-/// DRM devices can be passed to [`Display::open_drm_display`] in order to create a `Display` on
-/// that device.
-pub struct DrmDeviceIterator {
-    cur_idx: usize,
-}
-
-const DRM_NODE_DEFAULT_PREFIX: &str = "/dev/dri/renderD";
-const DRM_NUM_NODES: usize = 64;
-const DRM_RENDER_NODE_START: usize = 128;
-
-impl Default for DrmDeviceIterator {
-    fn default() -> Self {
-        Self {
-            cur_idx: DRM_RENDER_NODE_START,
-        }
-    }
-}
-
-impl Iterator for DrmDeviceIterator {
-    type Item = PathBuf;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        match self.cur_idx {
-            idx if idx >= DRM_RENDER_NODE_START + DRM_NUM_NODES => None,
-            idx => {
-                let path = PathBuf::from(format!("{}{}", DRM_NODE_DEFAULT_PREFIX, idx));
-                if !path.exists() {
-                    None
-                } else {
-                    self.cur_idx += 1;
-                    Some(path)
-                }
-            }
-        }
-    }
-}
 
 /// A VADisplay opened over DRM.
 ///
@@ -78,28 +37,30 @@ pub struct Display {
 }
 
 /// Error type for `Display::open_drm_display`.
-#[derive(Debug, Error)]
+#[derive(Debug)]
 pub enum OpenDrmDisplayError {
-    #[error("cannot open DRM device: {0}")]
     DeviceOpen(io::Error),
-    #[error("vaGetDisplayDRM returned NULL")]
     VaGetDisplayDrm,
-    #[error("call to vaSetDriverName failed: {0}")]
     VaSetDriverName(VaError),
-    #[error("call to vaInitialize failed: {0}")]
     VaInitialize(VaError),
 }
 
-impl Display {
-    /// Opens and initializes a specific DRM `Display`.
-    ///
-    /// `path` is the path to a DRM device that supports VAAPI, e.g. `/dev/dri/renderD128`.
-    pub fn open_drm_display<P: AsRef<Path>>(path: P) -> Result<Rc<Self>, OpenDrmDisplayError> {
-        Self::open_drm_display_with_driver(path, None)
+impl fmt::Display for OpenDrmDisplayError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::DeviceOpen(e) => write!(f, "cannot open DRM device: {e}"),
+            Self::VaGetDisplayDrm => f.write_str("vaGetDisplayDRM returned NULL"),
+            Self::VaSetDriverName(e) => write!(f, "call to vaSetDriverName failed: {e}"),
+            Self::VaInitialize(e) => write!(f, "call to vaInitialize failed: {e}"),
+        }
     }
+}
 
-    /// Like [`Display::open_drm_display`], with the VA driver to load instead of the one libva
-    /// picks (`vaSetDriverName`). noshare-cover: LIBVA_DRIVER_NAME applies to every device, so
+impl std::error::Error for OpenDrmDisplayError {}
+
+impl Display {
+    /// Opens and initializes a specific DRM `Display`, optionally overriding the VA driver
+    /// (`vaSetDriverName`). noshare-cover: LIBVA_DRIVER_NAME applies to every device, so
     /// with two GPUs libva can load one GPU's driver for the other's render node.
     pub fn open_drm_display_with_driver<P: AsRef<Path>>(
         path: P,
@@ -140,126 +101,10 @@ impl Display {
         Ok(Rc::new(display))
     }
 
-    /// Opens the first device that succeeds and returns its `Display`.
-    ///
-    /// If an error occurs on a given device, it is ignored and the next one is tried until one
-    /// succeeds or we reach the end of the iterator.
-    pub fn open() -> Option<Rc<Self>> {
-        let devices = DrmDeviceIterator::default();
-
-        // Try all the DRM devices until one succeeds.
-        for device in devices {
-            if let Ok(display) = Self::open_drm_display(device) {
-                return Some(display);
-            }
-        }
-
-        None
-    }
-
     /// Returns the handle of this display. Public in this copy: noshare-cover's VA-API
     /// helper drives the video processor through the raw bindings.
     pub fn handle(&self) -> bindings::VADisplay {
         self.handle
-    }
-
-    /// Queries supported profiles by this display by wrapping `vaQueryConfigProfiles`.
-    pub fn query_config_profiles(&self) -> Result<Vec<bindings::VAProfile::Type>, VaError> {
-        // Safe because `self` represents a valid VADisplay.
-        let mut max_num_profiles = unsafe { bindings::vaMaxNumProfiles(self.handle) };
-        let mut profiles = Vec::with_capacity(max_num_profiles as usize);
-
-        // Safe because `self` represents a valid `VADisplay` and the vector has `max_num_profiles`
-        // as capacity.
-        va_check(unsafe {
-            bindings::vaQueryConfigProfiles(
-                self.handle,
-                profiles.as_mut_ptr(),
-                &mut max_num_profiles,
-            )
-        })?;
-
-        // Safe because `profiles` is allocated with a `max_num_profiles` capacity and
-        // `vaQueryConfigProfiles` wrote the actual number of profiles to `max_num_entrypoints`.
-        unsafe {
-            profiles.set_len(max_num_profiles as usize);
-        };
-
-        Ok(profiles)
-    }
-
-    /// Returns a string describing some aspects of the VA implemenation on the specific hardware
-    /// accelerator used by this display. Wrapper over `vaQueryVendorString`.
-    ///
-    /// The format of the returned string is vendor specific and at the discretion of the
-    /// implementer. e.g. for the Intel GMA500 implementation, an example would be: `Intel GMA500 -
-    /// 2.0.0.32L.0005`.
-    pub fn query_vendor_string(&self) -> std::result::Result<String, &'static str> {
-        // Safe because `self` represents a valid VADisplay.
-        let vendor_string = unsafe { bindings::vaQueryVendorString(self.handle) };
-
-        if vendor_string.is_null() {
-            return Err("vaQueryVendorString() returned NULL");
-        }
-
-        // Safe because we check the whether the vendor_String pointer is NULL
-        Ok(unsafe { CStr::from_ptr(vendor_string) }
-            .to_string_lossy()
-            .to_string())
-    }
-
-    /// Query supported entrypoints for a given profile by wrapping `vaQueryConfigEntrypoints`.
-    pub fn query_config_entrypoints(
-        &self,
-        profile: bindings::VAProfile::Type,
-    ) -> Result<Vec<bindings::VAEntrypoint::Type>, VaError> {
-        // Safe because `self` represents a valid VADisplay.
-        let mut max_num_entrypoints = unsafe { bindings::vaMaxNumEntrypoints(self.handle) };
-        let mut entrypoints = Vec::with_capacity(max_num_entrypoints as usize);
-
-        // Safe because `self` represents a valid VADisplay and the vector has `max_num_entrypoints`
-        // as capacity.
-        va_check(unsafe {
-            bindings::vaQueryConfigEntrypoints(
-                self.handle,
-                profile,
-                entrypoints.as_mut_ptr(),
-                &mut max_num_entrypoints,
-            )
-        })?;
-
-        // Safe because `entrypoints` is allocated with a `max_num_entrypoints` capacity, and
-        // `vaQueryConfigEntrypoints` wrote the actual number of entrypoints to
-        // `max_num_entrypoints`
-        unsafe {
-            entrypoints.set_len(max_num_entrypoints as usize);
-        }
-
-        Ok(entrypoints)
-    }
-
-    /// Writes attributes for a given `profile`/`entrypoint` pair into `attributes`. Wrapper over
-    /// `vaGetConfigAttributes`.
-    ///
-    /// Entries of `attributes` must have their `type_` member initialized to the desired attribute
-    /// to retrieve.
-    pub fn get_config_attributes(
-        &self,
-        profile: bindings::VAProfile::Type,
-        entrypoint: bindings::VAEntrypoint::Type,
-        attributes: &mut [bindings::VAConfigAttrib],
-    ) -> Result<(), VaError> {
-        // Safe because `self` represents a valid VADisplay. The slice length is passed to the C
-        // function, so it is impossible to write past the end of the slice's storage by mistake.
-        va_check(unsafe {
-            bindings::vaGetConfigAttributes(
-                self.handle,
-                profile,
-                entrypoint,
-                attributes.as_mut_ptr(),
-                attributes.len() as i32,
-            )
-        })
     }
 
     /// Creates `Surface`s by wrapping around a `vaCreateSurfaces` call.
@@ -347,32 +192,6 @@ impl Display {
         entrypoint: bindings::VAEntrypoint::Type,
     ) -> Result<Config, VaError> {
         Config::new(Rc::clone(self), attrs, profile, entrypoint)
-    }
-
-    /// Returns available image formats for this display by wrapping around `vaQueryImageFormats`.
-    pub fn query_image_formats(&self) -> Result<Vec<bindings::VAImageFormat>, VaError> {
-        // Safe because `self` represents a valid VADisplay.
-        let mut num_image_formats = unsafe { bindings::vaMaxNumImageFormats(self.handle) };
-        let mut image_formats = Vec::with_capacity(num_image_formats as usize);
-
-        // Safe because `self` represents a valid VADisplay. The `image_formats` vector is properly
-        // initialized and a valid size is passed to the C function, so it is impossible to write
-        // past the end of their storage by mistake.
-        va_check(unsafe {
-            bindings::vaQueryImageFormats(
-                self.handle,
-                image_formats.as_mut_ptr(),
-                &mut num_image_formats,
-            )
-        })?;
-
-        // Safe because the C function will have written exactly `num_image_format` entries, which
-        // is known to be within the vector's capacity.
-        unsafe {
-            image_formats.set_len(num_image_formats as usize);
-        }
-
-        Ok(image_formats)
     }
 }
 

@@ -5,6 +5,7 @@
 //! targets for DISTINCT GPUs and film grain synthesis across `show_existing_frame`,
 //! and maps every parsed AV1 syntax element to Khronos `vk_video` standard structs.
 
+use std::collections::VecDeque;
 use std::ptr::null;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -20,7 +21,7 @@ use super::session::{
     VideoSession, align_up,
 };
 use super::shader::{ChromaSiting, ColorMatrix};
-use super::{CodecPipeline, DecodeStatus, ReadyPicture};
+use super::{CodecPipeline, CodecStep, DrainKind, ReadyPicture};
 use crate::vk_sys as vk;
 
 /// AV1 has 8 logical reference slots (`NUM_REF_FRAMES`) plus 1 active setup slot (minimum 9).
@@ -107,6 +108,8 @@ struct SlotState {
     vk_ref_info: vk::StdVideoDecodeAV1ReferenceInfo,
     /// Colorimetry metadata for emitting `ReadyPicture` on `show_existing_frame`.
     color_meta: FrameColorMeta,
+    /// Monotonic decoded-picture identity for duplicate `show_existing_frame` deduplication.
+    picture_id: u64,
 }
 
 /// Accumulates frame header and 1..N `TileGroup` OBUs belonging to a single AV1 frame.
@@ -230,6 +233,52 @@ impl OwnedStdSeqHeader {
     }
 }
 
+enum SeqOutcome {
+    Ready,
+    NeedDrainAll,
+    Unsupported(String),
+}
+
+enum SubmitOutcome {
+    Decoded,
+    Skipped,
+    NeedDrainOne,
+    Unsupported(String),
+}
+
+/// Pure-CPU lookup for AV1 `show_existing_frame`: resolves the logical `map_idx` to its
+/// physical DPB slot, display target (`AuxDst` on DISTINCT / film-grain, else `DpbSlot`),
+/// and saved [`SlotState`] (carrying `picture_id` for duplicate-frame skipping).
+fn resolve_show_existing_slot(
+    ref_map: &[Option<u32>; av1p::NUM_REF_FRAMES],
+    slots: &[Option<SlotState>; AV1_MAX_DPB_SLOTS],
+    map_idx: usize,
+    use_distinct: bool,
+) -> Result<(u32, DisplayTarget, SlotState), String> {
+    let Some(dpb_slot) = ref_map.get(map_idx).copied().flatten() else {
+        return Err(format!(
+            "AV1 show_existing_frame references empty slot {map_idx}"
+        ));
+    };
+    let Some(slot_state) = slots.get(dpb_slot as usize).copied().flatten() else {
+        return Err(format!(
+            "AV1 show_existing_frame DPB slot {dpb_slot} missing state"
+        ));
+    };
+    let target = match slot_state.aux_dst {
+        Some(aux_idx) => DisplayTarget::AuxDst(aux_idx),
+        None => {
+            if use_distinct {
+                return Err(format!(
+                    "AV1 show_existing_frame references slot {map_idx} without pinned AuxDst on DISTINCT GPU"
+                ));
+            }
+            DisplayTarget::DpbSlot(dpb_slot)
+        }
+    };
+    Ok((dpb_slot, target, slot_state))
+}
+
 /// Vulkan Video AV1 stateless decoder pipeline implementing [`CodecPipeline`].
 pub struct Av1VkDecoder {
     ctx: Arc<VkContext>,
@@ -253,10 +302,21 @@ pub struct Av1VkDecoder {
     aux_display_pending: Vec<u32>,
     /// In-progress frame accumulating `TileGroup` OBUs.
     pending: Option<PendingFrame>,
+    /// Parsed `SequenceHeaderObu` awaiting old-session display drain before DRC recreation.
+    pending_seq: Option<SequenceHeaderObu>,
+    /// Completed frame awaiting a free DPB slot after `NeedDrain(DrainKind::One)`.
+    pending_submit: Option<PendingFrame>,
+    /// Remaining unparsed OBU bytes deferred across DRC or DPB drain pauses.
+    deferred_packets: VecDeque<(Vec<u8>, i64)>,
+    /// Whether at least one intra/key frame has been decoded in the current sequence/epoch.
+    seen_intra: bool,
     /// Skip non-keyframes after `reset()`.
     awaiting_keyframe: bool,
-    /// Set when the active sequence header is unsupported by the Vulkan GPU.
-    unsupported: bool,
+    /// Monotonic non-zero decoded picture ID (never resets on seek/DRC so post-reset frames
+    /// never alias pre-reset `show_existing_frame` state).
+    next_picture_id: u64,
+    /// Set when the active sequence/frame is unsupported by the Vulkan GPU.
+    unsupported_reason: Option<String>,
 }
 
 // SAFETY: `Av1VkDecoder` owns its `SendParser`, `VideoSession`, and `VkVideoSessionParametersKHR`
@@ -284,9 +344,25 @@ impl Av1VkDecoder {
             dpb_display_pending: [0; AV1_MAX_DPB_SLOTS],
             aux_display_pending: Vec::new(),
             pending: None,
+            pending_seq: None,
+            pending_submit: None,
+            deferred_packets: VecDeque::new(),
+            seen_intra: false,
             awaiting_keyframe: false,
-            unsupported: false,
+            next_picture_id: 1,
+            unsupported_reason: None,
         })
+    }
+
+    fn alloc_picture_id(&mut self) -> u64 {
+        let id = self.next_picture_id;
+        self.next_picture_id = self.next_picture_id.wrapping_add(1).max(1);
+        id
+    }
+
+    fn has_pending_display(&self) -> bool {
+        self.dpb_display_pending.iter().any(|&c| c > 0)
+            || self.aux_display_pending.iter().any(|&c| c > 0)
     }
 
     fn destroy_session_params(&mut self) {
@@ -323,12 +399,21 @@ impl Av1VkDecoder {
         Ok(())
     }
 
-    /// Process a parsed `SequenceHeaderObu`. Returns `Ok(true)` if supported and ready,
-    /// or `Ok(false)` if unsupported by this GPU (caller returns `DecodeStatus::Unsupported`).
-    fn handle_sequence_header(&mut self, seq: SequenceHeaderObu) -> Result<bool, String> {
+    /// Process a parsed `SequenceHeaderObu`.
+    ///
+    /// Returns [`SeqOutcome::NeedDrainAll`] if replacing the live `VideoSession` would
+    /// invalidate queued display targets, saving `seq` in `self.pending_seq`.
+    fn handle_sequence_header(&mut self, seq: SequenceHeaderObu) -> Result<SeqOutcome, String> {
         let Some(req_profile) = build_profile_spec(&seq) else {
-            self.unsupported = true;
-            return Ok(false);
+            let reason = format!(
+                "Vulkan Video av1: unsupported profile/chroma ({:?}, {}-bit, sub={}x{})",
+                seq.seq_profile,
+                bit_depth_value(seq.bit_depth),
+                u8::from(seq.color_config.subsampling_x),
+                u8::from(seq.color_config.subsampling_y),
+            );
+            self.unsupported_reason = Some(reason.clone());
+            return Ok(SeqOutcome::Unsupported(reason));
         };
         let max_w = seq.max_frame_width_minus_1 as u32 + 1;
         let max_h = seq.max_frame_height_minus_1 as u32 + 1;
@@ -336,8 +421,8 @@ impl Av1VkDecoder {
 
         self.highest_spatial_layer = self.parser.highest_operating_point();
 
-        if seq_unchanged && self.session.is_some() && !self.unsupported {
-            return Ok(true);
+        if seq_unchanged && self.session.is_some() && self.unsupported_reason.is_none() {
+            return Ok(SeqOutcome::Ready);
         }
 
         let reuse_session = self.session.as_ref().is_some_and(|sess| {
@@ -355,29 +440,53 @@ impl Av1VkDecoder {
         if reuse_session {
             self.seq_header = Some(seq);
             self.std_seq = Some(owned_std);
-            self.unsupported = false;
+            self.unsupported_reason = None;
             if !seq_unchanged {
                 self.recreate_session_params()?;
             }
-            return Ok(true);
+            return Ok(SeqOutcome::Ready);
         }
 
         let caps = match session::query_video_caps(&self.ctx, req_profile) {
             Ok(c) => c,
-            Err(_) => {
-                self.unsupported = true;
-                return Ok(false);
+            Err(e) => {
+                let reason = format!(
+                    "Vulkan Video av1: {:?} {}-bit {}x{} unsupported by GPU ({e})",
+                    seq.seq_profile,
+                    bit_depth_value(seq.bit_depth),
+                    max_w,
+                    max_h
+                );
+                self.unsupported_reason = Some(reason.clone());
+                return Ok(SeqOutcome::Unsupported(reason));
             }
         };
         if !caps_support_av1_sequence(&caps, max_w, max_h) {
-            self.unsupported = true;
-            return Ok(false);
+            let reason = format!(
+                "Vulkan Video av1: {}x{} outside GPU limits ({}x{}..={}x{}, maxDpbSlots={})",
+                max_w,
+                max_h,
+                caps.min_coded_extent.width,
+                caps.min_coded_extent.height,
+                caps.max_coded_extent.width,
+                caps.max_coded_extent.height,
+                caps.max_dpb_slots
+            );
+            self.unsupported_reason = Some(reason.clone());
+            return Ok(SeqOutcome::Unsupported(reason));
+        }
+
+        // Never destroy the live VideoSession while prior frames await compute display.
+        if self.session.is_some() && self.has_pending_display() {
+            self.pending_seq = Some(seq);
+            return Ok(SeqOutcome::NeedDrainAll);
         }
 
         // Destroy old session parameters before dropping the old session.
         self.destroy_session_params();
         self.session = None;
         self.clear_dpb_tracking();
+        self.seen_intra = false;
 
         let dpb_slots = select_av1_dpb_slots(&caps);
         let new_session = VideoSession::new(
@@ -393,9 +502,9 @@ impl Av1VkDecoder {
         self.requested_profile = Some(req_profile);
         self.seq_header = Some(seq);
         self.std_seq = Some(owned_std);
-        self.unsupported = false;
+        self.unsupported_reason = None;
         self.recreate_session_params()?;
-        Ok(true)
+        Ok(SeqOutcome::Ready)
     }
 
     fn clear_dpb_tracking(&mut self) {
@@ -473,12 +582,15 @@ impl Av1VkDecoder {
             .is_none_or(|highest| spatial_id >= highest)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn push_ready_picture(
         &mut self,
         target: DisplayTarget,
         pts_us: i64,
         coded_extent: vk::VkExtent2D,
         meta: FrameColorMeta,
+        picture_id: u64,
+        is_show_existing: bool,
         out: &mut Vec<ReadyPicture>,
     ) {
         match target {
@@ -504,6 +616,8 @@ impl Av1VkDecoder {
             full_range: meta.full_range,
             matrix: meta.matrix,
             siting: meta.siting,
+            picture_id,
+            is_show_existing,
         });
     }
 
@@ -514,27 +628,17 @@ impl Av1VkDecoder {
         out: &mut Vec<ReadyPicture>,
     ) -> Result<(), String> {
         let map_idx = fh.frame_to_show_map_idx as usize;
-        let Some(dpb_slot) = self.ref_map.get(map_idx).copied().flatten() else {
-            return Err(format!(
-                "AV1 show_existing_frame references empty slot {map_idx}"
-            ));
-        };
-        let Some(slot_state) = self.slots[dpb_slot as usize] else {
-            return Err(format!(
-                "AV1 show_existing_frame DPB slot {dpb_slot} missing state"
-            ));
-        };
-
-        let target = match slot_state.aux_dst {
-            Some(aux_idx) => DisplayTarget::AuxDst(aux_idx),
-            None => DisplayTarget::DpbSlot(dpb_slot),
-        };
+        let use_distinct = self.session.as_ref().is_some_and(|s| s.caps().use_distinct);
+        let (dpb_slot, target, slot_state) =
+            resolve_show_existing_slot(&self.ref_map, &self.slots, map_idx, use_distinct)?;
         if self.should_emit_spatial_layer(fh.obu_header.spatial_id) {
             self.push_ready_picture(
                 target,
                 pts_us,
                 slot_state.coded_extent,
                 slot_state.color_meta,
+                slot_state.picture_id,
+                true,
                 out,
             );
         }
@@ -553,15 +657,18 @@ impl Av1VkDecoder {
         &mut self,
         frame: PendingFrame,
         out: &mut Vec<ReadyPicture>,
-    ) -> Result<DecodeStatus, String> {
+    ) -> Result<SubmitOutcome, String> {
+        if !self.seen_intra && !frame.header.frame_is_intra {
+            return Ok(SubmitOutcome::Skipped);
+        }
         let Some(seq) = self.seq_header.as_ref() else {
-            return Ok(DecodeStatus::NeedMoreData);
+            return Ok(SubmitOutcome::Skipped);
         };
         let Some(std_seq) = self.std_seq.as_ref() else {
-            return Ok(DecodeStatus::NeedMoreData);
+            return Ok(SubmitOutcome::Skipped);
         };
         let Some(sess) = self.session.as_mut() else {
-            return Ok(DecodeStatus::NeedMoreData);
+            return Ok(SubmitOutcome::Skipped);
         };
 
         let hdr = &frame.header;
@@ -590,23 +697,40 @@ impl Av1VkDecoder {
             || coded_extent.width > backed.width
             || coded_extent.height > backed.height
         {
-            return Ok(DecodeStatus::Unsupported);
+            let reason = format!(
+                "Vulkan Video av1: frame extent {}x{} outside session bounds ({}x{}..={}x{})",
+                coded_extent.width,
+                coded_extent.height,
+                caps.min_coded_extent.width,
+                caps.min_coded_extent.height,
+                backed.width,
+                backed.height
+            );
+            self.unsupported_reason = Some(reason.clone());
+            return Ok(SubmitOutcome::Unsupported(reason));
         }
 
         // Always allocate a setup DPB slot disjoint from all active reference frames and
         // any queued display picture (prevents RADV slot-0 overwrite when
         // refresh_frame_flags == 0, satisfies VUID-08376, and never clobbers pending COINCIDE output).
-        let setup_slot = pick_free_dpb_slot(
+        let Some(setup_slot) = pick_free_dpb_slot(
             &self.ref_map,
             &self.dpb_display_pending,
             self.dpb_slot_count,
-        )
-        .ok_or_else(|| {
-            format!(
-                "AV1 DPB exhausted (all {} slots referenced or pending display)",
+        ) else {
+            if self.has_pending_display() {
+                self.pending_submit = Some(frame);
+                return Ok(SubmitOutcome::NeedDrainOne);
+            }
+            return Err(format!(
+                "AV1 DPB exhausted (all {} slots referenced with no pending display frames)",
                 self.dpb_slot_count
-            )
-        })?;
+            ));
+        };
+
+        let order_hints_quirk = self.ctx.driver.av1_order_hints_quirk();
+        let (ref_name_slot_indices, unique_ref_slots, ref_count) =
+            build_active_refs(hdr.frame_is_intra, &hdr.ref_frame_idx, &self.ref_map)?;
 
         // VUID-09248: apply_grain MUST be 0 if session lacks filmGrainSupport.
         let apply_grain = hdr.film_grain_params.apply_grain && caps.film_grain_supported;
@@ -617,10 +741,6 @@ impl Av1VkDecoder {
         } else {
             None
         };
-
-        let order_hints_quirk = self.ctx.driver.av1_order_hints_quirk();
-        let (ref_name_slot_indices, unique_ref_slots, ref_count) =
-            build_active_refs(hdr.frame_is_intra, &hdr.ref_frame_idx, &self.ref_map);
 
         let mut expected_frame_id = [0u32; vk::STD_VIDEO_AV1_NUM_REF_FRAMES];
         if seq.frame_id_numbers_present_flag && !hdr.frame_is_intra {
@@ -747,7 +867,16 @@ impl Av1VkDecoder {
         };
 
         let color_meta = build_frame_color_meta(seq, hdr.frame_height);
+        let picture_id = self.alloc_picture_id();
+        // Pin AuxDst across reference lifetime for every showable reference frame: per AV1 §6.8.2,
+        // shown keyframes already have `showable_frame == false`, while shown non-keyframes may
+        // legally be re-displayed later via `show_existing_frame` (and `aux_dst` is `None` on
+        // COINCIDE GPUs without film grain anyway, costing 0 extra VRAM there).
         let pin_aux_on_ref = hdr.showable_frame && hdr.refresh_frame_flags != 0;
+
+        if hdr.frame_is_intra {
+            self.seen_intra = true;
+        }
 
         if hdr.refresh_frame_flags != 0 {
             self.slots[setup_slot as usize] = Some(SlotState {
@@ -756,13 +885,22 @@ impl Av1VkDecoder {
                 current_frame_id: hdr.current_frame_id,
                 vk_ref_info: setup_ref_info,
                 color_meta,
+                picture_id,
             });
             self.apply_ref_map_refresh(hdr.refresh_frame_flags, setup_slot);
         }
 
         let will_show = hdr.show_frame && self.should_emit_spatial_layer(hdr.obu_header.spatial_id);
         if will_show {
-            self.push_ready_picture(target, frame.pts_us, coded_extent, color_meta, out);
+            self.push_ready_picture(
+                target,
+                frame.pts_us,
+                coded_extent,
+                color_meta,
+                picture_id,
+                false,
+                out,
+            );
         } else if let Some(aux_idx) = aux_dst
             && !pin_aux_on_ref
         {
@@ -772,33 +910,22 @@ impl Av1VkDecoder {
         }
 
         self.parser.ref_frame_update(hdr)?;
-        Ok(DecodeStatus::Ok)
+        Ok(SubmitOutcome::Decoded)
     }
-}
 
-impl Drop for Av1VkDecoder {
-    fn drop(&mut self) {
-        // Destroy VkVideoSessionParametersKHR before dropping VideoSession (VUID-07192).
-        self.destroy_session_params();
-    }
-}
-
-impl CodecPipeline for Av1VkDecoder {
-    fn decode_packet(
+    fn decode_obu_slice(
         &mut self,
         data: &[u8],
         pts_us: i64,
+        allow_defer_ok: bool,
         out: &mut Vec<ReadyPicture>,
-    ) -> Result<DecodeStatus, String> {
-        if data.is_empty() {
-            return Ok(DecodeStatus::NeedMoreData);
-        }
-
+    ) -> Result<(CodecStep, Option<usize>), String> {
         let start_out = out.len();
         let mut decoded_any = false;
         let mut offset = 0usize;
 
         while offset < data.len() {
+            let obu_start = offset;
             let obu = match self.parser.read_obu(&data[offset..])? {
                 ObuAction::Process(o) => o,
                 ObuAction::Drop(n) => {
@@ -814,17 +941,49 @@ impl CodecPipeline for Av1VkDecoder {
             if bytes_used == 0 {
                 break;
             }
-            offset = offset.saturating_add(bytes_used);
-
+            let obu_end = offset.saturating_add(bytes_used);
             let obu_type = obu.header.obu_type;
+
+            // Flush any previous multi-TileGroup frame BEFORE parsing a boundary OBU so
+            // a NeedDrain pause never leaves parser state ahead of the deferred tail.
+            let ends_prev_frame = matches!(
+                obu_type,
+                ObuType::SequenceHeader
+                    | ObuType::TemporalDelimiter
+                    | ObuType::FrameHeader
+                    | ObuType::Frame
+            );
+            if ends_prev_frame
+                && let Some(prev) = self.pending.take()
+                && !prev.tile_sizes.is_empty()
+            {
+                match self.submit_pending_frame(prev, out)? {
+                    SubmitOutcome::Decoded => decoded_any = true,
+                    SubmitOutcome::Skipped => {}
+                    SubmitOutcome::NeedDrainOne => {
+                        let step = if allow_defer_ok && !out.is_empty() {
+                            CodecStep::Ok
+                        } else {
+                            CodecStep::NeedDrain(DrainKind::One)
+                        };
+                        return Ok((step, Some(obu_start)));
+                    }
+                    SubmitOutcome::Unsupported(reason) => {
+                        return Ok((CodecStep::Unsupported(reason), None));
+                    }
+                }
+            }
+
+            offset = obu_end;
+
             let is_decode_obu = matches!(
                 obu_type,
                 ObuType::Frame | ObuType::FrameHeader | ObuType::TileGroup
             );
 
             if is_decode_obu {
-                if self.unsupported {
-                    return Ok(DecodeStatus::Unsupported);
+                if let Some(reason) = &self.unsupported_reason {
+                    return Ok((CodecStep::Unsupported(reason.clone()), None));
                 }
                 if self.seq_header.is_none() {
                     continue;
@@ -844,43 +1003,29 @@ impl CodecPipeline for Av1VkDecoder {
                     let seq = (*rc_seq).clone();
                     drop(rc_seq);
 
-                    if let Some(prev) = self.pending.take()
-                        && !prev.tile_sizes.is_empty()
-                    {
-                        if self.submit_pending_frame(prev, out)? == DecodeStatus::Unsupported {
-                            self.unsupported = true;
-                            return Ok(DecodeStatus::Unsupported);
+                    match self.handle_sequence_header(seq)? {
+                        SeqOutcome::Ready => {}
+                        SeqOutcome::NeedDrainAll => {
+                            let tail = (offset < data.len()).then_some(offset);
+                            let step = if allow_defer_ok && !out.is_empty() {
+                                CodecStep::Ok
+                            } else {
+                                CodecStep::NeedDrain(DrainKind::All)
+                            };
+                            return Ok((step, tail));
                         }
-                        decoded_any = true;
-                    }
-                    if !self.handle_sequence_header(seq)? {
-                        return Ok(DecodeStatus::Unsupported);
+                        SeqOutcome::Unsupported(reason) => {
+                            return Ok((CodecStep::Unsupported(reason), None));
+                        }
                     }
                 }
-                ParsedObu::TemporalDelimiter => {
-                    if let Some(prev) = self.pending.take()
-                        && !prev.tile_sizes.is_empty()
-                    {
-                        if self.submit_pending_frame(prev, out)? == DecodeStatus::Unsupported {
-                            self.unsupported = true;
-                            return Ok(DecodeStatus::Unsupported);
-                        }
-                        decoded_any = true;
-                    }
-                }
+                ParsedObu::TemporalDelimiter => {}
                 ParsedObu::FrameHeader(fh) => {
-                    if let Some(prev) = self.pending.take()
-                        && !prev.tile_sizes.is_empty()
-                    {
-                        if self.submit_pending_frame(prev, out)? == DecodeStatus::Unsupported {
-                            self.unsupported = true;
-                            return Ok(DecodeStatus::Unsupported);
-                        }
-                        decoded_any = true;
-                    }
                     if fh.show_existing_frame {
-                        self.handle_show_existing_frame(&fh, pts_us, out)?;
-                        decoded_any = true;
+                        if self.seen_intra {
+                            self.handle_show_existing_frame(&fh, pts_us, out)?;
+                            decoded_any = true;
+                        }
                     } else {
                         self.pending = Some(PendingFrame::new(fh, pts_us));
                     }
@@ -892,34 +1037,51 @@ impl CodecPipeline for Av1VkDecoder {
                         );
                     };
                     cur.append_tile_group(&tg)?;
-                    if cur.is_complete() {
-                        let done = self.pending.take().unwrap();
-                        if self.submit_pending_frame(done, out)? == DecodeStatus::Unsupported {
-                            self.unsupported = true;
-                            return Ok(DecodeStatus::Unsupported);
+                    if cur.is_complete()
+                        && let Some(done) = self.pending.take()
+                    {
+                        match self.submit_pending_frame(done, out)? {
+                            SubmitOutcome::Decoded => decoded_any = true,
+                            SubmitOutcome::Skipped => {}
+                            SubmitOutcome::NeedDrainOne => {
+                                let tail = (offset < data.len()).then_some(offset);
+                                let step = if allow_defer_ok && !out.is_empty() {
+                                    CodecStep::Ok
+                                } else {
+                                    CodecStep::NeedDrain(DrainKind::One)
+                                };
+                                return Ok((step, tail));
+                            }
+                            SubmitOutcome::Unsupported(reason) => {
+                                return Ok((CodecStep::Unsupported(reason), None));
+                            }
                         }
-                        decoded_any = true;
                     }
                 }
                 ParsedObu::Frame(frame) => {
-                    if let Some(prev) = self.pending.take()
-                        && !prev.tile_sizes.is_empty()
-                        && self.submit_pending_frame(prev, out)? == DecodeStatus::Unsupported
-                    {
-                        self.unsupported = true;
-                        return Ok(DecodeStatus::Unsupported);
-                    }
                     let mut pf = PendingFrame::new(frame.header, pts_us);
                     pf.append_tile_group(&frame.tile_group)?;
-                    if self.submit_pending_frame(pf, out)? == DecodeStatus::Unsupported {
-                        self.unsupported = true;
-                        return Ok(DecodeStatus::Unsupported);
+                    match self.submit_pending_frame(pf, out)? {
+                        SubmitOutcome::Decoded => decoded_any = true,
+                        SubmitOutcome::Skipped => {}
+                        SubmitOutcome::NeedDrainOne => {
+                            let tail = (offset < data.len()).then_some(offset);
+                            let step = if allow_defer_ok && !out.is_empty() {
+                                CodecStep::Ok
+                            } else {
+                                CodecStep::NeedDrain(DrainKind::One)
+                            };
+                            return Ok((step, tail));
+                        }
+                        SubmitOutcome::Unsupported(reason) => {
+                            return Ok((CodecStep::Unsupported(reason), None));
+                        }
                     }
-                    decoded_any = true;
                 }
                 ParsedObu::TileList => {
-                    self.unsupported = true;
-                    return Ok(DecodeStatus::Unsupported);
+                    let reason = "Vulkan Video av1: TileList OBU is unsupported".to_owned();
+                    self.unsupported_reason = Some(reason.clone());
+                    return Ok((CodecStep::Unsupported(reason), None));
                 }
                 ParsedObu::Metadata
                 | ParsedObu::RedundantFrameHeader
@@ -934,33 +1096,163 @@ impl CodecPipeline for Av1VkDecoder {
             }
         }
 
-        // Keep any incomplete FrameHeader / multi-TileGroup frame across packet boundaries;
-        // complete frames are submitted immediately upon the final TileGroup, Frame OBU, or
-        // next frame/temporal/sequence boundary.
-
-        if self.unsupported {
-            Ok(DecodeStatus::Unsupported)
+        if let Some(reason) = &self.unsupported_reason {
+            Ok((CodecStep::Unsupported(reason.clone()), None))
         } else if out.len() > start_out || decoded_any {
-            Ok(DecodeStatus::Ok)
+            Ok((CodecStep::Ok, None))
         } else {
-            Ok(DecodeStatus::NeedMoreData)
+            Ok((CodecStep::NeedMoreData, None))
+        }
+    }
+}
+
+impl Drop for Av1VkDecoder {
+    fn drop(&mut self) {
+        // Destroy VkVideoSessionParametersKHR before dropping VideoSession (VUID-07192).
+        self.destroy_session_params();
+    }
+}
+
+impl CodecPipeline for Av1VkDecoder {
+    fn decode_packet(
+        &mut self,
+        data: &[u8],
+        pts_us: i64,
+        out: &mut Vec<ReadyPicture>,
+    ) -> Result<CodecStep, String> {
+        if data.is_empty() {
+            return Ok(CodecStep::NeedMoreData);
+        }
+
+        if self.has_deferred() {
+            self.deferred_packets.push_back((data.to_vec(), pts_us));
+            return self.continue_deferred(out);
+        }
+
+        let (step, tail_off) = self.decode_obu_slice(data, pts_us, true, out)?;
+        if let Some(off) = tail_off
+            && off < data.len()
+        {
+            self.deferred_packets
+                .push_back((data[off..].to_vec(), pts_us));
+        }
+        Ok(step)
+    }
+
+    fn continue_deferred(&mut self, out: &mut Vec<ReadyPicture>) -> Result<CodecStep, String> {
+        let mut decoded_any = false;
+
+        if let Some(frame) = self.pending_submit.take() {
+            match self.submit_pending_frame(frame, out)? {
+                SubmitOutcome::Decoded => decoded_any = true,
+                SubmitOutcome::Skipped => {}
+                SubmitOutcome::NeedDrainOne => {
+                    return Ok(
+                        if self.deferred_packets.is_empty()
+                            && self.pending_seq.is_none()
+                            && !out.is_empty()
+                        {
+                            CodecStep::Ok
+                        } else {
+                            CodecStep::NeedDrain(DrainKind::One)
+                        },
+                    );
+                }
+                SubmitOutcome::Unsupported(reason) => {
+                    self.pending_seq = None;
+                    self.deferred_packets.clear();
+                    return Ok(CodecStep::Unsupported(reason));
+                }
+            }
+        }
+
+        if let Some(seq) = self.pending_seq.take() {
+            match self.handle_sequence_header(seq)? {
+                SeqOutcome::Ready => {}
+                SeqOutcome::NeedDrainAll => {
+                    return Ok(if self.deferred_packets.is_empty() && !out.is_empty() {
+                        CodecStep::Ok
+                    } else {
+                        CodecStep::NeedDrain(DrainKind::All)
+                    });
+                }
+                SeqOutcome::Unsupported(reason) => {
+                    self.deferred_packets.clear();
+                    return Ok(CodecStep::Unsupported(reason));
+                }
+            }
+        }
+
+        while let Some((buf, pts_us)) = self.deferred_packets.pop_front() {
+            let allow_defer_ok = self.deferred_packets.is_empty();
+            let (step, tail_off) = self.decode_obu_slice(&buf, pts_us, allow_defer_ok, out)?;
+            let mut paused_tail = false;
+            if let Some(off) = tail_off
+                && off < buf.len()
+            {
+                self.deferred_packets
+                    .push_front((buf[off..].to_vec(), pts_us));
+                paused_tail = true;
+            }
+            match step {
+                CodecStep::Ok => {
+                    decoded_any = true;
+                    if paused_tail || self.pending_submit.is_some() || self.pending_seq.is_some() {
+                        return Ok(CodecStep::Ok);
+                    }
+                }
+                CodecStep::NeedMoreData => {}
+                CodecStep::NeedDrain(kind) => return Ok(CodecStep::NeedDrain(kind)),
+                CodecStep::Unsupported(reason) => {
+                    self.deferred_packets.clear();
+                    return Ok(CodecStep::Unsupported(reason));
+                }
+            }
+        }
+
+        if decoded_any {
+            Ok(CodecStep::Ok)
+        } else {
+            Ok(CodecStep::NeedMoreData)
         }
     }
 
-    fn flush(&mut self, out: &mut Vec<ReadyPicture>) -> Result<(), String> {
+    fn has_deferred(&self) -> bool {
+        self.pending_submit.is_some()
+            || self.pending_seq.is_some()
+            || !self.deferred_packets.is_empty()
+    }
+
+    fn flush(&mut self, out: &mut Vec<ReadyPicture>) -> Result<CodecStep, String> {
+        if self.has_deferred() {
+            return self.continue_deferred(out);
+        }
         if let Some(rem) = self.pending.take()
             && !rem.tile_sizes.is_empty()
         {
-            let _ = self.submit_pending_frame(rem, out)?;
+            match self.submit_pending_frame(rem, out)? {
+                SubmitOutcome::Decoded => return Ok(CodecStep::Ok),
+                SubmitOutcome::Skipped => return Ok(CodecStep::NeedMoreData),
+                SubmitOutcome::NeedDrainOne => {
+                    return Ok(CodecStep::NeedDrain(DrainKind::One));
+                }
+                SubmitOutcome::Unsupported(reason) => {
+                    return Ok(CodecStep::Unsupported(reason));
+                }
+            }
         }
-        Ok(())
+        Ok(CodecStep::Ok)
     }
 
     fn reset(&mut self) -> Result<(), String> {
         self.pending = None;
+        self.pending_seq = None;
+        self.pending_submit = None;
+        self.deferred_packets.clear();
         self.clear_dpb_tracking();
+        self.seen_intra = false;
         self.awaiting_keyframe = true;
-        self.unsupported = false;
+        self.unsupported_reason = None;
         self.parser
             .reset_preserving_sequence(self.seq_header.as_ref());
 
@@ -1034,6 +1326,8 @@ fn build_profile_spec(seq: &SequenceHeaderObu) -> Option<VideoProfileSpec> {
         }
     };
     let bd_flag = VideoProfileSpec::bit_depth_flag(bit_depth_value(seq.bit_depth)).ok()?;
+    // VUID-VkVideoProfileInfoKHR-chromaSubsampling-07013: monochrome requires chromaBitDepth == 0.
+    let chroma_bit_depth = if cc.mono_chrome { 0 } else { bd_flag };
     Some(VideoProfileSpec {
         codec: CodecProfile::Av1 {
             profile: map_av1_profile(seq.seq_profile),
@@ -1041,7 +1335,7 @@ fn build_profile_spec(seq: &SequenceHeaderObu) -> Option<VideoProfileSpec> {
         },
         chroma_subsampling,
         luma_bit_depth: bd_flag,
-        chroma_bit_depth: bd_flag,
+        chroma_bit_depth,
     })
 }
 
@@ -1089,7 +1383,12 @@ fn build_frame_color_meta(seq: &SequenceHeaderObu, frame_height: u32) -> FrameCo
     let matrix = if cc.mono_chrome {
         ColorMatrix::Mono
     } else {
-        ColorMatrix::from_h273(cc.matrix_coefficients as u8, frame_height)
+        let m = ColorMatrix::from_h273(cc.matrix_coefficients as u8, frame_height);
+        if m == ColorMatrix::Identity && (sub_x != 1 || sub_y != 1) {
+            ColorMatrix::from_h273(2, frame_height)
+        } else {
+            m
+        }
     };
     let siting = match cc.chroma_sample_position {
         ChromaSamplePosition::Colocated => ChromaSiting::TopLeft,
@@ -1547,35 +1846,42 @@ fn pick_free_dpb_slot(
 
 /// Build `reference_name_slot_indices[7]` and the deduplicated active DPB slot list
 /// satisfying the strict bijection required by `VUID-09262` and `VUID-09263`.
+///
+/// Returns `Err` if a non-intra frame references an unpopulated logical reference slot
+/// instead of silently submitting `-1`.
 fn build_active_refs(
     frame_is_intra: bool,
     ref_frame_idx: &[u8; av1p::REFS_PER_FRAME],
     ref_map: &[Option<u32>; av1p::NUM_REF_FRAMES],
-) -> (
-    [i32; vk::VK_MAX_VIDEO_AV1_REFERENCES_PER_FRAME_KHR],
-    [u32; av1p::REFS_PER_FRAME],
-    usize,
-) {
+) -> Result<
+    (
+        [i32; vk::VK_MAX_VIDEO_AV1_REFERENCES_PER_FRAME_KHR],
+        [u32; av1p::REFS_PER_FRAME],
+        usize,
+    ),
+    String,
+> {
     let mut slot_indices = [-1i32; vk::VK_MAX_VIDEO_AV1_REFERENCES_PER_FRAME_KHR];
     let mut unique_slots = [0u32; av1p::REFS_PER_FRAME];
     let mut unique_count = 0usize;
 
     if frame_is_intra {
-        return (slot_indices, unique_slots, 0);
+        return Ok((slot_indices, unique_slots, 0));
     }
 
     for i in 0..av1p::REFS_PER_FRAME {
         let ref_idx = ref_frame_idx[i] as usize;
-        if let Some(dpb_slot) = ref_map.get(ref_idx).copied().flatten() {
-            slot_indices[i] = dpb_slot as i32;
-            if !unique_slots[..unique_count].contains(&dpb_slot) {
-                unique_slots[unique_count] = dpb_slot;
-                unique_count += 1;
-            }
+        let dpb_slot = ref_map.get(ref_idx).copied().flatten().ok_or_else(|| {
+            format!("AV1 inter frame references unpopulated logical ref slot {ref_idx}")
+        })?;
+        slot_indices[i] = dpb_slot as i32;
+        if !unique_slots[..unique_count].contains(&dpb_slot) {
+            unique_slots[unique_count] = dpb_slot;
+            unique_count += 1;
         }
     }
 
-    (slot_indices, unique_slots, unique_count)
+    Ok((slot_indices, unique_slots, unique_count))
 }
 
 #[cfg(test)]
@@ -1994,33 +2300,39 @@ mod tests {
 
     #[test]
     fn active_refs_bijection_and_intra_only_clears_refs() {
-        let ref_map = [
+        let ref_map_full = [
             Some(2),
             Some(2),
             Some(5),
             Some(7),
             Some(2),
-            None,
+            Some(4),
             Some(1),
             Some(8),
         ];
         let ref_idx = [0, 1, 2, 3, 4, 5, 6];
 
-        // Intra-only frame MUST clear all refs even when ref_map is populated.
-        let (intra_slots, _, intra_cnt) = build_active_refs(true, &ref_idx, &ref_map);
+        // Intra-only frame MUST clear all refs even when ref_map has unpopulated slots.
+        let mut ref_map_partial = ref_map_full;
+        ref_map_partial[5] = None;
+        let (intra_slots, _, intra_cnt) = build_active_refs(true, &ref_idx, &ref_map_partial)
+            .expect("intra frame ignores ref_map");
         assert_eq!(intra_slots, [-1; 7]);
         assert_eq!(intra_cnt, 0);
 
-        // Inter frame deduplicates aliased slots (2 appears 3 times -> listed once) and skips None.
-        let (inter_slots, unique, cnt) = build_active_refs(false, &ref_idx, &ref_map);
-        assert_eq!(inter_slots, [2, 2, 5, 7, 2, -1, 1]);
-        assert_eq!(&unique[..cnt], &[2, 5, 7, 1]);
+        // Inter frame referencing an unpopulated slot MUST return Err instead of passing -1.
+        assert!(build_active_refs(false, &ref_idx, &ref_map_partial).is_err());
+
+        // Inter frame deduplicates aliased slots (2 appears 3 times -> listed once).
+        let (inter_slots, unique, cnt) =
+            build_active_refs(false, &ref_idx, &ref_map_full).expect("all refs populated");
+        assert_eq!(inter_slots, [2, 2, 5, 7, 2, 4, 1]);
+        assert_eq!(&unique[..cnt], &[2, 5, 7, 4, 1]);
 
         // Every non-negative slot_index appears in unique_slots and vice versa (VUID-09262/09263).
         for &s in &inter_slots {
-            if s >= 0 {
-                assert!(unique[..cnt].contains(&(s as u32)));
-            }
+            assert!(s >= 0);
+            assert!(unique[..cnt].contains(&(s as u32)));
         }
         for &u in &unique[..cnt] {
             assert!(inter_slots.contains(&(u as i32)));
@@ -2095,13 +2407,28 @@ mod tests {
         assert_eq!(meta.matrix, ColorMatrix::Bt2020);
         assert_eq!(meta.siting, ChromaSiting::TopLeft);
 
-        // Monochrome takes precedence over subsampling_x/y = true.
+        // Non-4:4:4 streams with Identity matrix_coefficients must NOT emit ColorMatrix::Identity.
+        let mut seq_id420 = seq.clone();
+        seq_id420.color_config.matrix_coefficients = av1p::MatrixCoefficients::Identity;
+        assert_eq!(
+            build_frame_color_meta(&seq_id420, 1080).matrix,
+            ColorMatrix::Bt709
+        );
+        seq_id420.color_config.subsampling_x = false;
+        seq_id420.color_config.subsampling_y = false;
+        assert_eq!(
+            build_frame_color_meta(&seq_id420, 1080).matrix,
+            ColorMatrix::Identity
+        );
+
+        // Monochrome takes precedence over subsampling_x/y = true and sets chroma_bit_depth = 0 (VUID-07013).
         seq.color_config.mono_chrome = true;
         let mono_spec = build_profile_spec(&seq).expect("mono profile");
         assert_eq!(
             mono_spec.chroma_subsampling,
             vk::VK_VIDEO_CHROMA_SUBSAMPLING_MONOCHROME_BIT_KHR
         );
+        assert_eq!(mono_spec.chroma_bit_depth, 0);
         let mono_meta = build_frame_color_meta(&seq, 1080);
         assert_eq!(mono_meta.sub_x, 1);
         assert_eq!(mono_meta.sub_y, 1);
@@ -2207,6 +2534,8 @@ mod tests {
             dst_format: vk::VK_FORMAT_G8_B8R8_2PLANE_420_UNORM,
             dpb_supports_sampled: true,
             dst_supports_sampled: true,
+            dpb_supports_transfer_src: true,
+            dst_supports_transfer_src: true,
             film_grain_supported: true,
             use_distinct: false,
             use_layered_dpb: false,
@@ -2508,5 +2837,54 @@ mod tests {
         assert_eq!(pf.bitstream, vec![0x11, 0x22, 0x33, 0x44, 0x55]);
         assert_eq!(pf.tile_offsets, vec![0, 2]);
         assert_eq!(pf.tile_sizes, vec![2, 3]);
+    }
+
+    #[test]
+    fn resolve_show_existing_slot_preserves_picture_id_and_aux_target() {
+        let meta = FrameColorMeta {
+            sub_x: 2,
+            sub_y: 2,
+            bit_depth: 8,
+            full_range: false,
+            matrix: ColorMatrix::Bt709,
+            siting: ChromaSiting::Left,
+        };
+        let mut ref_map = [None; av1p::NUM_REF_FRAMES];
+        let mut slots = [None; AV1_MAX_DPB_SLOTS];
+        ref_map[0] = Some(2);
+        slots[2] = Some(SlotState {
+            aux_dst: None,
+            coded_extent: vk::VkExtent2D {
+                width: 1920,
+                height: 1080,
+            },
+            current_frame_id: 0,
+            vk_ref_info: vk::StdVideoDecodeAV1ReferenceInfo::default(),
+            color_meta: meta,
+            picture_id: 17,
+        });
+
+        // COINCIDE resolves to DpbSlot(2) carrying picture_id=17.
+        let (slot, target, st) = resolve_show_existing_slot(&ref_map, &slots, 0, false).unwrap();
+        assert_eq!(slot, 2);
+        assert_eq!(target, DisplayTarget::DpbSlot(2));
+        assert_eq!(st.picture_id, 17);
+
+        // DISTINCT without pinned AuxDst must fail cleanly.
+        assert!(resolve_show_existing_slot(&ref_map, &slots, 0, true).is_err());
+
+        // Pinning AuxDst(4) (film grain or DISTINCT) resolves to AuxDst(4) with updated picture_id.
+        slots[2] = Some(SlotState {
+            aux_dst: Some(4),
+            picture_id: 18,
+            ..st
+        });
+        let (slot2, target2, st2) = resolve_show_existing_slot(&ref_map, &slots, 0, true).unwrap();
+        assert_eq!(slot2, 2);
+        assert_eq!(target2, DisplayTarget::AuxDst(4));
+        assert_eq!(st2.picture_id, 18);
+
+        // Empty logical reference slot returns Err.
+        assert!(resolve_show_existing_slot(&ref_map, &slots, 1, false).is_err());
     }
 }

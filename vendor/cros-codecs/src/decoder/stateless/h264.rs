@@ -2,23 +2,13 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-#[cfg(any(test, fuzzing))]
-mod dummy;
-#[cfg(feature = "v4l2")]
-mod v4l2;
-#[cfg(feature = "vaapi")]
-mod vaapi;
-
 use std::collections::btree_map::Entry;
+use std::fmt;
 use std::io::Cursor;
-use std::os::fd::AsFd;
-use std::os::fd::BorrowedFd;
 use std::rc::Rc;
 
-use anyhow::anyhow;
-use anyhow::Context;
-use log::debug;
-use thiserror::Error;
+use crate::error::{bail, err, AnyResult, Context};
+use crate::log::debug;
 
 use crate::codec::h264::dpb::Dpb;
 use crate::codec::h264::dpb::DpbEntry;
@@ -132,6 +122,12 @@ pub trait StatelessH264DecoderBackend:
     /// This call will assign the ownership of the BackendHandle to the Picture
     /// and then assign the ownership of the Picture to the Handle.
     fn submit_picture(&mut self, picture: Self::Picture) -> StatelessBackendResult<Self::Handle>;
+
+    /// Optional `(max_dpb_frames, max_num_reorder_frames)` override for `sps`.
+    /// Returning `None` uses the spec-derived limits from `sps`.
+    fn dpb_limits(&self, _sps: &Sps) -> Option<(usize, usize)> {
+        None
+    }
 }
 
 /// Keeps track of the last values seen for negotiation purposes.
@@ -311,19 +307,35 @@ impl StatelessCodec for H264 {
     type DecoderState<H: DecodedHandle, P> = H264DecoderState<H, P>;
 }
 
-#[derive(Debug, Error)]
+#[derive(Debug)]
 enum FindFirstFieldError {
-    #[error("expected complementary field {0:?}, got {1:?}")]
     ExpectedComplementaryField(Field, Field),
-    #[error("the previous field's frame_num value {0} differs from the current one's {1}")]
     FrameNumDiffers(u32, u32),
 }
+
+impl fmt::Display for FindFirstFieldError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ExpectedComplementaryField(a, b) => {
+                write!(f, "expected complementary field {a:?}, got {b:?}")
+            }
+            Self::FrameNumDiffers(a, b) => {
+                write!(
+                    f,
+                    "the previous field's frame_num value {a} differs from the current one's {b}"
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for FindFirstFieldError {}
 
 impl<H, P> H264DecoderState<H, P>
 where
     H: DecodedHandle + Clone,
 {
-    fn compute_pic_order_count(&mut self, pic: &mut PictureData, sps: &Sps) -> anyhow::Result<()> {
+    fn compute_pic_order_count(&mut self, pic: &mut PictureData, sps: &Sps) -> AnyResult<()> {
         match pic.pic_order_cnt_type {
             // Spec 8.2.1.1
             0 => {
@@ -403,7 +415,7 @@ where
 
                 if abs_frame_num > 0 {
                     if sps.num_ref_frames_in_pic_order_cnt_cycle == 0 {
-                        return Err(anyhow!("Invalid num_ref_frames_in_pic_order_cnt_cycle"));
+                        return Err(err!("Invalid num_ref_frames_in_pic_order_cnt_cycle"));
                     }
 
                     let pic_order_cnt_cycle_cnt =
@@ -470,7 +482,7 @@ where
                 }
             }
 
-            _ => return Err(anyhow!("Invalid pic_order_cnt_type: {}", sps.pic_order_cnt_type)),
+            _ => return Err(err!("Invalid pic_order_cnt_type: {}", sps.pic_order_cnt_type)),
         }
 
         match pic.field {
@@ -565,7 +577,7 @@ where
         rplm: &RefPicListModification,
         pic_num_lx_pred: &mut i32,
         ref_idx_lx: &mut usize,
-    ) -> anyhow::Result<()> {
+    ) -> AnyResult<()> {
         let pic_num_lx_no_wrap;
         let abs_diff_pic_num = rplm.abs_diff_pic_num_minus1 as i32 + 1;
         let modification_of_pic_nums_idc = rplm.modification_of_pic_nums_idc;
@@ -583,7 +595,7 @@ where
                 pic_num_lx_no_wrap = *pic_num_lx_pred + abs_diff_pic_num;
             }
         } else {
-            anyhow::bail!(
+            bail!(
                 "unexpected value for modification_of_pic_nums_idc {:?}",
                 rplm.modification_of_pic_nums_idc
             );
@@ -602,7 +614,7 @@ where
             .with_context(|| format!("No ShortTerm reference found with pic_num {}", pic_num_lx))?;
 
         if *ref_idx_lx >= ref_pic_list_x.len() {
-            anyhow::bail!("invalid ref_idx_lx index");
+            bail!("invalid ref_idx_lx index");
         }
         ref_pic_list_x.insert(*ref_idx_lx, handle);
         *ref_idx_lx += 1;
@@ -636,7 +648,7 @@ where
         max_long_term_frame_idx: MaxLongTermFrameIdx,
         rplm: &RefPicListModification,
         ref_idx_lx: &mut usize,
-    ) -> anyhow::Result<()> {
+    ) -> AnyResult<()> {
         let long_term_pic_num = rplm.long_term_pic_num;
 
         let handle =
@@ -645,7 +657,7 @@ where
             })?;
 
         if *ref_idx_lx >= ref_pic_list_x.len() {
-            anyhow::bail!("invalid ref_idx_lx index");
+            bail!("invalid ref_idx_lx index");
         }
         ref_pic_list_x.insert(*ref_idx_lx, handle);
         *ref_idx_lx += 1;
@@ -677,7 +689,7 @@ where
         hdr: &SliceHeader,
         ref_pic_list_type: RefPicList,
         ref_pic_list_indices: &[usize],
-    ) -> anyhow::Result<DpbPicRefList<H>> {
+    ) -> AnyResult<DpbPicRefList<H>> {
         let (ref_pic_list_modification_flag_lx, num_ref_idx_lx_active_minus1, rplm) =
             match ref_pic_list_type {
                 RefPicList::RefPicList0 => (
@@ -730,7 +742,7 @@ where
                     &mut ref_idx_lx,
                 )?,
                 3 => break,
-                _ => anyhow::bail!("unexpected modification_of_pic_nums_idc {:?}", idc),
+                _ => bail!("unexpected modification_of_pic_nums_idc {:?}", idc),
             }
         }
 
@@ -744,7 +756,7 @@ where
         cur_pic: &PictureData,
         hdr: &SliceHeader,
         ref_pic_lists: &ReferencePicLists,
-    ) -> anyhow::Result<RefPicLists<H>> {
+    ) -> AnyResult<RefPicLists<H>> {
         let ref_pic_list0 = match hdr.slice_type {
             SliceType::P | SliceType::Sp => self.modify_ref_pic_list(
                 cur_pic,
@@ -794,7 +806,7 @@ where
         Ok(())
     }
 
-    fn reference_pic_marking(&mut self, pic: &mut PictureData, sps: &Sps) -> anyhow::Result<()> {
+    fn reference_pic_marking(&mut self, pic: &mut PictureData, sps: &Sps) -> AnyResult<()> {
         /* 8.2.5.1 */
         if matches!(pic.is_idr, IsIdr::Yes { .. }) {
             self.dpb.mark_all_as_unused_for_ref();
@@ -821,14 +833,22 @@ where
     }
 
     // Apply the parameters of `sps` to the decoding state.
-    fn apply_sps(&mut self, sps: &Sps) {
+    fn apply_sps(&mut self, sps: &Sps, override_limits: Option<(usize, usize)>) {
         self.negotiation_info = NegotiationInfo::from(sps);
 
-        let max_dpb_frames = sps.max_dpb_frames();
         let interlaced = !sps.frame_mbs_only_flag;
-        let max_num_order_frames = sps.max_num_order_frames() as usize;
-        let max_num_reorder_frames =
-            if max_num_order_frames > max_dpb_frames { 0 } else { max_num_order_frames };
+        let (max_dpb_frames, max_num_reorder_frames) = if let Some((dpb, reorder)) = override_limits
+        {
+            let dpb = dpb.max(1).min(16);
+            let reorder = if reorder > dpb { dpb } else { reorder };
+            (dpb, reorder)
+        } else {
+            let max_dpb_frames = sps.max_dpb_frames();
+            let max_num_order_frames = sps.max_num_order_frames() as usize;
+            let max_num_reorder_frames =
+                if max_num_order_frames > max_dpb_frames { 0 } else { max_num_order_frames };
+            (max_dpb_frames, max_num_reorder_frames)
+        };
 
         self.dpb.set_limits(max_dpb_frames, max_num_reorder_frames);
         self.dpb.set_interlaced(interlaced);
@@ -840,12 +860,20 @@ where
     B: StatelessH264DecoderBackend,
     B::Handle: Clone,
 {
+    /// Dynamically update the H.264 DPB capacity and reorder limit (e.g. when growing a
+    /// tightly-sized Vulkan Video session to the full level DPB size).
+    pub fn set_dpb_limits(&mut self, max_num_pics: usize, max_num_order_frames: usize) {
+        let dpb = max_num_pics.max(1).min(16);
+        let reorder = if max_num_order_frames > dpb { dpb } else { max_num_order_frames };
+        self.codec.dpb.set_limits(dpb, reorder);
+    }
+
     fn negotiation_possible(sps: &Sps, old_negotiation_info: &NegotiationInfo) -> bool {
         let negotiation_info = NegotiationInfo::from(sps);
         *old_negotiation_info != negotiation_info
     }
 
-    fn renegotiate_if_needed(&mut self, sps: &Rc<Sps>) -> anyhow::Result<()> {
+    fn renegotiate_if_needed(&mut self, sps: &Rc<Sps>) -> AnyResult<()> {
         if Self::negotiation_possible(sps, &self.codec.negotiation_info) {
             // Make sure all the frames we decoded so far are in the ready queue.
             self.drain()?;
@@ -858,12 +886,13 @@ where
 
     // Apply the parameters of `sps` to the decoder.
     fn apply_sps(&mut self, sps: &Sps) {
-        self.codec.apply_sps(sps);
+        let override_limits = self.backend.dpb_limits(sps);
+        self.codec.apply_sps(sps, override_limits);
 
         self.coded_resolution = Resolution::from((sps.width(), sps.height()));
     }
 
-    fn drain(&mut self) -> anyhow::Result<()> {
+    fn drain(&mut self) -> AnyResult<()> {
         // Finish the current picture if there is one pending.
         if let Some(cur_pic) = self.codec.current_pic.take() {
             self.finish_picture(cur_pic)?;
@@ -883,7 +912,7 @@ where
         }
     }
 
-    fn finish_picture(&mut self, pic: CurrentPicState<B::Picture>) -> anyhow::Result<()> {
+    fn finish_picture(&mut self, pic: CurrentPicState<B::Picture>) -> AnyResult<()> {
         debug!("Finishing picture POC {:?}", pic.pic.pic_order_cnt);
 
         // Submit the picture to the backend.
@@ -948,7 +977,7 @@ where
         sps: &Sps,
         frame_num: u32,
         timestamp: u64,
-    ) -> anyhow::Result<()> {
+    ) -> AnyResult<()> {
         if self.codec.dpb.is_empty() {
             return Ok(());
         }
@@ -956,7 +985,7 @@ where
         debug!("frame_num gap detected.");
 
         if !sps.gaps_in_frame_num_value_allowed_flag {
-            return Err(anyhow!(
+            return Err(err!(
                 "Invalid frame_num: {}. Assuming unintentional loss of pictures",
                 frame_num
             ));
@@ -999,7 +1028,7 @@ where
         sps: &Sps,
         first_field: Option<&RcPictureData>,
         timestamp: u64,
-    ) -> anyhow::Result<PictureData> {
+    ) -> AnyResult<PictureData> {
         let mut pic = PictureData::new_from_slice(slice, sps, timestamp, first_field);
         self.codec.compute_pic_order_count(&mut pic, sps)?;
 
@@ -1115,7 +1144,7 @@ where
                     Entry::Occupied(mut current_macroblock) => {
                         let current_macroblock = current_macroblock.get_mut();
                         if slice.header.first_mb_in_slice >= *current_macroblock {
-                            log::trace!("first_mb_in_slice does not increase monotically, expect corrupted output");
+                            crate::log::trace!("first_mb_in_slice does not increase monotically, expect corrupted output");
                         }
                         *current_macroblock = slice.header.first_mb_in_slice;
                     }
@@ -1123,7 +1152,7 @@ where
             }
             CurrentMacroblockTracking::NonSeparateColorPlane(current_macroblock) => {
                 if slice.header.first_mb_in_slice >= *current_macroblock {
-                    log::trace!(
+                    crate::log::trace!(
                         "first_mb_in_slice does not increase monotically, expect corrupted output"
                     );
                 }
@@ -1137,7 +1166,7 @@ where
         &mut self,
         cur_pic: &mut CurrentPicState<B::Picture>,
         slice: &Slice,
-    ) -> anyhow::Result<()> {
+    ) -> AnyResult<()> {
         self.check_first_mb_in_slice(&mut cur_pic.current_macroblock, slice);
 
         // A slice can technically refer to another PPS.
@@ -1148,7 +1177,7 @@ where
         // Make sure that no negotiation is possible mid-picture. How could it?
         // We'd lose the context with the previous slices on it.
         if Self::negotiation_possible(&cur_pic.pps.sps, &self.codec.negotiation_info) {
-            anyhow::bail!("invalid stream: inter-frame renegotiation requested");
+            bail!("invalid stream: inter-frame renegotiation requested");
         }
 
         let RefPicLists { ref_pic_list0, ref_pic_list1 } =
@@ -1232,8 +1261,8 @@ where
                 self.handle_slice(&mut cur_pic, &slice)?;
                 self.codec.current_pic = Some(cur_pic);
             }
-            other => {
-                debug!("Unsupported NAL unit type {:?}", other,);
+            _other => {
+                debug!("Unsupported NAL unit type {:?}", _other,);
             }
         }
 
@@ -1276,8 +1305,6 @@ where
                 // the format is different, and the decoder is already decoding frames.
                 self.flush()?;
                 self.decoding_state = DecodingState::FlushingForDRC;
-                // Start signaling the awaiting format event to process a format change.
-                self.awaiting_format_event.write(1).unwrap();
                 return Err(DecodeError::CheckEvents);
             }
 
@@ -1324,6 +1351,10 @@ where
 
     fn flush(&mut self) -> Result<(), DecodeError> {
         self.drain()?;
+        self.codec.dpb.clear();
+        self.codec.prev_ref_pic_info = Default::default();
+        self.codec.prev_pic_info = Default::default();
+        self.codec.max_long_term_frame_idx = Default::default();
         self.decoding_state = DecodingState::Reset;
 
         Ok(())
@@ -1340,163 +1371,45 @@ where
     fn stream_info(&self) -> Option<&StreamInfo> {
         self.backend.stream_info()
     }
-
-    fn poll_fd(&self) -> BorrowedFd {
-        self.epoll_fd.0.as_fd()
-    }
 }
 
 #[cfg(test)]
-pub mod tests {
-    use crate::bitstream_utils::NalIterator;
-    use crate::codec::h264::parser::Nalu;
-    use crate::decoder::stateless::h264::H264;
-    use crate::decoder::stateless::tests::test_decode_stream;
-    use crate::decoder::stateless::tests::TestStream;
-    use crate::decoder::stateless::StatelessDecoder;
-    use crate::decoder::BlockingMode;
-    use crate::utils::simple_playback_loop;
-    use crate::utils::simple_playback_loop_owned_frames;
-    use crate::DecodedFormat;
-
-    /// Run `test` using the dummy decoder, in both blocking and non-blocking modes.
-    fn test_decoder_dummy(test: &TestStream, blocking_mode: BlockingMode) {
-        let decoder = StatelessDecoder::<H264, _>::new_dummy(blocking_mode).unwrap();
-
-        test_decode_stream(
-            |d, s, f| {
-                simple_playback_loop(
-                    d,
-                    NalIterator::<Nalu>::new(s),
-                    f,
-                    &mut simple_playback_loop_owned_frames,
-                    DecodedFormat::NV12,
-                    blocking_mode,
-                )
-            },
-            decoder,
-            test,
-            false,
-            false,
-        );
-    }
-
-    /// A 64x64 progressive byte-stream encoded I-frame to make it easier to
-    /// spot errors on the libva trace.
-    /// Encoded with the following GStreamer pipeline:
-    ///
-    /// gst-launch-1.0 videotestsrc num-buffers=1 ! video/x-raw,format=I420,width=64,height=64 ! x264enc ! video/x-h264,profile=constrained-baseline,stream-format=byte-stream ! filesink location="64x64-I.h264"
-    pub const DECODE_64X64_PROGRESSIVE_I: TestStream = TestStream {
-        stream: include_bytes!("../../codec/h264/test_data/64x64-I.h264"),
-        crcs: include_str!("../../codec/h264/test_data/64x64-I.h264.crc"),
-    };
+mod regression_tests {
+    use crate::codec::h264::parser::Sps;
 
     #[test]
-    fn test_64x64_progressive_i_block() {
-        test_decoder_dummy(&DECODE_64X64_PROGRESSIVE_I, BlockingMode::Blocking);
+    fn visible_rectangle_checked_and_no_double_crop() {
+        let mut sps = Sps {
+            chroma_format_idc: 1,
+            frame_mbs_only_flag: true,
+            pic_width_in_mbs_minus1: 119,
+            pic_height_in_map_units_minus1: 67,
+            frame_cropping_flag: true,
+            frame_crop_left_offset: 2,
+            frame_crop_right_offset: 3,
+            frame_crop_top_offset: 1,
+            frame_crop_bottom_offset: 4,
+            ..Default::default()
+        };
+        let r = sps.visible_rectangle();
+        assert_eq!((r.min.x, r.min.y, r.max.x, r.max.y), (4, 2, 1914, 1080));
+        assert_eq!((r.max.x - r.min.x, r.max.y - r.min.y), (1910, 1078));
+
+        // Oversized crop must not underflow
+        sps.frame_crop_left_offset = 5000;
+        let r2 = sps.visible_rectangle();
+        assert_eq!((r2.min.x, r2.min.y, r2.max.x, r2.max.y), (0, 0, 1920, 1088));
     }
 
     #[test]
-    fn test_64x64_progressive_i_nonblock() {
-        test_decoder_dummy(&DECODE_64X64_PROGRESSIVE_I, BlockingMode::NonBlocking);
-    }
-
-    /// A 64x64 progressive byte-stream encoded I-frame and P-frame to make
-    /// it easier to spot errors on the libva trace.
-    /// Encoded with the following GStreamer pipeline:
-    /// gst-launch-1.0 videotestsrc num-buffers=2 ! video/x-raw,format=I420,width=64,height=64 ! x264enc b-adapt=false ! video/x-h264,profile=constrained-baseline,stream-format=byte-stream ! filesink location="64x64-I-P.h264"
-    pub const DECODE_64X64_PROGRESSIVE_I_P: TestStream = TestStream {
-        stream: include_bytes!("../../codec/h264/test_data/64x64-I-P.h264"),
-        crcs: include_str!("../../codec/h264/test_data/64x64-I-P.h264.crc"),
-    };
-
-    #[test]
-    fn test_64x64_progressive_i_p_block() {
-        test_decoder_dummy(&DECODE_64X64_PROGRESSIVE_I_P, BlockingMode::Blocking);
-    }
-
-    #[test]
-    fn test_64x64_progressive_i_p_nonblock() {
-        test_decoder_dummy(&DECODE_64X64_PROGRESSIVE_I_P, BlockingMode::NonBlocking);
-    }
-
-    /// A 64x64 progressive byte-stream encoded I-P-B-P sequence to make it
-    /// easier to it easier to spot errors on the libva trace.
-    /// Encoded with the following GStreamer pipeline:
-    /// gst-launch-1.0 videotestsrc num-buffers=3 ! video/x-raw,format=I420,width=64,height=64 ! x264enc b-adapt=false bframes=1 ! video/x-h264,profile=constrained-baseline,stream-format=byte-stream ! filesink location="64x64-I-P-B-P.h264"
-    pub const DECODE_64X64_PROGRESSIVE_I_P_B_P: TestStream = TestStream {
-        stream: include_bytes!("../../codec/h264/test_data/64x64-I-P-B-P.h264"),
-        crcs: include_str!("../../codec/h264/test_data/64x64-I-P-B-P.h264.crc"),
-    };
-
-    #[test]
-    fn test_64x64_progressive_i_p_b_p_block() {
-        test_decoder_dummy(&DECODE_64X64_PROGRESSIVE_I_P_B_P, BlockingMode::Blocking);
-    }
-
-    #[test]
-    fn test_64x64_progressive_i_p_b_p_nonblock() {
-        test_decoder_dummy(&DECODE_64X64_PROGRESSIVE_I_P_B_P, BlockingMode::NonBlocking);
-    }
-
-    /// A 64x64 progressive byte-stream encoded I-P-B-P sequence to make it
-    /// easier to it easier to spot errors on the libva trace.
-    /// Also tests whether the decoder supports the high profile.
-    ///
-    /// Encoded with the following GStreamer pipeline:
-    /// gst-launch-1.0 videotestsrc num-buffers=3 ! video/x-raw,format=I420,width=64,height=64 ! x264enc b-adapt=false bframes=1 ! video/x-h264,profile=high,stream-format=byte-stream ! filesink location="64x64-I-P-B-P-high.h264"
-    pub const DECODE_64X64_PROGRESSIVE_I_P_B_P_HIGH: TestStream = TestStream {
-        stream: include_bytes!("../../codec/h264/test_data/64x64-I-P-B-P-high.h264"),
-        crcs: include_str!("../../codec/h264/test_data/64x64-I-P-B-P-high.h264.crc"),
-    };
-
-    #[test]
-    fn test_64x64_progressive_i_p_b_p_high_block() {
-        test_decoder_dummy(&DECODE_64X64_PROGRESSIVE_I_P_B_P_HIGH, BlockingMode::Blocking);
-    }
-
-    #[test]
-    fn test_64x64_progressive_i_p_b_p_high_nonblock() {
-        test_decoder_dummy(&DECODE_64X64_PROGRESSIVE_I_P_B_P_HIGH, BlockingMode::NonBlocking);
-    }
-
-    /// Same as Chromium's test-25fps.h264
-    pub const DECODE_TEST_25FPS: TestStream = TestStream {
-        stream: include_bytes!("../../codec/h264/test_data/test-25fps.h264"),
-        crcs: include_str!("../../codec/h264/test_data/test-25fps.h264.crc"),
-    };
-
-    #[test]
-    fn test_25fps_block() {
-        test_decoder_dummy(&DECODE_TEST_25FPS, BlockingMode::Blocking);
-    }
-
-    #[test]
-    fn test_25fps_nonblock() {
-        test_decoder_dummy(&DECODE_TEST_25FPS, BlockingMode::NonBlocking);
-    }
-
-    // Adapted from Chromium's test-25fps.h264. Same file, but encoded as
-    // interlaced instead using the following ffmpeg command:
-    // ffmpeg -i
-    // src/third_party/blink/web_tests/media/content/test-25fps.mp4
-    // -flags +ilme+ildct  -vbsf h264_mp4toannexb -an test-25fps.h264
-    //
-    // This test makes sure that the interlaced logic in the decoder
-    // actually works, specially that "frame splitting" works, as the fields
-    // here were encoded as frames.
-    pub const DECODE_TEST_25FPS_INTERLACED: TestStream = TestStream {
-        stream: include_bytes!("../../codec/h264/test_data/test-25fps-interlaced.h264"),
-        crcs: include_str!("../../codec/h264/test_data/test-25fps-interlaced.h264.crc"),
-    };
-
-    #[test]
-    fn test_25fps_interlaced_block() {
-        test_decoder_dummy(&DECODE_TEST_25FPS_INTERLACED, BlockingMode::Blocking);
-    }
-
-    #[test]
-    fn test_25fps_interlaced_nonblock() {
-        test_decoder_dummy(&DECODE_TEST_25FPS_INTERLACED, BlockingMode::NonBlocking);
+    fn max_dpb_frames_never_below_max_num_ref_frames() {
+        let mut sps = Sps::default();
+        sps.pic_width_in_mbs_minus1 = 79;
+        sps.pic_height_in_map_units_minus1 = 44;
+        sps.max_num_ref_frames = 4;
+        sps.vui_parameters_present_flag = true;
+        sps.vui_parameters.bitstream_restriction_flag = true;
+        sps.vui_parameters.max_dec_frame_buffering = 0;
+        assert_eq!(sps.max_dpb_frames(), 4);
     }
 }

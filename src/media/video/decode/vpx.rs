@@ -20,9 +20,8 @@ use std::path::PathBuf;
 use std::ptr::{null, null_mut};
 use std::time::Duration;
 
-use libloading::Library;
-
-use super::Refusals;
+use super::{CpuSkipGate, Refusals};
+use crate::dl::PinnedLibrary;
 use crate::frame::FrameData;
 use crate::media::video::pipeline::{Codec, DecodedFrame, Decoder, Packet, PipeResult};
 use crate::media::video::yuv::{Chroma, ChromaPlanes, Converter, Matrix, Plane, YuvImage};
@@ -138,7 +137,7 @@ struct Api {
     err_detail: FnErrDetail,
     peek: FnPeek,
     // keep the library loaded while pointers to its functions are alive
-    _lib: Library,
+    _lib: PinnedLibrary,
 }
 
 pub struct VpxDecoder {
@@ -157,32 +156,25 @@ pub struct VpxDecoder {
     /// writes it once
     traced: String,
     conv: Converter,
+    skip_gate: CpuSkipGate,
 }
 
 // The context is only used from the decoder thread.
 unsafe impl Send for VpxDecoder {}
 
-fn open_lib() -> Result<Library, String> {
-    let mut tried = Vec::new();
-    let explicit = std::env::var(ENV_PATH).ok();
+fn open_lib() -> Result<PinnedLibrary, String> {
+    let explicit = std::env::var(ENV_PATH).ok().filter(|s| !s.is_empty());
     // NSC_LIB_VPX: absolute path baked in at build time (Nix: library from the store;
     // on NixOS dlopen by soname won't find it)
-    for name in explicit
+    let candidates: Vec<&str> = explicit
         .iter()
         .map(String::as_str)
-        .chain(option_env!("NSC_LIB_VPX"))
+        .chain(option_env!("NSC_LIB_VPX").filter(|s| !s.is_empty()))
         .chain(CANDIDATES.iter().copied())
-    {
-        // SAFETY: libvpx has no constructors with side effects.
-        match unsafe { Library::new(name) } {
-            Ok(l) => return Ok(l),
-            Err(e) => tried.push(format!("{name}: {e}")),
-        }
-    }
-    Err(format!(
-        "libvpx not found (install the libvpx package or set {ENV_PATH}); tried: {}",
-        tried.join("; ")
-    ))
+        .collect();
+    PinnedLibrary::open_any(&candidates).map_err(|e| {
+        format!("libvpx not found (install the libvpx package or set {ENV_PATH}); tried: {e}")
+    })
 }
 
 impl VpxDecoder {
@@ -200,37 +192,36 @@ impl VpxDecoder {
         let lib = open_lib()?;
         // SAFETY: signatures are from vpx_decoder.h / vp8dx.h.
         let (iface, init, api) = unsafe {
-            let sym = |n: &[u8]| -> Result<*const c_void, String> {
-                lib.get::<*const c_void>(n).map(|s| *s).map_err(|e| {
-                    format!(
-                        "libvpx: missing {}: {e}",
-                        String::from_utf8_lossy(&n[..n.len() - 1])
-                    )
-                })
-            };
-            let iface_fn: FnIface = std::mem::transmute(sym(if vp9 {
-                b"vpx_codec_vp9_dx\0"
+            let iface_name = if vp9 {
+                c"vpx_codec_vp9_dx"
             } else {
-                b"vpx_codec_vp8_dx\0"
-            })?);
-            let init: FnInit = std::mem::transmute(sym(b"vpx_codec_dec_init_ver\0")?);
+                c"vpx_codec_vp8_dx"
+            };
+            let iface_fn: FnIface = lib
+                .sym(iface_name)
+                .map_err(|e| format!("libvpx: missing {}: {e}", iface_name.to_string_lossy()))?;
+            let init: FnInit = lib
+                .sym(c"vpx_codec_dec_init_ver")
+                .map_err(|e| format!("libvpx: missing vpx_codec_dec_init_ver: {e}"))?;
             let api = Api {
-                decode: std::mem::transmute::<*const c_void, FnDecode>(sym(b"vpx_codec_decode\0")?),
-                get_frame: std::mem::transmute::<*const c_void, FnGetFrame>(sym(
-                    b"vpx_codec_get_frame\0",
-                )?),
-                destroy: std::mem::transmute::<*const c_void, FnDestroy>(sym(
-                    b"vpx_codec_destroy\0",
-                )?),
-                err_str: std::mem::transmute::<*const c_void, FnErrStr>(sym(
-                    b"vpx_codec_err_to_string\0",
-                )?),
-                err_detail: std::mem::transmute::<*const c_void, FnErrDetail>(sym(
-                    b"vpx_codec_error_detail\0",
-                )?),
-                peek: std::mem::transmute::<*const c_void, FnPeek>(sym(
-                    b"vpx_codec_peek_stream_info\0",
-                )?),
+                decode: lib
+                    .sym(c"vpx_codec_decode")
+                    .map_err(|e| format!("libvpx: missing vpx_codec_decode: {e}"))?,
+                get_frame: lib
+                    .sym(c"vpx_codec_get_frame")
+                    .map_err(|e| format!("libvpx: missing vpx_codec_get_frame: {e}"))?,
+                destroy: lib
+                    .sym(c"vpx_codec_destroy")
+                    .map_err(|e| format!("libvpx: missing vpx_codec_destroy: {e}"))?,
+                err_str: lib
+                    .sym(c"vpx_codec_err_to_string")
+                    .map_err(|e| format!("libvpx: missing vpx_codec_err_to_string: {e}"))?,
+                err_detail: lib
+                    .sym(c"vpx_codec_error_detail")
+                    .map_err(|e| format!("libvpx: missing vpx_codec_error_detail: {e}"))?,
+                peek: lib
+                    .sym(c"vpx_codec_peek_stream_info")
+                    .map_err(|e| format!("libvpx: missing vpx_codec_peek_stream_info: {e}"))?,
                 _lib: lib,
             };
             (iface_fn(), init, api)
@@ -277,6 +268,7 @@ impl VpxDecoder {
                 .map(PathBuf::from),
             traced: String::new(),
             conv: Converter::default(),
+            skip_gate: CpuSkipGate::default(),
         })
     }
 
@@ -356,6 +348,12 @@ impl VpxDecoder {
             let Some(img) = (unsafe { img.as_ref() }) else {
                 break;
             };
+            let valid = img.d_w > 0 && img.d_h > 0 && !img.planes[..3].iter().any(|p| p.is_null());
+            let pts = Duration::from_micros(img.user_priv as u64);
+            if valid && !self.skip_gate.allow(pts) {
+                any = true;
+                continue;
+            }
             if let Some(f) = convert(&mut self.conv, img) {
                 any = true;
                 push(f);
@@ -428,16 +426,22 @@ fn convert(conv: &mut Converter, img: &VpxImage) -> Option<DecodedFrame> {
         return None;
     }
     let bit_depth = if hbd { img.bit_depth.max(9) } else { 8 };
-    let bpp = if hbd { 2 } else { 1 };
+    let bpp = if hbd { 2usize } else { 1usize };
     let (sx, sy) = (img.x_chroma_shift, img.y_chroma_shift);
-    let (cw, ch) = (w.div_ceil(1 << sx), h.div_ceil(1 << sy));
+    if sx > 2 || sy > 2 {
+        return None;
+    }
+    let (cw, ch) = (w.div_ceil(1usize << sx), h.div_ceil(1usize << sy));
     let plane = |i: usize, width: usize, rows: usize| -> Option<Plane<'_>> {
         let stride = usize::try_from(img.stride[i]).ok()?;
+        let row_bytes = width.checked_mul(bpp)?;
+        if rows == 0 || stride < row_bytes {
+            return None;
+        }
+        let len = stride.checked_mul(rows - 1)?.checked_add(row_bytes)?;
         // SAFETY: libvpx allocates stride*rows bytes per plane.
         Some(Plane {
-            data: unsafe {
-                std::slice::from_raw_parts(img.planes[i], stride * (rows - 1) + width * bpp)
-            },
+            data: unsafe { std::slice::from_raw_parts(img.planes[i], len) },
             stride,
         })
     };
@@ -445,9 +449,9 @@ fn convert(conv: &mut Converter, img: &VpxImage) -> Option<DecodedFrame> {
     let matrix = match img.cs {
         CS_BT_709 => Matrix::Bt709,
         CS_BT_2020 => Matrix::Bt2020,
-        // planes 0, 1, 2 are G, B, R: y, u, v to the converter
-        CS_SRGB => Matrix::Identity,
-        0 => Matrix::guess(img.d_h),
+        // planes 0, 1, 2 are G, B, R: y, u, v to the converter (valid only for 4:4:4)
+        CS_SRGB if chroma == Chroma::Full => Matrix::Identity,
+        0 | CS_SRGB => Matrix::guess(img.d_h),
         _ => Matrix::Bt601,
     };
     let yuv = YuvImage {
@@ -512,10 +516,27 @@ impl Decoder for VpxDecoder {
         // VP8/VP9 start with a keyframe, which resets all references.
         self.drain_end_push(|_| {});
         self.refusals.reset();
+        self.skip_gate.reset();
     }
 
     fn set_target(&mut self, width: u32, height: u32) {
         self.conv.set_target(width, height);
+    }
+
+    fn set_output_nv12(&mut self, enable: bool) {
+        self.conv.set_output_nv12(enable);
+    }
+
+    fn set_fps_cap(&mut self, max_fps: u16, speed: f64) {
+        self.skip_gate.configure(max_fps, speed);
+    }
+
+    fn handles_fps_cap(&self) -> bool {
+        true
+    }
+
+    fn take_skipped(&mut self) -> Option<(u32, Duration)> {
+        self.skip_gate.take_skipped()
     }
 
     fn idle(&mut self) {

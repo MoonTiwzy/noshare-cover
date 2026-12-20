@@ -1,50 +1,17 @@
-#[cfg(feature = "json")]
-use serde::Serialize;
 use std::io::{Read, Seek};
 
 use crate::mp4box::{
-    box_start, skip_box, skip_bytes_to, BoxHeader, BoxType, Error, Mp4Box, ReadBox, Result,
-    HEADER_SIZE,
+    box_start, skip_box, skip_bytes_to, BoxHeader, BoxType, Error, ReadBox, Result,
 };
 use crate::mp4box::{hdlr::HdlrBox, mdhd::MdhdBox, minf::MinfBox};
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
-#[cfg_attr(feature = "json", derive(Serialize))]
 pub struct MdiaBox {
     pub mdhd: MdhdBox,
     pub hdlr: HdlrBox,
     pub minf: MinfBox,
 }
 
-impl MdiaBox {
-    pub fn get_type(&self) -> BoxType {
-        BoxType::MdiaBox
-    }
-
-    pub fn get_size(&self) -> u64 {
-        HEADER_SIZE + self.mdhd.box_size() + self.hdlr.box_size() + self.minf.box_size()
-    }
-}
-
-impl Mp4Box for MdiaBox {
-    fn box_type(&self) -> BoxType {
-        self.get_type()
-    }
-
-    fn box_size(&self) -> u64 {
-        self.get_size()
-    }
-
-    #[cfg(feature = "json")]
-    fn to_json(&self) -> Result<String> {
-        Ok(serde_json::to_string(&self).expect("Failed to convert to JSON"))
-    }
-
-    fn summary(&self) -> Result<String> {
-        let s = String::new();
-        Ok(s)
-    }
-}
 
 impl<R: Read + Seek> ReadBox<&mut R> for MdiaBox {
     fn read_box(reader: &mut R, size: u64) -> Result<Self> {

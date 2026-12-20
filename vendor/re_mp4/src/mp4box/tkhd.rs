@@ -1,14 +1,8 @@
-use byteorder::{BigEndian, ReadBytesExt};
-#[cfg(feature = "json")]
-use serde::Serialize;
+use crate::byteorder::{BigEndian, ReadBytesExt};
 use std::io::{Read, Seek};
 
 use crate::mp4box::{
-    box_start, read_box_header_ext, skip_bytes_to, BoxType, Error, FixedPointU16, FixedPointU8,
-    Mp4Box, ReadBox, Result, HEADER_EXT_SIZE, HEADER_SIZE,
-};
-#[cfg(feature = "json")]
-use crate::mp4box::{value_u32, value_u8};
+    box_start, read_box_header_ext, skip_bytes_to, Error, FixedPointU16, FixedPointU8, ReadBox, Result,};
 
 pub enum TrackFlag {
     TrackEnabled = 0x000001,
@@ -17,7 +11,6 @@ pub enum TrackFlag {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(feature = "json", derive(Serialize))]
 pub struct TkhdBox {
     pub version: u8,
     pub flags: u32,
@@ -28,14 +21,11 @@ pub struct TkhdBox {
     pub layer: u16,
     pub alternate_group: u16,
 
-    #[cfg_attr(feature = "json", serde(with = "value_u8"))]
     pub volume: FixedPointU8,
     pub matrix: Matrix,
 
-    #[cfg_attr(feature = "json", serde(with = "value_u32"))]
     pub width: FixedPointU16,
 
-    #[cfg_attr(feature = "json", serde(with = "value_u32"))]
     pub height: FixedPointU16,
 }
 
@@ -59,7 +49,6 @@ impl Default for TkhdBox {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(feature = "json", derive(Serialize))]
 pub struct Matrix {
     pub a: i32,
     pub b: i32,
@@ -70,16 +59,6 @@ pub struct Matrix {
     pub x: i32,
     pub y: i32,
     pub w: i32,
-}
-
-impl std::fmt::Display for Matrix {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "{:#x} {:#x} {:#x} {:#x} {:#x} {:#x} {:#x} {:#x} {:#x}",
-            self.a, self.b, self.u, self.c, self.d, self.v, self.x, self.y, self.w
-        )
-    }
 }
 
 impl Default for Matrix {
@@ -100,57 +79,12 @@ impl Default for Matrix {
 }
 
 impl TkhdBox {
-    pub fn get_type(&self) -> BoxType {
-        BoxType::TkhdBox
-    }
-
-    pub fn get_size(&self) -> u64 {
-        let mut size = HEADER_SIZE + HEADER_EXT_SIZE;
-        if self.version == 1 {
-            size += 32;
-        } else if self.version == 0 {
-            size += 20;
-        }
-        size += 60;
-        size
-    }
-
     pub fn set_width(&mut self, width: u16) {
         self.width = FixedPointU16::new(width);
     }
 
     pub fn set_height(&mut self, height: u16) {
         self.height = FixedPointU16::new(height);
-    }
-}
-
-impl Mp4Box for TkhdBox {
-    fn box_type(&self) -> BoxType {
-        self.get_type()
-    }
-
-    fn box_size(&self) -> u64 {
-        self.get_size()
-    }
-
-    #[cfg(feature = "json")]
-    fn to_json(&self) -> Result<String> {
-        Ok(serde_json::to_string(&self).expect("Failed to convert to JSON"))
-    }
-
-    fn summary(&self) -> Result<String> {
-        let s = format!(
-            "creation_time={} track_id={} duration={} layer={} volume={} matrix={} width={} height={}",
-            self.creation_time,
-            self.track_id,
-            self.duration,
-            self.layer,
-            self.volume.value(),
-            self.matrix,
-            self.width.value(),
-            self.height.value()
-        );
-        Ok(s)
     }
 }
 

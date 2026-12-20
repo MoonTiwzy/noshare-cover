@@ -18,6 +18,7 @@
 //! - Safe `show_existing_frame` display in both COINCIDE (`DpbSlot`) and DISTINCT (`AuxDst`)
 //!   modes, pinning `AuxDst` surfaces referenced by `ref_map` until evicted and displayed.
 
+use std::collections::VecDeque;
 use std::ptr::null;
 use std::sync::Arc;
 
@@ -34,7 +35,7 @@ use super::vp9_parser::{
     Vp9InterpolationFilter, Vp9LoopFilter, Vp9Parser, Vp9Profile, Vp9Segmentation,
     split_superframe_into,
 };
-use super::{CodecPipeline, DecodeStatus, ReadyPicture};
+use super::{CodecPipeline, CodecStep, DrainKind, ReadyPicture};
 use crate::vk_sys as vk;
 
 /// Minimum physical DPB slot count: 8 logical VP9 reference frames plus 1 current setup slot.
@@ -71,10 +72,12 @@ struct RefEntry {
     matrix: ColorMatrix,
     /// Pinned `AuxDst` surface index in DISTINCT mode (`None` in COINCIDE mode).
     aux_dst: Option<u32>,
+    /// Monotonic decoded-picture identity for duplicate `show_existing_frame` deduplication.
+    picture_id: u64,
 }
 
 impl RefEntry {
-    fn to_ready_picture(self, pts_us: i64) -> ReadyPicture {
+    fn to_ready_picture(self, pts_us: i64, is_show_existing: bool) -> ReadyPicture {
         ReadyPicture {
             target: match self.aux_dst {
                 Some(aux) => DisplayTarget::AuxDst(aux),
@@ -91,6 +94,8 @@ impl RefEntry {
             full_range: self.full_range,
             matrix: self.matrix,
             siting: ChromaSiting::Center,
+            picture_id: self.picture_id,
+            is_show_existing,
         }
     }
 }
@@ -121,6 +126,7 @@ impl FreedAuxList {
 struct Vp9DpbState {
     slot_count: u32,
     seen_intra: bool,
+    next_picture_id: u64,
     ref_map: [Option<RefEntry>; NUM_REF_FRAMES],
     pending_dpb_display: [u16; VP9_COINCIDE_DPB_SLOTS as usize],
     pending_aux_display: Vec<u16>,
@@ -131,10 +137,19 @@ impl Vp9DpbState {
         Self {
             slot_count: VP9_MIN_DPB_SLOTS,
             seen_intra: false,
+            next_picture_id: 1,
             ref_map: [None; NUM_REF_FRAMES],
             pending_dpb_display: [0; VP9_COINCIDE_DPB_SLOTS as usize],
             pending_aux_display: Vec::new(),
         }
+    }
+
+    /// Allocate a monotonic non-zero decoded picture ID (never resets on seek/loop so
+    /// post-reset frames never alias pre-reset `show_existing_frame` state).
+    fn alloc_picture_id(&mut self) -> u64 {
+        let id = self.next_picture_id;
+        self.next_picture_id = self.next_picture_id.wrapping_add(1).max(1);
+        id
     }
 
     fn set_slot_count(&mut self, slot_count: u32) {
@@ -317,6 +332,11 @@ impl Vp9DpbState {
             .copied()
             .unwrap_or(0)
     }
+
+    fn has_pending_display(&self) -> bool {
+        self.pending_dpb_display.iter().any(|&c| c > 0)
+            || self.pending_aux_display.iter().any(|&c| c > 0)
+    }
 }
 
 /// Pure-CPU session action decision for an incoming coded VP9 frame.
@@ -324,10 +344,10 @@ impl Vp9DpbState {
 enum SessionAction {
     /// Existing `VideoSession` covers profile and coded extent (supports mid-GOP scaling).
     Reuse,
-    /// Create initial `VideoSession` (or recreate cleanly on an intra frame).
+    /// Create initial `VideoSession` (or recreate cleanly on a full-DPB-reset intra frame).
     CreateOrRecreate,
-    /// Frame cannot be decoded in Vulkan Video (below `minCodedExtent`, or inter-frame
-    /// upscale/profile change requiring session recreation that would destroy active DPB).
+    /// Frame cannot be decoded in Vulkan Video (below `minCodedExtent`, or inter / partial-refresh
+    /// intra_only upscale/profile change requiring session recreation that would destroy active DPB).
     Unsupported,
 }
 
@@ -336,7 +356,7 @@ fn decide_session_action(
     want_profile: VideoProfileSpec,
     width: u32,
     height: u32,
-    is_intra: bool,
+    can_recreate_dpb: bool,
 ) -> SessionAction {
     let Some((cur_profile, backed_extent, min_extent)) = existing else {
         return SessionAction::CreateOrRecreate;
@@ -348,7 +368,7 @@ fn decide_session_action(
         }
         return SessionAction::Reuse;
     }
-    if is_intra {
+    if can_recreate_dpb {
         SessionAction::CreateOrRecreate
     } else {
         SessionAction::Unsupported
@@ -381,6 +401,9 @@ fn choose_dpb_slots(caps: &SessionCaps) -> u32 {
 }
 
 /// Map parsed VP9 header fields to a Vulkan Video profile specification.
+///
+/// VP9 only defines 4:2:0, 4:2:2, and 4:4:4 chroma subsampling (no monochrome format),
+/// so `chroma_bit_depth` always equals `luma_bit_depth` (`VUID-07013`).
 fn build_profile_spec(hdr: &Vp9FrameHeader) -> Result<VideoProfileSpec, String> {
     let chroma = match hdr.color_config.chroma_subsampling()? {
         Vp9ChromaSubsampling::Yuv420 => vk::VK_VIDEO_CHROMA_SUBSAMPLING_420_BIT_KHR,
@@ -388,13 +411,18 @@ fn build_profile_spec(hdr: &Vp9FrameHeader) -> Result<VideoProfileSpec, String> 
         Vp9ChromaSubsampling::Yuv444 => vk::VK_VIDEO_CHROMA_SUBSAMPLING_444_BIT_KHR,
     };
     let bit_depth = VideoProfileSpec::bit_depth_flag(hdr.color_config.bit_depth)?;
+    let chroma_bit_depth = if chroma == vk::VK_VIDEO_CHROMA_SUBSAMPLING_MONOCHROME_BIT_KHR {
+        0
+    } else {
+        bit_depth
+    };
     Ok(VideoProfileSpec {
         codec: CodecProfile::Vp9 {
             profile: map_vp9_profile(hdr.profile),
         },
         chroma_subsampling: chroma,
         luma_bit_depth: bit_depth,
-        chroma_bit_depth: bit_depth,
+        chroma_bit_depth,
     })
 }
 
@@ -418,9 +446,9 @@ fn validate_bitstream_offsets(
             "VP9 compressed_header_offset ({compressed_off}) > tiles_offset ({tiles_off})"
         ));
     }
-    if (tiles_off as usize) > frame_len {
+    if (tiles_off as usize) >= frame_len {
         return Err(format!(
-            "VP9 tiles_offset ({tiles_off}) exceeds subframe length ({frame_len})"
+            "VP9 tiles_offset ({tiles_off}) leaves no tile data in subframe length ({frame_len})"
         ));
     }
     let src_range = align_up_u64(frame_len as u64, min_bitstream_size_align);
@@ -483,15 +511,15 @@ const fn map_vp9_interp_filter(f: Vp9InterpolationFilter) -> vk::StdVideoVP9Inte
 }
 
 #[inline]
-const fn color_matrix_for(cs: Vp9ColorSpace, height: u32) -> ColorMatrix {
+const fn color_matrix_for(cs: Vp9ColorSpace, height: u32, is_444: bool) -> ColorMatrix {
     match cs {
         Vp9ColorSpace::Bt601 | Vp9ColorSpace::Smpte170 | Vp9ColorSpace::Smpte240 => {
             ColorMatrix::Bt601
         }
         Vp9ColorSpace::Bt709 => ColorMatrix::Bt709,
         Vp9ColorSpace::Bt2020 => ColorMatrix::Bt2020,
-        Vp9ColorSpace::Rgb => ColorMatrix::Identity,
-        Vp9ColorSpace::Unknown | Vp9ColorSpace::Reserved => {
+        Vp9ColorSpace::Rgb if is_444 => ColorMatrix::Identity,
+        Vp9ColorSpace::Rgb | Vp9ColorSpace::Unknown | Vp9ColorSpace::Reserved => {
             if height >= 720 {
                 ColorMatrix::Bt709
             } else {
@@ -584,12 +612,34 @@ fn build_std_picture_info(
     }
 }
 
+/// An already-parsed coded VP9 subframe paused waiting for `VkDecoder` to drain
+/// pending display targets (DPB slot pressure or DRC session recreation).
+struct PendingCodedSubframe {
+    bytes: Vec<u8>,
+    hdr: Box<Vp9FrameHeader>,
+    pts_us: i64,
+}
+
+enum SessionPrep {
+    Ready,
+    NeedDrainAll,
+    Unsupported(String),
+}
+
+enum SubframeStep {
+    Decoded,
+    NeedDrain(DrainKind),
+    Unsupported(String),
+}
+
 /// Stateless Vulkan Video VP9 decoder implementing [`CodecPipeline`].
 pub struct Vp9VkDecoder {
     ctx: Arc<VkContext>,
     parser: Vp9Parser,
     dpb: Vp9DpbState,
     session: Option<VideoSession>,
+    pending_coded: Option<PendingCodedSubframe>,
+    deferred_subframes: VecDeque<(Vec<u8>, i64)>,
 }
 
 impl Vp9VkDecoder {
@@ -608,45 +658,68 @@ impl Vp9VkDecoder {
             parser: Vp9Parser::new(),
             dpb: Vp9DpbState::new(),
             session: None,
+            pending_coded: None,
+            deferred_subframes: VecDeque::new(),
         })
     }
 
-    /// Ensure `self.session` is ready for `(spec, width, height)`.
+    /// Ensure `self.session` is ready for `hdr`.
     ///
-    /// Returns `Ok(true)` if the session is ready, `Ok(false)` if the stream is
-    /// unsupported by this GPU (caller should return [`DecodeStatus::Unsupported`]),
-    /// and `Err` on a runtime Vulkan allocation failure.
+    /// Returns [`SessionPrep::NeedDrainAll`] if recreating an existing session is required
+    /// while pending display targets still reference the old session.
     fn ensure_session(
         &mut self,
         spec: VideoProfileSpec,
-        width: u32,
-        height: u32,
-        is_intra: bool,
-        out: &mut Vec<ReadyPicture>,
-        out_start: usize,
-    ) -> Result<bool, String> {
+        hdr: &Vp9FrameHeader,
+    ) -> Result<SessionPrep, String> {
+        let width = hdr.width;
+        let height = hdr.height;
+        // Only a keyframe or full-refresh intra_only frame resets all 8 reference slots cleanly.
+        let can_recreate_dpb = hdr.frame_type == Vp9FrameType::Key
+            || (hdr.intra_only && hdr.refresh_frame_flags == 0xFF);
         let existing = self
             .session
             .as_ref()
             .map(|s| (s.profile(), s.backed_extent(), s.caps().min_coded_extent));
-        match decide_session_action(existing, spec, width, height, is_intra) {
-            SessionAction::Reuse => return Ok(true),
-            SessionAction::Unsupported => return Ok(false),
+        match decide_session_action(existing, spec, width, height, can_recreate_dpb) {
+            SessionAction::Reuse => return Ok(SessionPrep::Ready),
+            SessionAction::Unsupported => {
+                return Ok(SessionPrep::Unsupported(format!(
+                    "Vulkan Video vp9: unsupported resolution/profile change to {}x{} ({:?}, {}-bit)",
+                    width, height, hdr.profile, hdr.color_config.bit_depth
+                )));
+            }
             SessionAction::CreateOrRecreate => {}
         }
 
-        let Ok(caps) = query_video_caps(&self.ctx, spec) else {
-            return Ok(false);
+        let caps = match query_video_caps(&self.ctx, spec) {
+            Ok(c) => c,
+            Err(e) => {
+                return Ok(SessionPrep::Unsupported(format!(
+                    "Vulkan Video vp9: {:?} {}-bit {}x{} unsupported by GPU ({e})",
+                    hdr.profile, hdr.color_config.bit_depth, width, height
+                )));
+            }
         };
         if !validate_session_caps(&caps, width, height) {
-            return Ok(false);
+            return Ok(SessionPrep::Unsupported(format!(
+                "Vulkan Video vp9: {}x{} outside GPU limits ({}x{}..={}x{}, maxDpbSlots={})",
+                width,
+                height,
+                caps.min_coded_extent.width,
+                caps.min_coded_extent.height,
+                caps.max_coded_extent.width,
+                caps.max_coded_extent.height,
+                caps.max_dpb_slots
+            )));
         }
 
-        // Release old session VRAM before allocating the new one. If an earlier subframe
-        // inside the same superframe already queued display targets from the old session,
-        // drop those stale targets so compute never reads from a newly created session.
+        // Never destroy the live VideoSession while prior frames are still queued for display.
+        if self.session.is_some() && self.dpb.has_pending_display() {
+            return Ok(SessionPrep::NeedDrainAll);
+        }
+
         if self.session.take().is_some() {
-            out.truncate(out_start);
             self.dpb.reset();
         }
 
@@ -661,7 +734,7 @@ impl Vp9VkDecoder {
         )?;
         self.dpb.set_slot_count(dpb_slots);
         self.session = Some(sess);
-        Ok(true)
+        Ok(SessionPrep::Ready)
     }
 
     fn decode_coded_subframe(
@@ -670,16 +743,30 @@ impl Vp9VkDecoder {
         hdr: &Vp9FrameHeader,
         pts_us: i64,
         out: &mut Vec<ReadyPicture>,
-        out_start: usize,
-    ) -> Result<DecodeStatus, String> {
-        let Ok(spec) = build_profile_spec(hdr) else {
-            return Ok(DecodeStatus::Unsupported);
+    ) -> Result<SubframeStep, String> {
+        let spec = match build_profile_spec(hdr) {
+            Ok(s) => s,
+            Err(e) => {
+                return Ok(SubframeStep::Unsupported(format!(
+                    "Vulkan Video vp9: unsupported profile/format ({e})"
+                )));
+            }
         };
-        if !self.ensure_session(spec, hdr.width, hdr.height, hdr.is_intra(), out, out_start)? {
-            return Ok(DecodeStatus::Unsupported);
+        match self.ensure_session(spec, hdr)? {
+            SessionPrep::Ready => {}
+            SessionPrep::NeedDrainAll => return Ok(SubframeStep::NeedDrain(DrainKind::All)),
+            SessionPrep::Unsupported(reason) => return Ok(SubframeStep::Unsupported(reason)),
         }
 
-        let setup_slot = self.dpb.pick_free_slot()?;
+        let setup_slot = match self.dpb.pick_free_slot() {
+            Ok(slot) => slot,
+            Err(err) => {
+                if self.dpb.has_pending_display() {
+                    return Ok(SubframeStep::NeedDrain(DrainKind::One));
+                }
+                return Err(err);
+            }
+        };
         let (ref_name_slots, ref_slots, ref_count) = self.dpb.build_refs(hdr)?;
 
         let sess = self
@@ -736,6 +823,8 @@ impl Vp9VkDecoder {
         }
 
         let (sub_x, sub_y) = subsampling_divisors(&hdr.color_config);
+        let is_444 = sub_x == 1 && sub_y == 1;
+        let picture_id = self.dpb.alloc_picture_id();
         let entry = RefEntry {
             dpb_slot: setup_slot,
             width: hdr.width,
@@ -744,8 +833,9 @@ impl Vp9VkDecoder {
             sub_y,
             bit_depth: hdr.color_config.bit_depth,
             full_range: hdr.color_config.color_range,
-            matrix: color_matrix_for(hdr.color_config.color_space, hdr.height),
+            matrix: color_matrix_for(hdr.color_config.color_space, hdr.height, is_444),
             aux_dst,
+            picture_id,
         };
 
         let freed = self.dpb.commit_decoded(
@@ -759,10 +849,67 @@ impl Vp9VkDecoder {
         }
 
         if hdr.show_frame {
-            out.push(entry.to_ready_picture(pts_us));
+            out.push(entry.to_ready_picture(pts_us, false));
         }
 
-        Ok(DecodeStatus::Ok)
+        Ok(SubframeStep::Decoded)
+    }
+
+    fn process_unparsed_subframe(
+        &mut self,
+        subframe: &[u8],
+        pts_us: i64,
+        out: &mut Vec<ReadyPicture>,
+    ) -> Result<Option<SubframeStep>, String> {
+        let parsed = match self.parser.parse_frame(subframe) {
+            Ok(frame) => frame,
+            Err(err) => {
+                if err.contains("4:4:0") {
+                    return Ok(Some(SubframeStep::Unsupported(
+                        "Vulkan Video vp9: 4:4:0 chroma subsampling is unsupported".to_owned(),
+                    )));
+                }
+                if !self.dpb.seen_intra && err.contains("unpopulated ref slot") {
+                    return Ok(None);
+                }
+                return Err(err);
+            }
+        };
+
+        match parsed {
+            Vp9Frame::ShowExisting {
+                frame_to_show_map_idx,
+            } => {
+                if !self.dpb.seen_intra || self.session.is_none() {
+                    return Ok(None);
+                }
+                let Some(entry) = self.dpb.mark_show_existing(frame_to_show_map_idx) else {
+                    return Err(format!(
+                        "VP9 show_existing_frame references unpopulated slot {frame_to_show_map_idx}"
+                    ));
+                };
+                out.push(entry.to_ready_picture(pts_us, true));
+                Ok(Some(SubframeStep::Decoded))
+            }
+            Vp9Frame::Coded(hdr) => {
+                if !self.dpb.seen_intra && !hdr.is_intra() {
+                    // Discard leading inter frames before the first keyframe / intra-only
+                    // frame and keep parser state clean for the upcoming intra frame.
+                    self.parser.reset();
+                    return Ok(None);
+                }
+                let step = self.decode_coded_subframe(subframe, &hdr, pts_us, out)?;
+                if let SubframeStep::NeedDrain(kind) = step {
+                    self.pending_coded = Some(PendingCodedSubframe {
+                        bytes: subframe.to_vec(),
+                        hdr,
+                        pts_us,
+                    });
+                    return Ok(Some(SubframeStep::NeedDrain(kind)));
+                }
+                Ok(Some(step))
+            }
+        }
     }
 }
 
@@ -772,77 +919,111 @@ impl CodecPipeline for Vp9VkDecoder {
         data: &[u8],
         pts_us: i64,
         out: &mut Vec<ReadyPicture>,
-    ) -> Result<DecodeStatus, String> {
+    ) -> Result<CodecStep, String> {
         if data.is_empty() {
-            return Ok(DecodeStatus::NeedMoreData);
+            return Ok(CodecStep::NeedMoreData);
         }
 
         let mut subframes: Vec<&[u8]> = Vec::with_capacity(MAX_FRAMES_IN_SUPERFRAME);
         split_superframe_into(data, &mut subframes)?;
 
-        let out_start = out.len();
+        if self.has_deferred() {
+            for sub in subframes {
+                self.deferred_subframes.push_back((sub.to_vec(), pts_us));
+            }
+            return self.continue_deferred(out);
+        }
+
         let mut decoded_any = false;
-
-        for subframe in subframes {
-            let parsed = match self.parser.parse_frame(subframe) {
-                Ok(frame) => frame,
-                Err(err) => {
-                    if err.contains("4:4:0") {
-                        return Ok(DecodeStatus::Unsupported);
-                    }
-                    if !self.dpb.seen_intra && err.contains("unpopulated ref slot") {
-                        continue;
-                    }
-                    return Err(err);
+        for (idx, subframe) in subframes.iter().enumerate() {
+            match self.process_unparsed_subframe(subframe, pts_us, out)? {
+                None => continue,
+                Some(SubframeStep::Decoded) => decoded_any = true,
+                Some(SubframeStep::Unsupported(reason)) => {
+                    return Ok(CodecStep::Unsupported(reason));
                 }
-            };
-
-            match parsed {
-                Vp9Frame::ShowExisting {
-                    frame_to_show_map_idx,
-                } => {
-                    if !self.dpb.seen_intra || self.session.is_none() {
-                        continue;
+                Some(SubframeStep::NeedDrain(kind)) => {
+                    for rem in &subframes[idx + 1..] {
+                        self.deferred_subframes.push_back((rem.to_vec(), pts_us));
                     }
-                    let Some(entry) = self.dpb.mark_show_existing(frame_to_show_map_idx) else {
-                        return Err(format!(
-                            "VP9 show_existing_frame references unpopulated slot {frame_to_show_map_idx}"
-                        ));
-                    };
-                    out.push(entry.to_ready_picture(pts_us));
-                    decoded_any = true;
-                }
-                Vp9Frame::Coded(hdr) => {
-                    if !self.dpb.seen_intra && !hdr.is_intra() {
-                        // Discard leading inter frames before the first keyframe / intra-only
-                        // frame and keep parser state clean for the upcoming intra frame.
-                        self.parser.reset();
-                        continue;
-                    }
-                    let status =
-                        self.decode_coded_subframe(subframe, &hdr, pts_us, out, out_start)?;
-                    if status == DecodeStatus::Unsupported {
-                        return Ok(DecodeStatus::Unsupported);
-                    }
-                    decoded_any = true;
+                    return Ok(if self.deferred_subframes.is_empty() && !out.is_empty() {
+                        CodecStep::Ok
+                    } else {
+                        CodecStep::NeedDrain(kind)
+                    });
                 }
             }
         }
 
         if decoded_any {
-            Ok(DecodeStatus::Ok)
+            Ok(CodecStep::Ok)
         } else {
-            Ok(DecodeStatus::NeedMoreData)
+            Ok(CodecStep::NeedMoreData)
         }
     }
 
-    fn flush(&mut self, _out: &mut Vec<ReadyPicture>) -> Result<(), String> {
+    fn continue_deferred(&mut self, out: &mut Vec<ReadyPicture>) -> Result<CodecStep, String> {
+        let mut decoded_any = false;
+
+        if let Some(pending) = self.pending_coded.take() {
+            match self.decode_coded_subframe(&pending.bytes, &pending.hdr, pending.pts_us, out)? {
+                SubframeStep::Decoded => decoded_any = true,
+                SubframeStep::NeedDrain(kind) => {
+                    self.pending_coded = Some(pending);
+                    return Ok(if self.deferred_subframes.is_empty() && !out.is_empty() {
+                        CodecStep::Ok
+                    } else {
+                        CodecStep::NeedDrain(kind)
+                    });
+                }
+                SubframeStep::Unsupported(reason) => {
+                    self.deferred_subframes.clear();
+                    return Ok(CodecStep::Unsupported(reason));
+                }
+            }
+        }
+
+        while let Some((sub, pts_us)) = self.deferred_subframes.pop_front() {
+            match self.process_unparsed_subframe(&sub, pts_us, out)? {
+                None => continue,
+                Some(SubframeStep::Decoded) => decoded_any = true,
+                Some(SubframeStep::Unsupported(reason)) => {
+                    self.deferred_subframes.clear();
+                    return Ok(CodecStep::Unsupported(reason));
+                }
+                Some(SubframeStep::NeedDrain(kind)) => {
+                    return Ok(if self.deferred_subframes.is_empty() && !out.is_empty() {
+                        CodecStep::Ok
+                    } else {
+                        CodecStep::NeedDrain(kind)
+                    });
+                }
+            }
+        }
+
+        if decoded_any {
+            Ok(CodecStep::Ok)
+        } else {
+            Ok(CodecStep::NeedMoreData)
+        }
+    }
+
+    fn has_deferred(&self) -> bool {
+        self.pending_coded.is_some() || !self.deferred_subframes.is_empty()
+    }
+
+    fn flush(&mut self, out: &mut Vec<ReadyPicture>) -> Result<CodecStep, String> {
+        if self.has_deferred() {
+            return self.continue_deferred(out);
+        }
         // VP9 has no display reorder buffer; invisible altref frames are displayed
         // explicitly by subsequent `show_existing_frame` packets.
-        Ok(())
+        Ok(CodecStep::Ok)
     }
 
     fn reset(&mut self) -> Result<(), String> {
+        self.pending_coded = None;
+        self.deferred_subframes.clear();
         self.parser.reset();
         self.dpb.reset();
         if let Some(sess) = self.session.as_mut() {
@@ -940,6 +1121,8 @@ mod tests {
             dst_format: vk::VK_FORMAT_G8_B8R8_2PLANE_420_UNORM,
             dpb_supports_sampled: true,
             dst_supports_sampled: true,
+            dpb_supports_transfer_src: true,
+            dst_supports_transfer_src: true,
             film_grain_supported: false,
             use_distinct: false,
             use_layered_dpb: false,
@@ -957,6 +1140,7 @@ mod tests {
             full_range: false,
             matrix: ColorMatrix::Bt709,
             aux_dst,
+            picture_id: 1,
         }
     }
 
@@ -1276,39 +1460,48 @@ mod tests {
     #[test]
     fn color_matrix_and_subsampling_mapping() {
         assert_eq!(
-            color_matrix_for(Vp9ColorSpace::Bt601, 1080),
+            color_matrix_for(Vp9ColorSpace::Bt601, 1080, false),
             ColorMatrix::Bt601
         );
         assert_eq!(
-            color_matrix_for(Vp9ColorSpace::Smpte170, 1080),
+            color_matrix_for(Vp9ColorSpace::Smpte170, 1080, false),
             ColorMatrix::Bt601
         );
         assert_eq!(
-            color_matrix_for(Vp9ColorSpace::Smpte240, 1080),
+            color_matrix_for(Vp9ColorSpace::Smpte240, 1080, false),
             ColorMatrix::Bt601
         );
         assert_eq!(
-            color_matrix_for(Vp9ColorSpace::Bt709, 480),
+            color_matrix_for(Vp9ColorSpace::Bt709, 480, false),
             ColorMatrix::Bt709
         );
         assert_eq!(
-            color_matrix_for(Vp9ColorSpace::Bt2020, 480),
+            color_matrix_for(Vp9ColorSpace::Bt2020, 480, false),
             ColorMatrix::Bt2020
         );
         assert_eq!(
-            color_matrix_for(Vp9ColorSpace::Rgb, 1080),
+            color_matrix_for(Vp9ColorSpace::Rgb, 1080, true),
             ColorMatrix::Identity
         );
+        // Non-4:4:4 streams must never select ColorMatrix::Identity.
         assert_eq!(
-            color_matrix_for(Vp9ColorSpace::Unknown, 480),
-            ColorMatrix::Bt601
-        );
-        assert_eq!(
-            color_matrix_for(Vp9ColorSpace::Unknown, 720),
+            color_matrix_for(Vp9ColorSpace::Rgb, 1080, false),
             ColorMatrix::Bt709
         );
         assert_eq!(
-            color_matrix_for(Vp9ColorSpace::Reserved, 1080),
+            color_matrix_for(Vp9ColorSpace::Rgb, 480, false),
+            ColorMatrix::Bt601
+        );
+        assert_eq!(
+            color_matrix_for(Vp9ColorSpace::Unknown, 480, false),
+            ColorMatrix::Bt601
+        );
+        assert_eq!(
+            color_matrix_for(Vp9ColorSpace::Unknown, 720, false),
+            ColorMatrix::Bt709
+        );
+        assert_eq!(
+            color_matrix_for(Vp9ColorSpace::Reserved, 1080, false),
             ColorMatrix::Bt709
         );
 
@@ -1508,8 +1701,9 @@ mod tests {
         // tiles_offset > frame_len rejected
         assert!(validate_bitstream_offsets(&hdr, 41, 256).is_err());
 
-        // VUID-10808: tiles_offset == srcBufferRange (with align=1) MUST be rejected
+        // VUID-10808: tiles_offset == frame_len leaves zero tile bytes -> MUST be rejected even with align=256.
         assert!(validate_bitstream_offsets(&hdr, 42, 1).is_err());
+        assert!(validate_bitstream_offsets(&hdr, 42, 256).is_err());
 
         // Inverted compressed_header_offset > tiles_offset rejected
         hdr.uncompressed_header_size = 50;
@@ -1638,8 +1832,10 @@ mod tests {
         let shown = dpb.mark_show_existing(2).unwrap();
         assert_eq!(shown.dpb_slot, 1);
         assert_eq!((shown.width, shown.height), (1280, 720));
-        let pic = shown.to_ready_picture(42_000);
+        let pic = shown.to_ready_picture(42_000, true);
         assert_eq!(pic.target, DisplayTarget::DpbSlot(1));
+        assert!(pic.is_show_existing);
+        assert_eq!(pic.picture_id, 1);
         assert_eq!(pic.pts_us, 42_000);
         assert_eq!(
             (pic.crop_x, pic.crop_y, pic.crop_w, pic.crop_h),
@@ -1745,8 +1941,9 @@ mod tests {
                 sub_y: 2,
                 bit_depth: 8,
                 full_range: key_hdr.color_config.color_range,
-                matrix: color_matrix_for(key_hdr.color_config.color_space, key_hdr.height),
+                matrix: color_matrix_for(key_hdr.color_config.color_space, key_hdr.height, false),
                 aux_dst: None,
+                picture_id: 1,
             },
             key_hdr.show_frame,
         );
@@ -1860,7 +2057,7 @@ mod tests {
             vk::VK_VIDEO_COMPONENT_BIT_DEPTH_10_BIT_KHR
         );
         assert_eq!(
-            color_matrix_for(p2_hdr.color_config.color_space, p2_hdr.height),
+            color_matrix_for(p2_hdr.color_config.color_space, p2_hdr.height, false),
             ColorMatrix::Bt2020
         );
         let p2_cc = build_std_color_config(&p2_hdr.color_config);
@@ -2042,5 +2239,46 @@ mod tests {
         dpb.reset();
         assert_eq!(dpb.slot_count, 10);
         assert_eq!(dpb.pick_free_slot().unwrap(), 0);
+    }
+
+    #[test]
+    fn show_existing_frame_preserves_picture_id_and_invalidates_on_slot_overwrite() {
+        let mut dpb = Vp9DpbState::new();
+        let id1 = dpb.alloc_picture_id();
+        let mut e1 = make_entry(0, 1920, 1080, None);
+        e1.picture_id = id1;
+        dpb.commit_decoded(true, 0xFF, e1, true);
+        let first_pic = e1.to_ready_picture(0, false);
+        assert!(!first_pic.is_show_existing);
+        assert_eq!(first_pic.picture_id, id1);
+        dpb.finish_display(first_pic.target);
+
+        // Repeat show_existing_frame carries the exact same picture_id and marks is_show_existing.
+        let sef = dpb.mark_show_existing(0).unwrap();
+        let sef_pic = sef.to_ready_picture(33_333, true);
+        assert!(sef_pic.is_show_existing);
+        assert_eq!(sef_pic.picture_id, id1);
+        assert_eq!(sef_pic.target, DisplayTarget::DpbSlot(0));
+        dpb.finish_display(sef_pic.target);
+
+        // Overwriting slot 0 with a newly decoded frame advances picture_id so show_existing
+        // never aliases stale pixels.
+        let id2 = dpb.alloc_picture_id();
+        assert_ne!(id2, id1);
+        let mut e2 = make_entry(0, 1920, 1080, None);
+        e2.picture_id = id2;
+        dpb.commit_decoded(false, 1 << 0, e2, false);
+        let sef2 = dpb
+            .mark_show_existing(0)
+            .unwrap()
+            .to_ready_picture(66_666, true);
+        assert!(sef2.is_show_existing);
+        assert_eq!(sef2.picture_id, id2);
+        dpb.finish_display(sef2.target);
+
+        // Reset keeps picture_id monotonic so post-reset frames never alias pre-reset state.
+        dpb.reset();
+        let id3 = dpb.alloc_picture_id();
+        assert!(id3 > id2);
     }
 }

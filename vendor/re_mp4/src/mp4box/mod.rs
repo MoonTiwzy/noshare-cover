@@ -1,96 +1,27 @@
-//! All ISO-MP4 boxes (atoms) and operations.
-//!
-//! * [ISO/IEC 14496-12](https://en.wikipedia.org/wiki/MPEG-4_Part_14) - ISO Base Media File Format (QuickTime, MPEG-4, etc)
-//! * [ISO/IEC 14496-14](https://en.wikipedia.org/wiki/MPEG-4_Part_14) - MP4 file format
-//! * ISO/IEC 14496-17 - Streaming text format
-//! * [ISO 23009-1](https://www.iso.org/standard/79329.html) -Dynamic adaptive streaming over HTTP (DASH)
-//!
-//! * <http://mp4ra.org/#/atoms>
-//!
-//! Supported Atoms:
-//! ```text
-//! ftyp
-//! moov
-//!     mvhd
-//!     udta
-//!         meta
-//!             ilst
-//!                 data
-//!     trak
-//!         tkhd
-//!         mdia
-//!             mdhd
-//!             hdlr
-//!             minf
-//!                 stbl
-//!                     stsd
-//!                         avc1
-//!                         hev1
-//!                         mp4a
-//!                         tx3g
-//!                     stts
-//!                     stsc
-//!                     stsz
-//!                     stss
-//!                     stco
-//!                     co64
-//!                     ctts
-//!                 dinf
-//!                     dref
-//!                 smhd
-//!                 vmhd
-//!         edts
-//!             elst
-//!     mvex
-//!         mehd
-//!         trex
-//! emsg
-//! moof
-//!     mfhd
-//!     traf
-//!         tfhd
-//!         tfdt
-//!         trun
-//! mdat
-//! free
-//! ```
+//! ISO-MP4 boxes (atoms) needed for video demuxing.
 
-use byteorder::{BigEndian, ReadBytesExt};
-#[cfg(feature = "json")]
-use serde::Serialize;
+use crate::byteorder::{BigEndian, ReadBytesExt};
 use std::convert::TryInto;
 use std::io::{Read, Seek, SeekFrom};
 
-use crate::{
-    AacConfig, DataType, Error, FixedPointI8, FixedPointU16, FixedPointU8, FourCC, Metadata,
-    MetadataKey, Result, TrackKind,
-};
+use crate::{Error, FixedPointU16, FixedPointU8, FourCC, Result, TrackKind};
 
 pub(crate) mod av01;
 pub(crate) mod avc1;
 pub(crate) mod co64;
 pub(crate) mod ctts;
-pub(crate) mod data;
-pub(crate) mod dinf;
 pub(crate) mod edts;
 pub(crate) mod elst;
-pub(crate) mod emsg;
 pub(crate) mod ftyp;
 pub(crate) mod hdlr;
 pub(crate) mod hevc;
-pub(crate) mod ilst;
 pub(crate) mod mdhd;
 pub(crate) mod mdia;
-pub(crate) mod mehd;
-pub(crate) mod meta;
-pub(crate) mod mfhd;
 pub(crate) mod minf;
 pub(crate) mod moof;
 pub(crate) mod moov;
-pub(crate) mod mp4a;
 pub(crate) mod mvex;
 pub(crate) mod mvhd;
-pub(crate) mod smhd;
 pub(crate) mod stbl;
 pub(crate) mod stco;
 pub(crate) mod stsc;
@@ -105,9 +36,6 @@ pub(crate) mod traf;
 pub(crate) mod trak;
 pub(crate) mod trex;
 pub(crate) mod trun;
-pub(crate) mod tx3g;
-pub(crate) mod udta;
-pub(crate) mod vmhd;
 pub(crate) mod vp08;
 pub(crate) mod vp09;
 pub(crate) mod vpcc;
@@ -116,27 +44,18 @@ pub use av01::Av01Box;
 pub use avc1::Avc1Box;
 pub use co64::Co64Box;
 pub use ctts::CttsBox;
-pub use data::DataBox;
-pub use dinf::DinfBox;
 pub use edts::EdtsBox;
 pub use elst::{ElstBox, ElstEntry};
-pub use emsg::EmsgBox;
 pub use ftyp::FtypBox;
 pub use hdlr::HdlrBox;
 pub use hevc::HevcBox;
-pub use ilst::IlstBox;
 pub use mdhd::MdhdBox;
 pub use mdia::MdiaBox;
-pub use mehd::MehdBox;
-pub use meta::MetaBox;
-pub use mfhd::MfhdBox;
 pub use minf::MinfBox;
 pub use moof::MoofBox;
 pub use moov::MoovBox;
-pub use mp4a::Mp4aBox;
 pub use mvex::MvexBox;
 pub use mvhd::MvhdBox;
-pub use smhd::SmhdBox;
 pub use stbl::StblBox;
 pub use stco::StcoBox;
 pub use stsc::StscBox;
@@ -151,15 +70,11 @@ pub use traf::TrafBox;
 pub use trak::TrakBox;
 pub use trex::TrexBox;
 pub use trun::TrunBox;
-pub use tx3g::Tx3gBox;
-pub use udta::UdtaBox;
-pub use vmhd::VmhdBox;
 pub use vp08::Vp08Box;
 pub use vp09::Vp09Box;
 pub use vpcc::VpccBox;
 
 pub const HEADER_SIZE: u64 = 8;
-// const HEADER_LARGE_SIZE: u64 = 16;
 pub const HEADER_EXT_SIZE: u64 = 4;
 
 macro_rules! boxtype {
@@ -193,14 +108,11 @@ macro_rules! boxtype {
 boxtype! {
     FtypBox => 0x66747970,
     MvhdBox => 0x6d766864,
-    MfhdBox => 0x6d666864,
     FreeBox => 0x66726565,
     MdatBox => 0x6d646174,
     MoovBox => 0x6d6f6f76,
     MvexBox => 0x6d766578,
-    MehdBox => 0x6d656864,
     TrexBox => 0x74726578,
-    EmsgBox => 0x656d7367,
     MoofBox => 0x6d6f6f66,
     TkhdBox => 0x746b6864,
     TfhdBox => 0x74666864,
@@ -211,7 +123,6 @@ boxtype! {
     MdhdBox => 0x6d646864,
     HdlrBox => 0x68646c72,
     MinfBox => 0x6d696e66,
-    VmhdBox => 0x766d6864,
     StblBox => 0x7374626c,
     StsdBox => 0x73747364,
     SttsBox => 0x73747473,
@@ -224,12 +135,6 @@ boxtype! {
     TrakBox => 0x7472616b,
     TrafBox => 0x74726166,
     TrunBox => 0x7472756E,
-    UdtaBox => 0x75647461,
-    MetaBox => 0x6d657461,
-    DinfBox => 0x64696e66,
-    DrefBox => 0x64726566,
-    UrlBox  => 0x75726C20,
-    SmhdBox => 0x736d6864,
     Avc1Box => 0x61766331,
     Avc3Box => 0x61766333,
     AvcCBox => 0x61766343,
@@ -238,28 +143,9 @@ boxtype! {
     Hev1Box => 0x68657631,
     Hvc1Box => 0x68766331,
     HvcCBox => 0x68766343,
-    Mp4aBox => 0x6d703461,
-    EsdsBox => 0x65736473,
-    Tx3gBox => 0x74783367,
     VpccBox => 0x76706343,
     Vp08Box => 0x76703038,
-    Vp09Box => 0x76703039,
-    DataBox => 0x64617461,
-    IlstBox => 0x696c7374,
-    NameBox => 0xa96e616d,
-    DayBox => 0xa9646179,
-    CovrBox => 0x636f7672,
-    DescBox => 0x64657363,
-    WideBox => 0x77696465,
-    WaveBox => 0x77617665
-}
-
-pub trait Mp4Box: Sized {
-    fn box_type(&self) -> BoxType;
-    fn box_size(&self) -> u64;
-    #[cfg(feature = "json")]
-    fn to_json(&self) -> Result<String>;
-    fn summary(&self) -> Result<String>;
+    Vp09Box => 0x76703039
 }
 
 pub trait ReadBox<T>: Sized {
@@ -273,10 +159,6 @@ pub struct BoxHeader {
 }
 
 impl BoxHeader {
-    pub fn new(name: BoxType, size: u64) -> Self {
-        Self { name, size }
-    }
-
     /// Reads the header of a box inside another box. Its size must cover at least the
     /// header: a box inside another can't run to the end of the file (size 0), and one that
     /// ends before its header does would be read again and again by the loop over the boxes
@@ -294,29 +176,20 @@ impl BoxHeader {
     /// Reads the header of a box at the top level of a file, where a size of 0 says that
     /// the box runs to the end of the file. Any other size covers at least the header.
     pub fn read_top_level<R: Read>(reader: &mut R) -> Result<Self> {
-        // Create and read to buf.
-        let mut buf = [0u8; 8]; // 8 bytes for box header.
+        let mut buf = [0u8; 8];
         reader.read_exact(&mut buf)?;
 
-        // Get size.
-        #[allow(clippy::unwrap_used)] // [u8; 4] from a slice that is 4 long cannot fail
+        #[allow(clippy::unwrap_used)]
         let size = u32::from_be_bytes(buf[0..4].try_into().unwrap());
-
-        // Get box type string.
-        #[allow(clippy::unwrap_used)] // [u8; 4] from a slice that is 4 long cannot fail
+        #[allow(clippy::unwrap_used)]
         let typ = u32::from_be_bytes(buf[4..8].try_into().unwrap());
 
-        // Get largesize if size is 1
         if size == 1 {
             reader.read_exact(&mut buf)?;
             let largesize = u64::from_be_bytes(buf);
 
             Ok(Self {
                 name: BoxType::from(typ),
-
-                // Subtract the length of the serialized largesize, as callers assume `size - HEADER_SIZE` is the length
-                // of the box data. Disallow `largesize < 16`, or else a largesize of 8 will result in a BoxHeader::size
-                // of 0, incorrectly indicating that the box data extends to the end of the stream.
                 size: match largesize {
                     0 => 0,
                     1..=15 => return Err(Error::InvalidData("64-bit box size too small")),
@@ -361,7 +234,6 @@ pub fn skip_box<S: Seek>(seeker: &mut S, size: u64) -> Result<()> {
 }
 
 #[derive(Default, Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(feature = "json", derive(Serialize))]
 pub struct RawBox<T> {
     pub contents: T,
     pub raw: Vec<u8>,
@@ -393,45 +265,6 @@ impl<T> std::ops::Deref for RawBox<T> {
 impl<T> std::ops::DerefMut for RawBox<T> {
     fn deref_mut(&mut self) -> &mut Self::Target {
         &mut self.contents
-    }
-}
-
-#[cfg(feature = "json")]
-mod value_u32 {
-    use crate::types::FixedPointU16;
-    use serde::{self, Serializer};
-
-    pub fn serialize<S>(fixed: &FixedPointU16, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        serializer.serialize_u16(fixed.value())
-    }
-}
-
-#[cfg(feature = "json")]
-mod value_i16 {
-    use crate::types::FixedPointI8;
-    use serde::{self, Serializer};
-
-    pub fn serialize<S>(fixed: &FixedPointI8, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        serializer.serialize_i8(fixed.value())
-    }
-}
-
-#[cfg(feature = "json")]
-mod value_u8 {
-    use crate::types::FixedPointU8;
-    use serde::{self, Serializer};
-
-    pub fn serialize<S>(fixed: &FixedPointU8, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        serializer.serialize_u8(fixed.value())
     }
 }
 

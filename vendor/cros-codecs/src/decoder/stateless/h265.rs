@@ -2,19 +2,11 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-#[cfg(test)]
-mod dummy;
-#[cfg(feature = "vaapi")]
-mod vaapi;
-
 use std::cell::RefCell;
 use std::io::Cursor;
-use std::os::fd::AsFd;
-use std::os::fd::BorrowedFd;
 use std::rc::Rc;
 
-use anyhow::anyhow;
-use anyhow::Context;
+use crate::error::{bail, err, AnyResult, Context};
 
 use crate::codec::h265::dpb::Dpb;
 use crate::codec::h265::dpb::DpbEntry;
@@ -150,9 +142,9 @@ pub struct RefPicSet<T> {
     poc_lt_curr: [i32; MAX_DPB_SIZE],
     poc_lt_foll: [i32; MAX_DPB_SIZE],
 
-    ref_pic_set_lt_curr: [Option<DpbEntry<T>>; MAX_DPB_SIZE],
-    ref_pic_set_st_curr_after: [Option<DpbEntry<T>>; MAX_DPB_SIZE],
-    ref_pic_set_st_curr_before: [Option<DpbEntry<T>>; MAX_DPB_SIZE],
+    pub ref_pic_set_lt_curr: [Option<DpbEntry<T>>; MAX_DPB_SIZE],
+    pub ref_pic_set_st_curr_after: [Option<DpbEntry<T>>; MAX_DPB_SIZE],
+    pub ref_pic_set_st_curr_before: [Option<DpbEntry<T>>; MAX_DPB_SIZE],
     ref_pic_set_st_foll: [Option<DpbEntry<T>>; MAX_DPB_SIZE],
     ref_pic_set_lt_foll: [Option<DpbEntry<T>>; MAX_DPB_SIZE],
 }
@@ -168,7 +160,7 @@ where
         hdr: &SliceHeader,
         pps: &Pps,
         cur_pic: &PictureData,
-    ) -> anyhow::Result<ReferencePicLists<T>> {
+    ) -> AnyResult<ReferencePicLists<T>> {
         let mut ref_pic_lists = ReferencePicLists::default();
 
         // I slices do not use inter prediction.
@@ -176,32 +168,35 @@ where
             return Ok(ref_pic_lists);
         }
 
+        let curr_pic_ref = pps.scc_extension_flag && pps.scc_extension.curr_pic_ref_enabled_flag;
         if self.num_poc_st_curr_before == 0
             && self.num_poc_st_curr_after == 0
             && self.num_poc_lt_curr == 0
-            && pps.scc_extension_flag
-            && !pps.scc_extension.curr_pic_ref_enabled_flag
+            && !curr_pic_ref
         {
-            // Let's try and keep going, if it is a broken stream then maybe it
-            // will sort itself out as we go. In any case, we must not loop
-            // infinitely here.
-            log::error!("Bug or broken stream: out of pictures and can't build ref pic lists.");
+            crate::log::error!(
+                "Bug or broken stream: out of pictures and can't build ref pic lists."
+            );
             return Ok(ref_pic_lists);
         }
 
         let rplm = &hdr.ref_pic_list_modification;
 
-        let num_rps_curr_temp_list0 =
-            std::cmp::max(u32::from(hdr.num_ref_idx_l0_active_minus1) + 1, hdr.num_pic_total_curr);
+        let l0_active = usize::from(hdr.num_ref_idx_l0_active_minus1) + 1;
+        if l0_active > MAX_DPB_SIZE {
+            bail!("Invalid num_ref_idx_l0_active_minus1 {}", hdr.num_ref_idx_l0_active_minus1);
+        }
+        let num_rps_curr_temp_list0 = std::cmp::max(l0_active as u32, hdr.num_pic_total_curr);
+        if num_rps_curr_temp_list0 as usize > MAX_DPB_SIZE {
+            bail!("Invalid num_rps_curr_temp_list0 {}", num_rps_curr_temp_list0);
+        }
 
-        // This could be simplified using a Vec, but lets not change the
-        // algorithm from the spec too much.
         let mut ref_pic_list_temp0: [Option<RefPicListEntry<T>>; MAX_DPB_SIZE] = Default::default();
 
         // Equation 8-8
         let mut r_idx = 0;
-        assert!(num_rps_curr_temp_list0 as usize <= MAX_DPB_SIZE);
         while r_idx < num_rps_curr_temp_list0 {
+            let start_r_idx = r_idx;
             let mut i = 0;
             while i < self.num_poc_st_curr_before && r_idx < num_rps_curr_temp_list0 {
                 ref_pic_list_temp0[r_idx as usize] =
@@ -229,19 +224,26 @@ where
                 r_idx += 1;
             }
 
-            if pps.scc_extension.curr_pic_ref_enabled_flag {
+            if curr_pic_ref && r_idx < num_rps_curr_temp_list0 {
                 ref_pic_list_temp0[r_idx as usize] =
                     Some(RefPicListEntry::CurrentPicture(cur_pic.clone()));
 
                 r_idx += 1;
             }
+
+            if r_idx == start_r_idx {
+                bail!("Empty H.265 RPS while building ref_pic_list_temp0");
+            }
         }
 
         // Equation 8-9
-        for r_idx in 0..=usize::from(hdr.num_ref_idx_l0_active_minus1) {
+        for r_idx in 0..l0_active {
             let entry = if rplm.ref_pic_list_modification_flag_l0 {
-                let idx = rplm.list_entry_l0[r_idx];
-                ref_pic_list_temp0[idx as usize].clone()
+                let idx = usize::try_from(rplm.list_entry_l0[r_idx]).unwrap_or(usize::MAX);
+                ref_pic_list_temp0
+                    .get(idx)
+                    .ok_or_else(|| err!("H.265 list_entry_l0[{r_idx}]={idx} out of bounds"))?
+                    .clone()
             } else {
                 ref_pic_list_temp0[r_idx].clone()
             };
@@ -249,11 +251,11 @@ where
             ref_pic_lists.ref_pic_list0[r_idx] = entry;
         }
 
-        if pps.scc_extension.curr_pic_ref_enabled_flag
+        if curr_pic_ref
             && !rplm.ref_pic_list_modification_flag_l0
-            && num_rps_curr_temp_list0 > (u32::from(hdr.num_ref_idx_l0_active_minus1) + 1)
+            && num_rps_curr_temp_list0 > (l0_active as u32)
         {
-            ref_pic_lists.ref_pic_list0[r_idx as usize] =
+            ref_pic_lists.ref_pic_list0[l0_active - 1] =
                 Some(RefPicListEntry::CurrentPicture(cur_pic.clone()));
         }
 
@@ -261,15 +263,22 @@ where
             let mut ref_pic_list_temp1: [Option<RefPicListEntry<T>>; MAX_DPB_SIZE] =
                 Default::default();
 
-            let num_rps_curr_temp_list1 = std::cmp::max(
-                u32::from(hdr.num_ref_idx_l1_active_minus1) + 1,
-                hdr.num_pic_total_curr,
-            );
+            let l1_active = usize::from(hdr.num_ref_idx_l1_active_minus1) + 1;
+            if l1_active > MAX_DPB_SIZE {
+                bail!(
+                    "Invalid num_ref_idx_l1_active_minus1 {}",
+                    hdr.num_ref_idx_l1_active_minus1
+                );
+            }
+            let num_rps_curr_temp_list1 = std::cmp::max(l1_active as u32, hdr.num_pic_total_curr);
+            if num_rps_curr_temp_list1 as usize > MAX_DPB_SIZE {
+                bail!("Invalid num_rps_curr_temp_list1 {}", num_rps_curr_temp_list1);
+            }
 
             // Equation 8-10
             let mut r_idx = 0;
-            assert!(num_rps_curr_temp_list1 as usize <= MAX_DPB_SIZE);
             while r_idx < num_rps_curr_temp_list1 {
+                let start_r_idx = r_idx;
                 let mut i = 0;
                 while i < self.num_poc_st_curr_after && r_idx < num_rps_curr_temp_list1 {
                     ref_pic_list_temp1[r_idx as usize] =
@@ -294,19 +303,26 @@ where
                     r_idx += 1;
                 }
 
-                if pps.scc_extension.curr_pic_ref_enabled_flag {
+                if curr_pic_ref && r_idx < num_rps_curr_temp_list1 {
                     ref_pic_list_temp1[r_idx as usize] =
                         Some(RefPicListEntry::CurrentPicture(cur_pic.clone()));
 
                     r_idx += 1;
                 }
+
+                if r_idx == start_r_idx {
+                    bail!("Empty H.265 RPS while building ref_pic_list_temp1");
+                }
             }
 
             // Equation 8-11
-            for r_idx in 0..=usize::from(hdr.num_ref_idx_l1_active_minus1) {
+            for r_idx in 0..l1_active {
                 let entry = if rplm.ref_pic_list_modification_flag_l1 {
-                    let idx = rplm.list_entry_l1[r_idx];
-                    ref_pic_list_temp1[idx as usize].clone()
+                    let idx = usize::try_from(rplm.list_entry_l1[r_idx]).unwrap_or(usize::MAX);
+                    ref_pic_list_temp1
+                        .get(idx)
+                        .ok_or_else(|| err!("H.265 list_entry_l1[{r_idx}]={idx} out of bounds"))?
+                        .clone()
                 } else {
                     ref_pic_list_temp1[r_idx].clone()
                 };
@@ -472,23 +488,24 @@ where
     }
 
     /// Apply the parameters of `sps` to the decoder.
-    fn apply_sps(&mut self, sps: &Sps) -> anyhow::Result<()> {
-        self.drain()?;
+    fn apply_sps(&mut self, sps: &Sps) {
+        let _ = self.drain();
         self.codec.negotiation_info = NegotiationInfo::from(sps);
 
         let max_dpb_size = std::cmp::min(sps.max_dpb_size(), 16);
         self.codec.dpb.set_max_num_pics(max_dpb_size);
         self.coded_resolution =
             Resolution { width: u32::from(sps.width()), height: u32::from(sps.height()) };
-        Ok(())
     }
 
     // See 8.3.2, Note 2.
-    fn st_ref_pic_set<'a>(hdr: &'a SliceHeader, sps: &'a Sps) -> &'a ShortTermRefPicSet {
+    fn st_ref_pic_set<'a>(hdr: &'a SliceHeader, sps: &'a Sps) -> AnyResult<&'a ShortTermRefPicSet> {
         if hdr.curr_rps_idx == sps.num_short_term_ref_pic_sets {
-            &hdr.short_term_ref_pic_set
+            Ok(&hdr.short_term_ref_pic_set)
         } else {
-            &sps.short_term_ref_pic_set[usize::from(hdr.curr_rps_idx)]
+            sps.short_term_ref_pic_set
+                .get(usize::from(hdr.curr_rps_idx))
+                .ok_or_else(|| err!("H.265 curr_rps_idx {} out of bounds", hdr.curr_rps_idx))
         }
     }
 
@@ -498,7 +515,7 @@ where
         slice: &Slice,
         sps: &Sps,
         cur_pic: &PictureData,
-    ) -> anyhow::Result<()> {
+    ) -> AnyResult<()> {
         let hdr = &slice.header;
 
         if cur_pic.nalu_type.is_irap() && cur_pic.no_rasl_output_flag {
@@ -518,7 +535,7 @@ where
             self.codec.rps.num_poc_lt_curr = 0;
             self.codec.rps.num_poc_lt_foll = 0;
         } else {
-            let curr_st_rps = Self::st_ref_pic_set(hdr, sps);
+            let curr_st_rps = Self::st_ref_pic_set(hdr, sps)?;
             let mut j = 0;
             let mut k = 0;
             for i in 0..usize::from(curr_st_rps.num_negative_pics) {
@@ -586,7 +603,7 @@ where
     }
 
     // See the derivation process in the second half of 8.3.2.
-    fn derive_and_mark_rps(&mut self) -> anyhow::Result<()> {
+    fn derive_and_mark_rps(&mut self) -> AnyResult<()> {
         let max_pic_order_cnt_lsb = self.codec.max_pic_order_cnt_lsb;
 
         // Equation 8-6
@@ -597,7 +614,7 @@ where
                 let reference = self.codec.dpb.find_ref_by_poc_masked(poc, mask);
 
                 if reference.is_none() {
-                    log::warn!("No reference found for poc {} and mask {}", poc, mask);
+                    crate::log::warn!("No reference found for poc {} and mask {}", poc, mask);
                 }
 
                 self.codec.rps.ref_pic_set_lt_curr[i] = reference;
@@ -606,7 +623,7 @@ where
                 let reference = self.codec.dpb.find_ref_by_poc(poc);
 
                 if reference.is_none() {
-                    log::warn!("No reference found for poc {}", poc);
+                    crate::log::warn!("No reference found for poc {}", poc);
                 }
 
                 self.codec.rps.ref_pic_set_lt_curr[i] = reference;
@@ -620,7 +637,7 @@ where
                 let reference = self.codec.dpb.find_ref_by_poc_masked(poc, mask);
 
                 if reference.is_none() {
-                    log::warn!("No reference found for poc {} and mask {}", poc, mask);
+                    crate::log::warn!("No reference found for poc {} and mask {}", poc, mask);
                 }
 
                 self.codec.rps.ref_pic_set_lt_foll[i] = reference;
@@ -629,7 +646,7 @@ where
                 let reference = self.codec.dpb.find_ref_by_poc(poc);
 
                 if reference.is_none() {
-                    log::warn!("No reference found for poc {}", poc);
+                    crate::log::warn!("No reference found for poc {}", poc);
                 }
 
                 self.codec.rps.ref_pic_set_lt_foll[i] = reference;
@@ -650,7 +667,7 @@ where
             let reference = self.codec.dpb.find_short_term_ref_by_poc(poc);
 
             if reference.is_none() {
-                log::warn!("No reference found for poc {}", poc);
+                crate::log::warn!("No reference found for poc {}", poc);
             }
 
             self.codec.rps.ref_pic_set_st_curr_before[i] = reference;
@@ -661,7 +678,7 @@ where
             let reference = self.codec.dpb.find_short_term_ref_by_poc(poc);
 
             if reference.is_none() {
-                log::warn!("No reference found for poc {}", poc);
+                crate::log::warn!("No reference found for poc {}", poc);
             }
 
             self.codec.rps.ref_pic_set_st_curr_after[i] = reference;
@@ -672,7 +689,7 @@ where
             let reference = self.codec.dpb.find_short_term_ref_by_poc(poc);
 
             if reference.is_none() {
-                log::warn!("No reference found for poc {}", poc);
+                crate::log::warn!("No reference found for poc {}", poc);
             }
 
             self.codec.rps.ref_pic_set_st_foll[i] = reference;
@@ -721,12 +738,12 @@ where
 
         let dpb_len = self.codec.dpb.entries().len();
         if dpb_len != total_rps_len {
-            log::warn!(
+            crate::log::warn!(
                 "The total RPS length {} is not the same as the DPB length {}",
                 total_rps_len,
                 dpb_len
             );
-            log::warn!("A reference pic may be in more than one RPS list. This is against the specification. See 8.3.2. NOTE 5")
+            crate::log::warn!("A reference pic may be in more than one RPS list. This is against the specification. See 8.3.2. NOTE 5");
         }
 
         // According to Chromium, unavailable reference pictures are handled by
@@ -735,8 +752,8 @@ where
     }
 
     /// Drain the decoder, processing all pending frames.
-    fn drain(&mut self) -> anyhow::Result<()> {
-        log::debug!("Draining the decoder");
+    fn drain(&mut self) -> AnyResult<()> {
+        crate::log::debug!("Draining the decoder");
 
         // Finish the current picture if there is one pending.
         if let Some(cur_pic) = self.codec.current_pic.take() {
@@ -745,12 +762,12 @@ where
 
         let pics = self.codec.dpb.drain();
 
-        log::debug!(
+        crate::log::debug!(
             "Adding POCs {:?} to the ready queue while draining",
             pics.iter().map(|p| p.0.borrow().pic_order_cnt_val).collect::<Vec<_>>()
         );
 
-        log::trace!("{:#?}", pics.iter().map(|p| p.0.borrow()).collect::<Vec<_>>());
+        crate::log::trace!("{:#?}", pics.iter().map(|p| p.0.borrow()).collect::<Vec<_>>());
 
         self.ready_queue.extend(pics.into_iter().map(|h| h.1));
         self.codec.dpb.clear();
@@ -778,7 +795,7 @@ where
     fn bump_as_needed(
         &mut self,
         bumping_type: BumpingType,
-    ) -> anyhow::Result<Vec<DpbEntry<B::Handle>>> {
+    ) -> AnyResult<Vec<DpbEntry<B::Handle>>> {
         let mut pics = vec![];
 
         let needs_bumping = match bumping_type {
@@ -799,7 +816,7 @@ where
     }
 
     // See C.5.2.2
-    fn update_dpb_before_decoding(&mut self, cur_pic: &PictureData) -> anyhow::Result<()> {
+    fn update_dpb_before_decoding(&mut self, cur_pic: &PictureData) -> AnyResult<()> {
         if cur_pic.nalu_type.is_irap()
             && cur_pic.no_rasl_output_flag
             && !self.codec.first_picture_after_eos
@@ -813,12 +830,12 @@ where
             self.codec.dpb.remove_unused();
             let bumped = self.bump_as_needed(BumpingType::BeforeDecoding)?;
 
-            log::debug!(
+            crate::log::debug!(
                 "Adding POCs {:?} to the ready queue before decoding",
                 bumped.iter().map(|p| p.0.borrow().pic_order_cnt_val).collect::<Vec<_>>()
             );
 
-            log::trace!("{:#?}", bumped.iter().map(|p| p.0.borrow()).collect::<Vec<_>>());
+            crate::log::trace!("{:#?}", bumped.iter().map(|p| p.0.borrow()).collect::<Vec<_>>());
 
             let bumped = bumped.into_iter().map(|p| p.1).collect::<Vec<_>>();
             self.ready_queue.extend(bumped);
@@ -865,7 +882,7 @@ where
             // references to pictures that are not present in the bitstream.
             // RASL pictures are not used as reference pictures for the decoding
             // process of non-RASL pictures.
-            log::debug!(
+            crate::log::debug!(
                 "Dropping POC {}, as it may not be decodable according to the specification",
                 pic.pic_order_cnt_val
             );
@@ -873,7 +890,7 @@ where
             return Ok(None);
         }
 
-        log::debug!("Decode picture POC {}", pic.pic_order_cnt_val);
+        crate::log::debug!("Decode picture POC {}", pic.pic_order_cnt_val);
 
         let pps = self
             .codec
@@ -898,7 +915,7 @@ where
         Ok(Some(CurrentPicState { pic, backend_pic, ref_pic_lists: Default::default() }))
     }
 
-    fn update_current_set_ids(&mut self, pps_id: u8) -> anyhow::Result<()> {
+    fn update_current_set_ids(&mut self, pps_id: u8) -> AnyResult<()> {
         let pps = self.codec.parser.get_pps(pps_id).context("Invalid PPS")?;
 
         self.codec.cur_sps_id = pps.seq_parameter_set_id;
@@ -910,7 +927,7 @@ where
         &mut self,
         pic: &mut CurrentPicState<B::Handle, B::Picture>,
         slice: &Slice,
-    ) -> anyhow::Result<()> {
+    ) -> AnyResult<()> {
         // A dependent slice may refer to a previous SPS which
         // is not the one currently in use.
         self.update_current_set_ids(slice.header.pic_parameter_set_id)?;
@@ -927,7 +944,7 @@ where
         // Make sure that no negotiation is possible mid-picture. How could it?
         // We'd lose the context with the previous slices on it.
         if Self::negotiation_possible(sps, &self.codec.dpb, &self.codec.negotiation_info) {
-            anyhow::bail!("invalid stream: mid-frame format negotiation requested");
+            bail!("invalid stream: mid-frame format negotiation requested");
         }
 
         self.backend.decode_slice(
@@ -945,8 +962,8 @@ where
     fn finish_picture(
         &mut self,
         pic: CurrentPicState<B::Handle, B::Picture>,
-    ) -> anyhow::Result<()> {
-        log::debug!("Finishing picture POC {:?}", pic.pic.pic_order_cnt_val);
+    ) -> AnyResult<()> {
+        crate::log::debug!("Finishing picture POC {:?}", pic.pic.pic_order_cnt_val);
 
         // Submit the picture to the backend.
         let handle = self.submit_picture(pic.backend_pic)?;
@@ -964,15 +981,15 @@ where
         self.codec
             .dpb
             .store_picture(Rc::new(RefCell::new(pic)), handle)
-            .map_err(|err| anyhow!(err))?;
+            .map_err(|e| err!(e))?;
         let bumped = self.bump_as_needed(BumpingType::AfterDecoding)?;
 
-        log::debug!(
+        crate::log::debug!(
             "Adding POCs {:?} to the ready queue after decoding",
             bumped.iter().map(|p| p.0.borrow().pic_order_cnt_val).collect::<Vec<_>>()
         );
 
-        log::trace!("{:#?}", bumped.iter().map(|p| p.0.borrow()).collect::<Vec<_>>());
+        crate::log::trace!("{:#?}", bumped.iter().map(|p| p.0.borrow()).collect::<Vec<_>>());
 
         let bumped = bumped.into_iter().map(|p| p.1).collect::<Vec<_>>();
         self.ready_queue.extend(bumped);
@@ -983,7 +1000,7 @@ where
     fn renegotiate_if_needed(
         &mut self,
         renegotiation_type: RenegotiationType,
-    ) -> anyhow::Result<()> {
+    ) -> AnyResult<()> {
         let sps = match renegotiation_type {
             RenegotiationType::CurrentSps => {
                 self.codec.parser.get_sps(self.codec.cur_sps_id).context("Invalid SPS")?
@@ -1013,7 +1030,7 @@ where
         nalu: Nalu,
         alloc_cb: &mut dyn FnMut() -> Option<<B::Handle as DecodedHandle>::Frame>,
     ) -> Result<(), DecodeError> {
-        log::debug!("Processing NALU {:?}, length is {}", nalu.header.type_, nalu.size);
+        crate::log::debug!("Processing NALU {:?}, length is {}", nalu.header.type_, nalu.size);
 
         match nalu.header.type_ {
             NaluType::VpsNut => {
@@ -1072,7 +1089,7 @@ where
                 let first_slice_segment_in_pic_flag = slice.header.first_slice_segment_in_pic_flag;
 
                 if slice.header.dependent_slice_segment_flag {
-                    let previous_independent_header = self.codec.last_independent_slice_header.as_ref().ok_or(anyhow!("Cannot process an dependent slice without first processing and independent one"))?.clone();
+                    let previous_independent_header = self.codec.last_independent_slice_header.as_ref().ok_or_else(|| err!("Cannot process a dependent slice without first processing an independent one"))?.clone();
                     slice
                         .replace_header(previous_independent_header)
                         .map_err(|err| DecodeError::ParseFrameError(err))?;
@@ -1105,8 +1122,8 @@ where
                 self.codec.first_picture_in_bitstream = true;
             }
 
-            other => {
-                log::debug!("Unsupported NAL unit type {:?}", other,);
+            _other => {
+                crate::log::debug!("Unsupported NAL unit type {:?}", _other,);
             }
         }
 
@@ -1161,8 +1178,8 @@ where
             let mut cursor = Cursor::new(bitstream);
 
             while let Ok(nalu) = Nalu::next(&mut cursor) {
-                // In the Reset state we can resume decoding from any key frame.
-                if nalu.header.type_.is_idr() {
+                // In the Reset state we can resume decoding from any IRAP (IDR, CRA, BLA).
+                if nalu.header.type_.is_irap() {
                     self.decoding_state = DecodingState::Decoding;
                     break;
                 }
@@ -1184,8 +1201,6 @@ where
             }
             // Ask the client to confirm the format before we can process this.
             DecodingState::FlushingForDRC | DecodingState::AwaitingFormat(_) => {
-                // Start signaling the awaiting format event to process a format change.
-                self.awaiting_format_event.write(1).unwrap();
                 return Err(DecodeError::CheckEvents);
             }
             DecodingState::Decoding => {
@@ -1198,6 +1213,14 @@ where
 
     fn flush(&mut self) -> Result<(), DecodeError> {
         self.drain()?;
+        self.codec.dpb.clear();
+        self.codec.rps = Default::default();
+        self.codec.prev_tid_0_pic = None;
+        self.codec.first_picture_in_bitstream = true;
+        self.codec.first_picture_after_eos = true;
+        self.codec.irap_no_rasl_output_flag = false;
+        self.codec.last_independent_slice_header = None;
+        self.codec.pending_pps.clear();
         self.decoding_state = DecodingState::Reset;
 
         Ok(())
@@ -1205,161 +1228,99 @@ where
 
     fn next_event(&mut self) -> Option<DecoderEvent<B::Handle>> {
         self.query_next_event(|decoder, sps| {
-            // Apply the SPS settings to the decoder so we don't enter the AwaitingFormat state
-            // on the next decode() call.
-            // TODO: unwrap this for now, but ideally change this closure to return Result
-            decoder.apply_sps(sps).unwrap();
+            decoder.apply_sps(sps);
         })
     }
 
     fn stream_info(&self) -> Option<&StreamInfo> {
         self.backend.stream_info()
     }
-
-    fn poll_fd(&self) -> BorrowedFd {
-        self.epoll_fd.0.as_fd()
-    }
 }
 
 #[cfg(test)]
-pub mod tests {
-
-    use crate::bitstream_utils::NalIterator;
-    use crate::codec::h265::parser::Nalu;
-    use crate::decoder::stateless::h265::H265;
-    use crate::decoder::stateless::tests::test_decode_stream;
-    use crate::decoder::stateless::tests::TestStream;
-    use crate::decoder::stateless::StatelessDecoder;
-    use crate::decoder::BlockingMode;
-    use crate::utils::simple_playback_loop;
-    use crate::utils::simple_playback_loop_owned_frames;
-    use crate::DecodedFormat;
-
-    /// Run `test` using the dummy decoder, in both blocking and non-blocking modes.
-    fn test_decoder_dummy(test: &TestStream, blocking_mode: BlockingMode) {
-        let decoder = StatelessDecoder::<H265, _>::new_dummy(blocking_mode).unwrap();
-
-        test_decode_stream(
-            |d, s, f| {
-                simple_playback_loop(
-                    d,
-                    NalIterator::<Nalu>::new(s),
-                    f,
-                    &mut simple_playback_loop_owned_frames,
-                    DecodedFormat::NV12,
-                    blocking_mode,
-                )
-            },
-            decoder,
-            test,
-            false,
-            false,
-        );
-    }
-
-    /// A 64x64 progressive byte-stream encoded I-frame to make it easier to
-    /// spot errors on the libva trace.
-    /// Encoded with the following GStreamer pipeline:
-    ///
-    /// gst-launch-1.0 videotestsrc num-buffers=1 ! video/x-raw,format=I420,width=64,height=64 ! x265enc ! video/x-h265,profile=main ! filesink location="64x64-I.h265"
-    pub const DECODE_64X64_PROGRESSIVE_I: TestStream = TestStream {
-        stream: include_bytes!("../../codec/h265/test_data/64x64-I.h265"),
-        crcs: include_str!("../../codec/h265/test_data/64x64-I.h265.crc"),
-    };
+mod regression_tests {
+    use super::*;
+    use crate::codec::h265::parser::SliceType;
 
     #[test]
-    fn test_64x64_progressive_i_block() {
-        test_decoder_dummy(&DECODE_64X64_PROGRESSIVE_I, BlockingMode::Blocking);
+    fn empty_rps_non_scc_does_not_hang() {
+        let rps: RefPicSet<()> = RefPicSet::default();
+        let mut hdr = SliceHeader::default();
+        hdr.type_ = SliceType::P;
+        hdr.num_ref_idx_l0_active_minus1 = 0;
+        let pps = Pps::default(); // scc_extension_flag == false
+        let pic = PictureData::default();
+        let lists = rps.build_ref_pic_lists(&hdr, &pps, &pic).unwrap();
+        assert!(lists.ref_pic_list0[0].is_none());
     }
 
     #[test]
-    fn test_64x64_progressive_i_nonblock() {
-        test_decoder_dummy(&DECODE_64X64_PROGRESSIVE_I, BlockingMode::NonBlocking);
+    fn oob_ref_idx_and_curr_rps_idx_return_err() {
+        let mut rps: RefPicSet<()> = RefPicSet::default();
+        rps.num_poc_st_curr_before = 1;
+        let mut hdr = SliceHeader::default();
+        hdr.type_ = SliceType::P;
+        hdr.num_ref_idx_l0_active_minus1 = 20;
+        let pps = Pps::default();
+        let pic = PictureData::default();
+        assert!(rps.build_ref_pic_lists(&hdr, &pps, &pic).is_err());
+
+        let mut sps = Sps::default();
+        sps.num_short_term_ref_pic_sets = 2;
+        hdr.curr_rps_idx = 5;
+        assert!(StatelessDecoder::<H265, DummyEmptyBackend>::st_ref_pic_set(&hdr, &sps).is_err());
     }
 
-    /// A 64x64 progressive byte-stream encoded I-frame and P-frame to make
-    /// it easier to spot errors on the libva trace.
-    /// Encoded with the following GStreamer pipeline:
-    /// gst-launch-1.0 videotestsrc num-buffers=2 ! video/x-raw,format=I420,width=64,height=64 ! x265enc option-string="b-adapt=0" ! video/x-h265,profile=main ! filesink location="64x64-I-P.h265"
-    pub const DECODE_64X64_PROGRESSIVE_I_P: TestStream = TestStream {
-        stream: include_bytes!("../../codec/h265/test_data/64x64-I-P.h265"),
-        crcs: include_str!("../../codec/h265/test_data/64x64-I-P.h265.crc"),
-    };
-
-    #[test]
-    fn test_64x64_progressive_i_p_block() {
-        test_decoder_dummy(&DECODE_64X64_PROGRESSIVE_I_P, BlockingMode::Blocking);
+    struct DummyEmptyBackend;
+    struct DummyHandle;
+    impl DecodedHandle for DummyHandle {
+        type Frame = ();
+        fn video_frame(&self) -> std::sync::Arc<()> { std::sync::Arc::new(()) }
+        fn timestamp(&self) -> u64 { 0 }
+        fn coded_resolution(&self) -> Resolution { Resolution::default() }
+        fn display_resolution(&self) -> Resolution { Resolution::default() }
+        fn is_ready(&self) -> bool { true }
+        fn sync(&self) -> Result<(), String> { Ok(()) }
     }
-
-    #[test]
-    fn test_64x64_progressive_i_p_nonblock() {
-        test_decoder_dummy(&DECODE_64X64_PROGRESSIVE_I_P, BlockingMode::NonBlocking);
+    impl Clone for DummyHandle {
+        fn clone(&self) -> Self { Self }
     }
-
-    /// A 64x64 progressive byte-stream encoded I-P-B-P sequence to make it
-    /// easier to it easier to spot errors on the libva trace.
-    /// Encoded with the following GStreamer pipeline:
-    /// gst-launch-1.0 videotestsrc num-buffers=3 ! video/x-raw,format=I420,width=64,height=64 ! x265enc option-string="b-adapt=0:bframes=1" ! video/x-h265,profile=main ! filesink location="64x64-I-P-B-P.h265"
-    pub const DECODE_64X64_PROGRESSIVE_I_P_B_P: TestStream = TestStream {
-        stream: include_bytes!("../../codec/h265/test_data/64x64-I-P-B-P.h265"),
-        crcs: include_str!("../../codec/h265/test_data/64x64-I-P-B-P.h265.crc"),
-    };
-
-    #[test]
-    fn test_64x64_progressive_i_p_b_p_block() {
-        test_decoder_dummy(&DECODE_64X64_PROGRESSIVE_I_P_B_P, BlockingMode::Blocking);
+    impl StatelessDecoderBackend for DummyEmptyBackend {
+        type Handle = DummyHandle;
+        fn stream_info(&self) -> Option<&StreamInfo> { None }
+        fn reset_backend(&mut self) -> Result<(), String> { Ok(()) }
     }
-
-    #[test]
-    fn test_64x64_progressive_i_p_b_p_nonblock() {
-        test_decoder_dummy(&DECODE_64X64_PROGRESSIVE_I_P_B_P, BlockingMode::NonBlocking);
+    impl StatelessDecoderBackendPicture<H265> for DummyEmptyBackend {
+        type Picture = ();
     }
-
-    /// Same as Chromium's test-25fps.h265
-    pub const DECODE_TEST_25FPS: TestStream = TestStream {
-        stream: include_bytes!("../../codec/h265/test_data/test-25fps.h265"),
-        crcs: include_str!("../../codec/h265/test_data/test-25fps.h265.crc"),
-    };
-
-    #[test]
-    fn test_25fps_block() {
-        test_decoder_dummy(&DECODE_TEST_25FPS, BlockingMode::Blocking);
-    }
-
-    #[test]
-    fn test_25fps_nonblock() {
-        test_decoder_dummy(&DECODE_TEST_25FPS, BlockingMode::NonBlocking);
-    }
-
-    /// Same as Chromium's bear.h265
-    pub const DECODE_BEAR: TestStream = TestStream {
-        stream: include_bytes!("../../codec/h265/test_data/bear.h265"),
-        crcs: include_str!("../../codec/h265/test_data/bear.h265.crc"),
-    };
-
-    #[test]
-    fn test_bear_block() {
-        test_decoder_dummy(&DECODE_BEAR, BlockingMode::Blocking);
-    }
-
-    #[test]
-    fn test_bear_nonblock() {
-        test_decoder_dummy(&DECODE_BEAR, BlockingMode::NonBlocking);
-    }
-
-    /// Same as Chromium's bbb.h265
-    pub const DECODE_BBB: TestStream = TestStream {
-        stream: include_bytes!("../../codec/h265/test_data/bbb.h265"),
-        crcs: include_str!("../../codec/h265/test_data/bbb.h265.crc"),
-    };
-
-    #[test]
-    fn test_bbb_block() {
-        test_decoder_dummy(&DECODE_BBB, BlockingMode::Blocking);
-    }
-
-    #[test]
-    fn test_bbb_nonblock() {
-        test_decoder_dummy(&DECODE_BBB, BlockingMode::NonBlocking);
+    impl StatelessH265DecoderBackend for DummyEmptyBackend {
+        fn new_sequence(&mut self, _: &Sps) -> StatelessBackendResult<()> { Ok(()) }
+        fn new_picture(
+            &mut self,
+            _: u64,
+            _: &mut dyn FnMut() -> Option<()>,
+        ) -> NewPictureResult<()> { Ok(()) }
+        fn begin_picture(
+            &mut self,
+            _: &mut (),
+            _: &PictureData,
+            _: &Sps,
+            _: &Pps,
+            _: &Dpb<DummyHandle>,
+            _: &RefPicSet<DummyHandle>,
+            _: &Slice,
+        ) -> StatelessBackendResult<()> { Ok(()) }
+        fn decode_slice(
+            &mut self,
+            _: &mut (),
+            _: &Slice,
+            _: &Sps,
+            _: &Pps,
+            _: &[Option<RefPicListEntry<DummyHandle>>; 16],
+            _: &[Option<RefPicListEntry<DummyHandle>>; 16],
+        ) -> StatelessBackendResult<()> { Ok(()) }
+        fn submit_picture(&mut self, _: ()) -> StatelessBackendResult<DummyHandle> {
+            Ok(DummyHandle)
+        }
     }
 }

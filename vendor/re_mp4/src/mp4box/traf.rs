@@ -1,58 +1,17 @@
-#[cfg(feature = "json")]
-use serde::Serialize;
 use std::io::{Read, Seek};
 
 use crate::mp4box::{
-    box_start, skip_box, skip_bytes_to, BoxHeader, BoxType, Error, Mp4Box, ReadBox, Result,
-    HEADER_SIZE,
+    box_start, skip_box, skip_bytes_to, BoxHeader, BoxType, Error, ReadBox, Result,
 };
 use crate::mp4box::{tfdt::TfdtBox, tfhd::TfhdBox, trun::TrunBox};
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
-#[cfg_attr(feature = "json", derive(Serialize))]
 pub struct TrafBox {
     pub tfhd: TfhdBox,
     pub tfdt: Option<TfdtBox>,
     pub truns: Vec<TrunBox>,
 }
 
-impl TrafBox {
-    pub fn get_type(&self) -> BoxType {
-        BoxType::TrafBox
-    }
-
-    pub fn get_size(&self) -> u64 {
-        let mut size = HEADER_SIZE;
-        size += self.tfhd.box_size();
-        if let Some(ref tfdt) = self.tfdt {
-            size += tfdt.box_size();
-        }
-        for trun in &self.truns {
-            size += trun.box_size();
-        }
-        size
-    }
-}
-
-impl Mp4Box for TrafBox {
-    fn box_type(&self) -> BoxType {
-        self.get_type()
-    }
-
-    fn box_size(&self) -> u64 {
-        self.get_size()
-    }
-
-    #[cfg(feature = "json")]
-    fn to_json(&self) -> Result<String> {
-        Ok(serde_json::to_string(&self).expect("Failed to convert to JSON"))
-    }
-
-    fn summary(&self) -> Result<String> {
-        let s = String::new();
-        Ok(s)
-    }
-}
 
 impl<R: Read + Seek> ReadBox<&mut R> for TrafBox {
     fn read_box(reader: &mut R, size: u64) -> Result<Self> {

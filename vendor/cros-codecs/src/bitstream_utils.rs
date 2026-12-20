@@ -2,22 +2,27 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+#[cfg(test)]
 use std::borrow::Cow;
 use std::fmt;
 use std::io::Cursor;
 use std::io::Read;
 use std::io::Seek;
 use std::io::SeekFrom;
+#[cfg(test)]
 use std::io::Write;
+#[cfg(test)]
 use std::marker::PhantomData;
 
+#[cfg(test)]
 use crate::codec::h264::parser::Nalu as H264Nalu;
+#[cfg(test)]
 use crate::codec::h265::parser::Nalu as H265Nalu;
 
 /// A bit reader for codec bitstreams. It properly handles emulation-prevention
 /// bytes and stop bits for H264.
 #[derive(Clone)]
-pub(crate) struct BitReader<'a> {
+pub struct BitReader<'a> {
     /// A reference into the next unread byte in the stream.
     data: Cursor<&'a [u8]>,
     /// Contents of the current byte. First unread bit starting at position 8 -
@@ -123,7 +128,11 @@ impl<'a> BitReader<'a> {
     }
 
     /// Reads a two's complement signed integer of length |num_bits|.
+    #[allow(dead_code)]
     pub fn read_bits_signed<U: TryFrom<i32>>(&mut self, num_bits: usize) -> Result<U, String> {
+        if num_bits == 0 {
+            return U::try_from(0).map_err(|_| ReadBitsError::ConversionFailed.to_string());
+        }
         let mut out: i32 = self
             .read_bits::<u32>(num_bits)?
             .try_into()
@@ -295,10 +304,12 @@ impl<'a> BitReader<'a> {
 }
 
 /// Iterator over IVF packets.
+#[cfg(test)]
 pub struct IvfIterator<'a> {
     cursor: Cursor<&'a [u8]>,
 }
 
+#[cfg(test)]
 impl<'a> IvfIterator<'a> {
     pub fn new(data: &'a [u8]) -> Self {
         let mut cursor = Cursor::new(data);
@@ -310,6 +321,7 @@ impl<'a> IvfIterator<'a> {
     }
 }
 
+#[cfg(test)]
 impl<'a> Iterator for IvfIterator<'a> {
     type Item = &'a [u8];
 
@@ -334,6 +346,7 @@ impl<'a> Iterator for IvfIterator<'a> {
 }
 
 /// Helper struct for synthesizing IVF file header
+#[cfg(test)]
 pub struct IvfFileHeader {
     pub magic: [u8; 4],
     pub version: u16,
@@ -347,6 +360,7 @@ pub struct IvfFileHeader {
     pub unused: u32,
 }
 
+#[cfg(test)]
 impl Default for IvfFileHeader {
     fn default() -> Self {
         Self {
@@ -364,6 +378,7 @@ impl Default for IvfFileHeader {
     }
 }
 
+#[cfg(test)]
 impl IvfFileHeader {
     pub const MAGIC: [u8; 4] = *b"DKIF";
     pub const CODEC_VP8: [u8; 4] = *b"VP80";
@@ -384,6 +399,7 @@ impl IvfFileHeader {
     }
 }
 
+#[cfg(test)]
 impl IvfFileHeader {
     /// Writes header into writer
     pub fn writo_into(&self, writer: &mut impl std::io::Write) -> std::io::Result<()> {
@@ -403,11 +419,13 @@ impl IvfFileHeader {
 }
 
 /// Helper struct for synthesizing IVF frame header
+#[cfg(test)]
 pub struct IvfFrameHeader {
     pub frame_size: u32,
     pub timestamp: u64,
 }
 
+#[cfg(test)]
 impl IvfFrameHeader {
     /// Writes header into writer
     pub fn writo_into(&self, writer: &mut impl std::io::Write) -> std::io::Result<()> {
@@ -418,14 +436,17 @@ impl IvfFrameHeader {
 }
 
 /// Iterator NALUs in a bitstream.
+#[cfg(test)]
 pub struct NalIterator<'a, Nalu>(Cursor<&'a [u8]>, PhantomData<Nalu>);
 
+#[cfg(test)]
 impl<'a, Nalu> NalIterator<'a, Nalu> {
     pub fn new(stream: &'a [u8]) -> Self {
         Self(Cursor::new(stream), PhantomData)
     }
 }
 
+#[cfg(test)]
 impl<'a> Iterator for NalIterator<'a, H264Nalu<'a>> {
     type Item = Cow<'a, [u8]>;
 
@@ -434,6 +455,7 @@ impl<'a> Iterator for NalIterator<'a, H264Nalu<'a>> {
     }
 }
 
+#[cfg(test)]
 impl<'a> Iterator for NalIterator<'a, H265Nalu<'a>> {
     type Item = Cow<'a, [u8]>;
 
@@ -442,12 +464,14 @@ impl<'a> Iterator for NalIterator<'a, H265Nalu<'a>> {
     }
 }
 
+#[cfg(test)]
 #[derive(Debug)]
 pub enum BitWriterError {
     InvalidBitCount,
     Io(std::io::Error),
 }
 
+#[cfg(test)]
 impl fmt::Display for BitWriterError {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {
@@ -457,20 +481,24 @@ impl fmt::Display for BitWriterError {
     }
 }
 
+#[cfg(test)]
 impl From<std::io::Error> for BitWriterError {
     fn from(err: std::io::Error) -> Self {
         BitWriterError::Io(err)
     }
 }
 
+#[cfg(test)]
 pub type BitWriterResult<T> = std::result::Result<T, BitWriterError>;
 
+#[cfg(test)]
 pub struct BitWriter<W: Write> {
     out: W,
     nth_bit: u8,
     curr_byte: u8,
 }
 
+#[cfg(test)]
 impl<W: Write> BitWriter<W> {
     pub fn new(writer: W) -> Self {
         Self { out: writer, curr_byte: 0, nth_bit: 0 }
@@ -521,24 +549,22 @@ impl<W: Write> BitWriter<W> {
         Ok(())
     }
 
-    /// Returns `true` if ['Self`] hold data that wasn't written to [`std::io::Write`]
-    pub fn has_data_pending(&self) -> bool {
-        self.nth_bit != 0
-    }
-
-    pub(crate) fn inner(&self) -> &W {
+    #[allow(dead_code)]
+    pub fn inner(&self) -> &W {
         &self.out
     }
 
+    #[allow(dead_code)]
     pub(crate) fn inner_mut(&mut self) -> &mut W {
         &mut self.out
     }
 }
 
+#[cfg(test)]
 impl<W: Write> Drop for BitWriter<W> {
     fn drop(&mut self) {
-        if let Err(e) = self.flush() {
-            log::error!("Unable to flush bits {e:?}");
+        if let Err(_e) = self.flush() {
+            crate::log::error!("Unable to flush bits {_e:?}");
         }
     }
 }
@@ -763,6 +789,7 @@ mod tests {
     #[test]
     fn read_signed_bits() {
         let mut reader = BitReader::new(&[0b1111_0000], false);
+        assert_eq!(reader.read_bits_signed::<i32>(0).unwrap(), 0);
         assert_eq!(reader.read_bits_signed::<i32>(4).unwrap(), -1);
     }
 }

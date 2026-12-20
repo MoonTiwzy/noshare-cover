@@ -1,15 +1,10 @@
-use byteorder::{BigEndian, ReadBytesExt};
-#[cfg(feature = "json")]
-use serde::Serialize;
+use crate::byteorder::{BigEndian, ReadBytesExt};
 use std::io::{Read, Seek};
 
 use crate::mp4box::{
-    box_start, read_box_header_ext, skip_bytes_to, BoxType, Mp4Box, ReadBox, Result,
-    HEADER_EXT_SIZE, HEADER_SIZE,
-};
+    box_start, read_box_header_ext, skip_bytes_to, ReadBox, Result,};
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
-#[cfg_attr(feature = "json", derive(Serialize))]
 pub struct TrexBox {
     pub version: u8,
     pub flags: u32,
@@ -20,38 +15,6 @@ pub struct TrexBox {
     pub default_sample_flags: u32,
 }
 
-impl TrexBox {
-    pub fn get_type(&self) -> BoxType {
-        BoxType::TrexBox
-    }
-
-    pub fn get_size(&self) -> u64 {
-        HEADER_SIZE + HEADER_EXT_SIZE + 20
-    }
-}
-
-impl Mp4Box for TrexBox {
-    fn box_type(&self) -> BoxType {
-        self.get_type()
-    }
-
-    fn box_size(&self) -> u64 {
-        self.get_size()
-    }
-
-    #[cfg(feature = "json")]
-    fn to_json(&self) -> Result<String> {
-        Ok(serde_json::to_string(&self).expect("Failed to convert to JSON"))
-    }
-
-    fn summary(&self) -> Result<String> {
-        let s = format!(
-            "track_id={} default_sample_duration={}",
-            self.track_id, self.default_sample_duration
-        );
-        Ok(s)
-    }
-}
 
 impl<R: Read + Seek> ReadBox<&mut R> for TrexBox {
     fn read_box(reader: &mut R, size: u64) -> Result<Self> {

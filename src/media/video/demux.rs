@@ -8,10 +8,14 @@
 use std::fs::File;
 use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use super::bitstream::{self, NalConfig};
 use super::pipeline::{Codec, Demuxer, Packet, PipeResult, VideoInfo};
+
+/// Maximum single compressed video packet accepted from a container (64 MiB).
+const MAX_PACKET_BYTES: usize = 64 * 1024 * 1024;
 
 /// How to turn a container sample into a decoder packet.
 enum Framing {
@@ -57,16 +61,24 @@ impl Framing {
         pkt: &mut Packet,
         pts: Duration,
         keyframe: bool,
+        prepend_params: bool,
         scratch: &mut Vec<u8>,
     ) -> bool {
         match self {
             Framing::Nal(cfg) => {
-                if bitstream::to_annexb_in_place(&mut pkt.data, cfg, keyframe, scratch).is_none() {
+                if bitstream::to_annexb_in_place(
+                    &mut pkt.data,
+                    cfg,
+                    keyframe || prepend_params,
+                    scratch,
+                )
+                .is_none()
+                {
                     return false;
                 }
             }
             Framing::Av1(config_obus) => {
-                if keyframe {
+                if keyframe || prepend_params {
                     bitstream::av1_prepend_config_obus(&mut pkt.data, config_obus, scratch);
                 }
             }
@@ -131,10 +143,16 @@ pub struct Mp4Demux {
     info: VideoInfo,
     framing: Framing,
     samples: Vec<re_mp4::Sample>,
+    #[cfg(test)]
     edits: Vec<re_mp4::ElstEntry>,
+    #[cfg(test)]
     movie_timescale: u32,
     has_audio_track: bool,
     next: usize,
+    /// True until the first packet is emitted after open/rewind so out-of-band
+    /// parameter sets (`avcC`/`hvcC`/`av1C`) are always prepended even on open-GOP
+    /// or missing-`stss` streams where sample 0 has `is_sync == false`.
+    first: bool,
     scratch: Vec<u8>,
 }
 
@@ -152,6 +170,7 @@ impl Mp4Demux {
             re_mp4::Mp4::read_tracks(&mut reader, size, video).map_err(|e| format!("MP4: {e}"))?;
 
         let has_audio_track = mp4.has_audio_track();
+        #[cfg(test)]
         let movie_timescale = mp4.movie_timescale();
         // Prefer an enabled multi-frame video track over disabled or 1-frame poster/attached_pic
         // tracks, breaking ties by lowest track_id.
@@ -182,10 +201,17 @@ impl Mp4Demux {
             codec,
         };
         // taken, not copied: there may be millions
+        #[cfg(test)]
         let (samples, edits) = mp4
             .into_tracks()
             .remove(&id)
             .map(|track| (track.samples, track.edits))
+            .unwrap_or_default();
+        #[cfg(not(test))]
+        let samples = mp4
+            .into_tracks()
+            .remove(&id)
+            .map(|track| track.samples)
             .unwrap_or_default();
 
         let pos = reader.stream_position().unwrap_or(u64::MAX);
@@ -193,12 +219,15 @@ impl Mp4Demux {
             info,
             framing,
             samples,
+            #[cfg(test)]
             edits,
+            #[cfg(test)]
             movie_timescale,
             has_audio_track,
             file: reader,
             pos,
             next: 0,
+            first: true,
             scratch: Vec::new(),
         })
     }
@@ -208,12 +237,12 @@ impl Mp4Demux {
         self.has_audio_track
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn edits(&self) -> &[re_mp4::ElstEntry] {
         &self.edits
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn movie_timescale(&self) -> u32 {
         self.movie_timescale
     }
@@ -236,16 +265,20 @@ impl Demuxer for Mp4Demux {
         &self.info
     }
 
+    fn is_single_frame(&self) -> bool {
+        self.samples.len() == 1
+    }
+
     fn next_packet(&mut self) -> PipeResult<Option<Packet>> {
         let mut pkt = Packet::default();
         Ok(self.next_packet_into(&mut pkt)?.then_some(pkt))
     }
 
     fn next_packet_into(&mut self, pkt: &mut Packet) -> PipeResult<bool> {
-        // skip broken samples, but not indefinitely
+        // skip broken or oversized samples, but not indefinitely
         while let Some(s) = self.samples.get(self.next).copied() {
             self.next += 1;
-            if s.size == 0 || s.size > 256 * 1024 * 1024 {
+            if s.size == 0 || s.size > MAX_PACKET_BYTES as u64 {
                 continue;
             }
             if self.pos != s.offset {
@@ -262,21 +295,42 @@ impl Demuxer for Mp4Demux {
                 }
             }
             self.pos = u64::MAX;
-            pkt.data.resize(s.size as usize, 0);
-            self.file
-                .read_exact(&mut pkt.data)
+            let size = s.size as usize;
+            pkt.data.clear();
+            // Reserve 32 extra bytes so `read_to_end`'s trailing EOF probe never
+            // triggers a reallocation while writing directly into spare capacity
+            // without a redundant `memset(0)`.
+            pkt.data.reserve(size.saturating_add(32));
+            let read = (&mut self.file)
+                .take(s.size)
+                .read_to_end(&mut pkt.data)
                 .map_err(|e| format!("MP4 sample {}: {e}", s.id))?;
+            if read != size {
+                return Err(format!(
+                    "MP4 sample {}: unexpected end of file (got {read} of {size} bytes)",
+                    s.id
+                ));
+            }
             self.pos = s.offset.saturating_add(s.size);
             let pts_units = s.composition_timestamp.max(0) as f64;
             let pts = if s.timescale > 0 {
-                Duration::from_secs_f64(pts_units / s.timescale as f64)
+                let secs = pts_units / s.timescale as f64;
+                Duration::try_from_secs_f64(secs).unwrap_or_else(|_| {
+                    if secs.is_finite() && secs > 0.0 {
+                        Duration::MAX
+                    } else {
+                        Duration::ZERO
+                    }
+                })
             } else {
                 Duration::ZERO
             };
+            let prepend_params = self.first;
             if self
                 .framing
-                .packet_into(pkt, pts, s.is_sync, &mut self.scratch)
+                .packet_into(pkt, pts, s.is_sync, prepend_params, &mut self.scratch)
             {
+                self.first = false;
                 return Ok(true);
             }
         }
@@ -289,17 +343,54 @@ impl Demuxer for Mp4Demux {
 
     fn rewind(&mut self) -> PipeResult<()> {
         self.next = 0;
+        self.first = true;
         Ok(())
     }
 }
 
 // ------------------------------------------------------------------ WebM / MKV
 
+/// Owns a `BufReader<File>` while `MatroskaFile` reads and returns it to `slot` on
+/// drop so `MkvDemux::rewind()` reuses both the open file descriptor (no `dup()` syscall)
+/// and the 8 KiB read buffer with zero locking on `read()`/`seek()`.
+struct PooledReader {
+    inner: Option<BufReader<File>>,
+    slot: Arc<Mutex<Option<BufReader<File>>>>,
+}
+
+impl Drop for PooledReader {
+    fn drop(&mut self) {
+        if let Some(reader) = self.inner.take() {
+            *self.slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(reader);
+        }
+    }
+}
+
+impl Read for PooledReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.inner
+            .as_mut()
+            .ok_or_else(|| std::io::Error::other("MKV reader closed"))?
+            .read(buf)
+    }
+}
+
+impl Seek for PooledReader {
+    fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+        self.inner
+            .as_mut()
+            .ok_or_else(|| std::io::Error::other("MKV reader closed"))?
+            .seek(pos)
+    }
+}
+
 pub struct MkvDemux {
-    mkv: matroska_demuxer::MatroskaFile<BufReader<File>>,
-    /// The open file, read again from its start on a rewind: the same file even if the path
-    /// is another one by then.
-    file: File,
+    /// Active demuxer; `Option` so `rewind()` drops the previous `MatroskaFile` first
+    /// (returning its `BufReader<File>` to `reader_slot`) before reopening at offset 0.
+    mkv: Option<matroska_demuxer::MatroskaFile<PooledReader>>,
+    /// The open file and its cached `BufReader`, read again from its start on a rewind:
+    /// the same file even if the path on disk is replaced or unlinked by then.
+    reader_slot: Arc<Mutex<Option<BufReader<File>>>>,
     track: u64,
     /// nanoseconds per Matroska time unit
     scale_ns: u64,
@@ -323,7 +414,8 @@ pub struct MkvDemux {
 impl MkvDemux {
     pub fn open(path: &Path) -> PipeResult<Self> {
         let file = File::open(path).map_err(|e| e.to_string())?;
-        let mkv = Self::read(&file)?;
+        let reader_slot = Arc::new(Mutex::new(Some(BufReader::new(file))));
+        let mkv = Self::read(&reader_slot)?;
 
         let has_audio_track = mkv
             .tracks()
@@ -381,8 +473,8 @@ impl MkvDemux {
             frames_end: None,
             others: mkv.tracks().len() > 1,
             has_audio_track,
-            mkv,
-            file,
+            mkv: Some(mkv),
+            reader_slot,
         })
     }
 
@@ -391,12 +483,24 @@ impl MkvDemux {
         self.has_audio_track
     }
 
-    /// Reads the file from its start, through a handle of its own. The handles share the
-    /// file's position, and only the reader in use moves it.
-    fn read(file: &File) -> PipeResult<matroska_demuxer::MatroskaFile<BufReader<File>>> {
-        let mut file = file.try_clone().map_err(|e| e.to_string())?;
-        file.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
-        matroska_demuxer::MatroskaFile::open(BufReader::new(file)).map_err(|e| format!("MKV: {e}"))
+    /// Reopens the Matroska parser from offset 0 reusing the cached `BufReader<File>`.
+    fn read(
+        slot: &Arc<Mutex<Option<BufReader<File>>>>,
+    ) -> PipeResult<matroska_demuxer::MatroskaFile<PooledReader>> {
+        let mut reader = slot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+            .ok_or_else(|| "MKV: file reader unavailable".to_string())?;
+        if let Err(e) = reader.seek(SeekFrom::Start(0)) {
+            *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(reader);
+            return Err(e.to_string());
+        }
+        matroska_demuxer::MatroskaFile::open(PooledReader {
+            inner: Some(reader),
+            slot: Arc::clone(slot),
+        })
+        .map_err(|e| format!("MKV: {e}"))
     }
 }
 
@@ -490,9 +594,11 @@ impl Demuxer for MkvDemux {
     }
 
     fn next_packet_into(&mut self, pkt: &mut Packet) -> PipeResult<bool> {
+        let Some(mkv) = self.mkv.as_mut() else {
+            return Err("MKV: demuxer closed".into());
+        };
         loop {
-            let more = self
-                .mkv
+            let more = mkv
                 .next_frame(&mut self.frame)
                 .map_err(|e| format!("MKV: {e}"))?;
             if !more {
@@ -512,6 +618,11 @@ impl Demuxer for MkvDemux {
                 .or(self.default_ns)
                 .map(|ns| pts.saturating_add(Duration::from_nanos(ns)));
             self.frames_end = self.frames_end.max(own);
+            // Cap single Matroska video packet to 64 MiB before copying into `pkt.data`.
+            if self.stripped.len().saturating_add(self.frame.data.len()) > MAX_PACKET_BYTES {
+                self.frame.data = Vec::new();
+                continue;
+            }
             // Keep `self.frame.data`'s capacity so matroska-demuxer reuses it next call.
             pkt.data.clear();
             if !self.stripped.is_empty() {
@@ -522,11 +633,15 @@ impl Demuxer for MkvDemux {
             // is_keyframe is only known for SimpleBlock; for BlockGroup (where matroska-demuxer
             // skips ReferenceBlock), treat the first frame as a keyframe and sniff raw headers on
             // subsequent frames so mid-stream keyframes still get parameter sets / configOBUs.
+            let prepend_params = self.first;
             let key = self.frame.is_keyframe.unwrap_or_else(|| {
                 self.first || self.framing.sniff_keyframe(&self.info.codec, &pkt.data)
             });
-            self.first = false;
-            if self.framing.packet_into(pkt, pts, key, &mut self.scratch) {
+            if self
+                .framing
+                .packet_into(pkt, pts, key, prepend_params, &mut self.scratch)
+            {
+                self.first = false;
                 return Ok(true);
             }
         }
@@ -554,7 +669,9 @@ impl Demuxer for MkvDemux {
         // the one cluster starts before the time asked for (the video starts after another
         // track's blocks) or after it (a file cut with its timestamps kept starts minutes in,
         // not at zero). Opened again, the file is read from its first cluster, as at first.
-        self.mkv = Self::read(&self.file)?;
+        // Drop the old parser first so `PooledReader` returns the cached `BufReader<File>`.
+        self.mkv = None;
+        self.mkv = Some(Self::read(&self.reader_slot)?);
         Ok(())
     }
 }
@@ -1734,7 +1851,7 @@ mod tests {
                 Err("box size smaller than its header"),
             ),
             (
-                "a box in meta of 1 TB",
+                "a box in meta of 1 TB (unused meta box skipped cleanly)",
                 Mp4File {
                     extra: full_box(
                         b"meta",
@@ -1751,7 +1868,7 @@ mod tests {
                     ..plain()
                 }
                 .bytes(),
-                Err("meta box contains a box with a larger size than it"),
+                Ok(mp4_packets()),
             ),
             (
                 "a udta ending in a 32-bit 0",
@@ -1773,7 +1890,7 @@ mod tests {
                 Err("avcC parameter sets run past its end"),
             ),
             (
-                "a metadata data box shorter than its fields",
+                "a metadata data box shorter than its fields (unused udta/meta skipped cleanly)",
                 Mp4File {
                     extra: bx(
                         b"udta",
@@ -1791,12 +1908,12 @@ mod tests {
                     ..plain()
                 }
                 .bytes(),
-                Err("data box too small"),
+                Ok(mp4_packets()),
             ),
             (
-                "an emsg whose fields run past its end",
+                "an emsg whose fields run past its end (unused emsg skipped cleanly)",
                 emsg(plain().bytes()),
-                Err("emsg fields run past its end"),
+                Ok(mp4_packets()),
             ),
         ];
         for (name, file, want) in cases {

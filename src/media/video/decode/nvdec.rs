@@ -16,8 +16,7 @@ use std::path::Path;
 use std::ptr::{null, null_mut};
 use std::time::Duration;
 
-use libloading::Library;
-
+use crate::dl::PinnedLibrary;
 use crate::frame::FrameData;
 use crate::media::video::pipeline::{Codec, DecodedFrame, Decoder, Packet, PipeResult};
 use crate::media::video::yuv::{Chroma, ChromaPlanes, Converter, Matrix, Plane, YuvImage};
@@ -235,7 +234,7 @@ struct Cuda {
     ctx_pop: unsafe extern "C" fn(*mut CuContext) -> CuResult,
     memcpy2d: unsafe extern "C" fn(*const Memcpy2D) -> CuResult,
     get_error_string: unsafe extern "C" fn(CuResult, *mut *const c_char) -> CuResult,
-    _lib: Library,
+    _lib: PinnedLibrary,
 }
 
 struct Cuvid {
@@ -256,32 +255,17 @@ struct Cuvid {
     destroy_parser: unsafe extern "C" fn(CuVideoParser) -> CuResult,
     ctx_lock_create: unsafe extern "C" fn(*mut CuVideoCtxLock, CuContext) -> CuResult,
     ctx_lock_destroy: unsafe extern "C" fn(CuVideoCtxLock) -> CuResult,
-    _lib: Library,
+    _lib: PinnedLibrary,
 }
 
-unsafe fn sym<T: Copy>(lib: &Library, name: &str) -> Result<T, String> {
-    let cname = format!("{name}\0");
+unsafe fn sym<T: Copy>(lib: &PinnedLibrary, name: &CStr) -> Result<T, String> {
     // SAFETY: the caller picks T according to the NVIDIA header.
-    unsafe { lib.get::<T>(cname.as_bytes()) }
-        .map(|s| *s)
-        .map_err(|e| format!("{name}: {e}"))
-}
-
-fn open_any(names: &[&str]) -> Result<Library, String> {
-    let mut errs = Vec::new();
-    for n in names {
-        // SAFETY: NVIDIA driver libraries; constructors have no side effects.
-        match unsafe { Library::new(n) } {
-            Ok(l) => return Ok(l),
-            Err(e) => errs.push(format!("{n}: {e}")),
-        }
-    }
-    Err(errs.join("; "))
+    unsafe { lib.sym::<T>(name) }.map_err(|e| format!("{}: {e}", name.to_string_lossy()))
 }
 
 impl Cuda {
     fn load() -> Result<Self, String> {
-        let lib = open_any(&[
+        let lib = PinnedLibrary::open_any(&[
             "libcuda.so.1",
             "libcuda.so",
             "/run/opengl-driver/lib/libcuda.so.1",
@@ -290,16 +274,16 @@ impl Cuda {
         // SAFETY: names and signatures come from dynlink_cuda.h (nv-codec-headers).
         unsafe {
             Ok(Self {
-                init: sym(&lib, "cuInit")?,
-                device_get_count: sym(&lib, "cuDeviceGetCount")?,
-                device_get: sym(&lib, "cuDeviceGet")?,
-                device_get_pci_bus_id: sym(&lib, "cuDeviceGetPCIBusId")?,
-                ctx_create: sym(&lib, "cuCtxCreate_v2")?,
-                ctx_destroy: sym(&lib, "cuCtxDestroy_v2")?,
-                ctx_push: sym(&lib, "cuCtxPushCurrent_v2")?,
-                ctx_pop: sym(&lib, "cuCtxPopCurrent_v2")?,
-                memcpy2d: sym(&lib, "cuMemcpy2D_v2")?,
-                get_error_string: sym(&lib, "cuGetErrorString")?,
+                init: sym(&lib, c"cuInit")?,
+                device_get_count: sym(&lib, c"cuDeviceGetCount")?,
+                device_get: sym(&lib, c"cuDeviceGet")?,
+                device_get_pci_bus_id: sym(&lib, c"cuDeviceGetPCIBusId")?,
+                ctx_create: sym(&lib, c"cuCtxCreate_v2")?,
+                ctx_destroy: sym(&lib, c"cuCtxDestroy_v2")?,
+                ctx_push: sym(&lib, c"cuCtxPushCurrent_v2")?,
+                ctx_pop: sym(&lib, c"cuCtxPopCurrent_v2")?,
+                memcpy2d: sym(&lib, c"cuMemcpy2D_v2")?,
+                get_error_string: sym(&lib, c"cuGetErrorString")?,
                 _lib: lib,
             })
         }
@@ -324,7 +308,7 @@ impl Cuda {
 
 impl Cuvid {
     fn load() -> Result<Self, String> {
-        let lib = open_any(&[
+        let lib = PinnedLibrary::open_any(&[
             "libnvcuvid.so.1",
             "libnvcuvid.so",
             "/run/opengl-driver/lib/libnvcuvid.so.1",
@@ -333,17 +317,17 @@ impl Cuvid {
         // SAFETY: names and signatures come from dynlink_cuviddec.h / dynlink_nvcuvid.h.
         unsafe {
             Ok(Self {
-                get_decoder_caps: sym(&lib, "cuvidGetDecoderCaps")?,
-                create_decoder: sym(&lib, "cuvidCreateDecoder")?,
-                destroy_decoder: sym(&lib, "cuvidDestroyDecoder")?,
-                decode_picture: sym(&lib, "cuvidDecodePicture")?,
-                map_frame: sym(&lib, "cuvidMapVideoFrame64")?,
-                unmap_frame: sym(&lib, "cuvidUnmapVideoFrame64")?,
-                create_parser: sym(&lib, "cuvidCreateVideoParser")?,
-                parse: sym(&lib, "cuvidParseVideoData")?,
-                destroy_parser: sym(&lib, "cuvidDestroyVideoParser")?,
-                ctx_lock_create: sym(&lib, "cuvidCtxLockCreate")?,
-                ctx_lock_destroy: sym(&lib, "cuvidCtxLockDestroy")?,
+                get_decoder_caps: sym(&lib, c"cuvidGetDecoderCaps")?,
+                create_decoder: sym(&lib, c"cuvidCreateDecoder")?,
+                destroy_decoder: sym(&lib, c"cuvidDestroyDecoder")?,
+                decode_picture: sym(&lib, c"cuvidDecodePicture")?,
+                map_frame: sym(&lib, c"cuvidMapVideoFrame64")?,
+                unmap_frame: sym(&lib, c"cuvidUnmapVideoFrame64")?,
+                create_parser: sym(&lib, c"cuvidCreateVideoParser")?,
+                parse: sym(&lib, c"cuvidParseVideoData")?,
+                destroy_parser: sym(&lib, c"cuvidDestroyVideoParser")?,
+                ctx_lock_create: sym(&lib, c"cuvidCtxLockCreate")?,
+                ctx_lock_destroy: sym(&lib, c"cuvidCtxLockDestroy")?,
                 _lib: lib,
             })
         }
@@ -700,6 +684,19 @@ impl State {
 
         let surfaces = surfaces_for(f);
         let area = f.display_area;
+        if area.left < 0 || area.top < 0 || area.right <= area.left || area.bottom <= area.top {
+            return Err(format!("NVDEC: invalid display_area {area:?}"));
+        }
+        let display_area = Rect16 {
+            left: c_short::try_from(area.left)
+                .map_err(|_| format!("NVDEC: display_area.left {} out of range", area.left))?,
+            top: c_short::try_from(area.top)
+                .map_err(|_| format!("NVDEC: display_area.top {} out of range", area.top))?,
+            right: c_short::try_from(area.right)
+                .map_err(|_| format!("NVDEC: display_area.right {} out of range", area.right))?,
+            bottom: c_short::try_from(area.bottom)
+                .map_err(|_| format!("NVDEC: display_area.bottom {} out of range", area.bottom))?,
+        };
         let (w, h) = target_size(&area);
         let high = f.bit_depth_luma_minus8 > 0;
         let mut info = DecodeCreateInfo {
@@ -714,12 +711,7 @@ impl State {
             max_width: c_ulong::from(f.coded_width),
             max_height: c_ulong::from(f.coded_height),
             reserved1: 0,
-            display_area: Rect16 {
-                left: area.left as c_short,
-                top: area.top as c_short,
-                right: area.right as c_short,
-                bottom: area.bottom as c_short,
-            },
+            display_area,
             output_format: if high { SURFACE_P016 } else { SURFACE_NV12 },
             deinterlace_mode: if f.progressive_sequence != 0 {
                 DEINTERLACE_WEAVE
@@ -751,6 +743,9 @@ impl State {
     }
 
     fn display(&mut self, d: &ParserDispInfo) -> Result<(), String> {
+        if self.decoder.is_null() {
+            return Err("NVDEC: display callback before decoder creation".into());
+        }
         let mut pp = ProcParams {
             progressive_frame: d.progressive_frame,
             second_field: 0,
@@ -782,16 +777,63 @@ impl State {
             )
         })?;
 
-        let bpp = if self.high_depth { 2 } else { 1 };
+        let bpp = if self.high_depth { 2usize } else { 1usize };
         let (w, h) = (self.out_w as usize, self.out_h as usize);
         // a row of interleaved UV is a pair per two pixels: one byte more than the luma
         // row when the width is odd (surfaces are padded well past that)
-        let row = w.div_ceil(2) * 2 * bpp;
-        let ch = h.div_ceil(2);
-        self.host.resize(row * (h + ch), 0);
+        let checked = (|| -> Result<(usize, usize, usize, u64), String> {
+            if w == 0 || h == 0 {
+                return Err("NVDEC: zero output dimensions".into());
+            }
+            let row = w
+                .div_ceil(2)
+                .checked_mul(2)
+                .and_then(|n| n.checked_mul(bpp))
+                .ok_or_else(|| "NVDEC: row size overflow".to_owned())?;
+            if (pitch as usize) < row {
+                return Err(format!("NVDEC: pitch {pitch} smaller than row {row}"));
+            }
+            let ch = h.div_ceil(2);
+            let y_bytes = row
+                .checked_mul(h)
+                .ok_or_else(|| "NVDEC: luma plane size overflow".to_owned())?;
+            let total_rows = h
+                .checked_add(ch)
+                .ok_or_else(|| "NVDEC: total rows overflow".to_owned())?;
+            let total_bytes = row
+                .checked_mul(total_rows)
+                .ok_or_else(|| "NVDEC: host buffer size overflow".to_owned())?;
+            if total_bytes > crate::frame::MAX_FRAME_BYTES {
+                return Err(format!(
+                    "NVDEC: host buffer size {total_bytes} exceeds limit"
+                ));
+            }
+            let aligned_h = self
+                .surface_h
+                .checked_add(1)
+                .map(|v| v & !1)
+                .ok_or_else(|| "NVDEC: surface height overflow".to_owned())?;
+            let chroma_off = u64::from(pitch)
+                .checked_mul(u64::from(aligned_h))
+                .ok_or_else(|| "NVDEC: chroma offset overflow".to_owned())?;
+            let _ = dptr
+                .checked_add(chroma_off)
+                .ok_or_else(|| "NVDEC: chroma device pointer overflow".to_owned())?;
+            Ok((row, ch, y_bytes, total_bytes as u64))
+        })();
+        let (row, ch, y_bytes, total_bytes) = match checked {
+            Ok(v) => v,
+            Err(e) => {
+                // SAFETY: mapped above; always unmap before returning error.
+                unsafe { (self.cuvid.unmap_frame)(self.decoder, dptr) };
+                return Err(e);
+            }
+        };
+        let total_bytes = total_bytes as usize;
+        self.host.resize(total_bytes, 0);
         // Y, then UV: in video memory UV immediately follows surface_h luma rows
         let chroma_off = u64::from(pitch) * u64::from((self.surface_h + 1) & !1);
-        let copies = [(dptr, 0usize, h), (dptr + chroma_off, row * h, ch)];
+        let copies = [(dptr, 0usize, h), (dptr + chroma_off, y_bytes, ch)];
         let mut res = Ok(());
         for (src, off, rows) in copies {
             let m = Memcpy2D {
@@ -833,7 +875,7 @@ impl State {
             5 | 6 => Matrix::Bt601,
             _ => Matrix::guess(self.out_h),
         };
-        let (y, uv) = self.host.split_at(row * h);
+        let (y, uv) = self.host.split_at(y_bytes);
         let img = YuvImage {
             width: self.out_w,
             height: self.out_h,
@@ -921,7 +963,12 @@ unsafe extern "C" fn on_display(user: *mut c_void, d: *mut ParserDispInfo) -> c_
     if d.is_null() {
         return 1; // end of stream (CUVID_PKT_NOTIFY_EOS)
     }
-    callback(user, d, |s, d| s.display(d).map(|()| 1))
+    callback(user, d, |s, d| {
+        if s.decoder.is_null() {
+            return Err("NVDEC: display callback before decoder creation".into());
+        }
+        s.display(d).map(|()| 1)
+    })
 }
 
 impl Decoder for NvdecDecoder {
@@ -971,6 +1018,10 @@ impl Decoder for NvdecDecoder {
 
     fn set_target(&mut self, width: u32, height: u32) {
         self.state.conv.set_target(width, height);
+    }
+
+    fn set_output_nv12(&mut self, enable: bool) {
+        self.state.conv.set_output_nv12(enable);
     }
 
     fn idle(&mut self) {
@@ -1164,7 +1215,7 @@ mod tests {
     #[test]
     fn no_driver_is_an_error_not_a_crash() {
         // on a machine without NVIDIA (CI, Windows): a clear error, not a panic
-        if open_any(&["libcuda.so.1"]).is_ok() {
+        if PinnedLibrary::open_any(&["libcuda.so.1"]).is_ok() {
             return;
         }
         let e = NvdecDecoder::new(&Codec::H264, None).err().unwrap();

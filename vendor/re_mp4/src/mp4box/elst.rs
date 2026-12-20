@@ -1,26 +1,21 @@
-use byteorder::{BigEndian, ReadBytesExt};
-#[cfg(feature = "json")]
-use serde::Serialize;
+use crate::byteorder::{BigEndian, ReadBytesExt};
 use std::io::{Read, Seek};
 use std::mem::size_of;
 
 use crate::mp4box::{
-    box_start, read_box_header_ext, skip_bytes_to, BoxType, Error, Mp4Box, ReadBox, Result,
-    HEADER_EXT_SIZE, HEADER_SIZE,
+    box_start, read_box_header_ext, skip_bytes_to, Error, ReadBox, Result, HEADER_SIZE,
+    HEADER_EXT_SIZE,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
-#[cfg_attr(feature = "json", derive(Serialize))]
 pub struct ElstBox {
     pub version: u8,
     pub flags: u32,
 
-    #[cfg_attr(feature = "json", serde(skip_serializing))]
     pub entries: Vec<ElstEntry>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
-#[cfg_attr(feature = "json", derive(Serialize))]
 pub struct ElstEntry {
     pub segment_duration: u64,
     pub media_time: i64,
@@ -28,41 +23,6 @@ pub struct ElstEntry {
     pub media_rate_fraction: u16,
 }
 
-impl ElstBox {
-    pub fn get_type(&self) -> BoxType {
-        BoxType::ElstBox
-    }
-
-    pub fn get_size(&self) -> u64 {
-        let mut size = HEADER_SIZE + HEADER_EXT_SIZE + 4;
-        if self.version == 1 {
-            size += self.entries.len() as u64 * 20;
-        } else if self.version == 0 {
-            size += self.entries.len() as u64 * 12;
-        }
-        size
-    }
-}
-
-impl Mp4Box for ElstBox {
-    fn box_type(&self) -> BoxType {
-        self.get_type()
-    }
-
-    fn box_size(&self) -> u64 {
-        self.get_size()
-    }
-
-    #[cfg(feature = "json")]
-    fn to_json(&self) -> Result<String> {
-        Ok(serde_json::to_string(&self).expect("Failed to convert to JSON"))
-    }
-
-    fn summary(&self) -> Result<String> {
-        let s = format!("elst_entries={}", self.entries.len());
-        Ok(s)
-    }
-}
 
 impl<R: Read + Seek> ReadBox<&mut R> for ElstBox {
     fn read_box(reader: &mut R, size: u64) -> Result<Self> {

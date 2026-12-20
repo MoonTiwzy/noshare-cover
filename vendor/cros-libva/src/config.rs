@@ -4,28 +4,16 @@
 
 use std::rc::Rc;
 
-use log::error;
-use thiserror::Error;
-
 use crate::bindings;
 use crate::display::Display;
-use crate::generic_value::GenericValue;
+use crate::log_error as error;
 use crate::va_check;
-use crate::GenericValueError;
 use crate::VaError;
 
 /// A configuration for a given [`Display`].
 pub struct Config {
     display: Rc<Display>,
     id: bindings::VAConfigID,
-}
-
-#[derive(Debug, Error)]
-pub enum QuerySurfaceAttributesError {
-    #[error("error while calling vaQuerySurfaceAttributes: {0}")]
-    VaError(#[from] VaError),
-    #[error("error while converting attribute: {0}")]
-    GenericValueError(#[from] GenericValueError),
 }
 
 impl Config {
@@ -128,24 +116,6 @@ impl Config {
             get(bindings::VASurfaceAttribType::VASurfaceAttribMinHeight),
         )
     }
-
-    /// Query the surface attributes of type `attr_type`. The attribute may or may not be defined by
-    /// the driver.
-    pub fn query_surface_attributes_by_type(
-        &mut self,
-        attr_type: bindings::VASurfaceAttribType::Type,
-    ) -> Result<Vec<GenericValue>, QuerySurfaceAttributesError> {
-        let surface_attributes = self.query_surface_attributes()?;
-
-        surface_attributes
-            .into_iter()
-            .filter(|attr| attr.type_ == attr_type)
-            .map(|attr| {
-                GenericValue::try_from(attr.value)
-                    .map_err(QuerySurfaceAttributesError::GenericValueError)
-            })
-            .collect()
-    }
 }
 
 impl Drop for Config {
@@ -153,8 +123,8 @@ impl Drop for Config {
         // Safe because `self` represents a valid Config.
         let status = va_check(unsafe { bindings::vaDestroyConfig(self.display.handle(), self.id) });
 
-        if status.is_err() {
-            error!("vaDestroyConfig failed: {}", status.unwrap_err());
+        if let Err(_err) = status {
+            error!("vaDestroyConfig failed: {}", _err);
         }
     }
 }

@@ -1,27 +1,18 @@
-use byteorder::{BigEndian, ReadBytesExt};
-#[cfg(feature = "json")]
-use serde::Serialize;
+use crate::byteorder::{BigEndian, ReadBytesExt};
 use std::io::{Read, Seek};
 
-#[cfg(feature = "json")]
-use crate::mp4box::value_u32;
 use crate::mp4box::{
-    box_start, skip_box, skip_bytes, skip_bytes_to, BoxHeader, BoxType, Error, FixedPointU16,
-    Mp4Box, RawBox, ReadBox, Result, HEADER_SIZE,
-};
+    box_start, skip_box, skip_bytes, skip_bytes_to, BoxHeader, BoxType, Error, FixedPointU16, RawBox, ReadBox, Result,};
 
 /// HEVC/H.265 box found for both `avc1` and `hvc1`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(feature = "json", derive(Serialize))]
 pub struct HevcBox {
     pub data_reference_index: u16,
     pub width: u16,
     pub height: u16,
 
-    #[cfg_attr(feature = "json", serde(with = "value_u32"))]
     pub horizresolution: FixedPointU16,
 
-    #[cfg_attr(feature = "json", serde(with = "value_u32"))]
     pub vertresolution: FixedPointU16,
     pub frame_count: u16,
     pub depth: u16, // This is usually 24, even for HDR with bit_depth=10
@@ -43,38 +34,6 @@ impl Default for HevcBox {
     }
 }
 
-impl HevcBox {
-    pub fn get_type(&self) -> BoxType {
-        BoxType::Hvc1Box
-    }
-
-    pub fn get_size(&self) -> u64 {
-        HEADER_SIZE + 8 + 70 + self.hvcc.box_size()
-    }
-}
-
-impl Mp4Box for HevcBox {
-    fn box_type(&self) -> BoxType {
-        self.get_type()
-    }
-
-    fn box_size(&self) -> u64 {
-        self.get_size()
-    }
-
-    #[cfg(feature = "json")]
-    fn to_json(&self) -> Result<String> {
-        Ok(serde_json::to_string(&self).expect("Failed to convert to JSON"))
-    }
-
-    fn summary(&self) -> Result<String> {
-        let s = format!(
-            "data_reference_index={} width={} height={} frame_count={}",
-            self.data_reference_index, self.width, self.height, self.frame_count
-        );
-        Ok(s)
-    }
-}
 
 impl<R: Read + Seek> ReadBox<&mut R> for HevcBox {
     fn read_box(reader: &mut R, size: u64) -> Result<Self> {
@@ -139,7 +98,6 @@ impl<R: Read + Seek> ReadBox<&mut R> for HevcBox {
 // Going with what ffmpeg does here and be more explicit.
 // https://ffmpeg.org/doxygen/6.0/structHEVCDecoderConfigurationRecord.html
 #[derive(Default, Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(feature = "json", derive(Serialize))]
 pub struct HevcDecoderConfigurationRecord {
     pub configuration_version: u8,
     pub general_profile_space: u8,
@@ -170,58 +128,13 @@ impl HevcDecoderConfigurationRecord {
     }
 }
 
-impl Mp4Box for HevcDecoderConfigurationRecord {
-    fn box_type(&self) -> BoxType {
-        BoxType::HvcCBox
-    }
-
-    fn box_size(&self) -> u64 {
-        HEADER_SIZE
-            + 23
-            + self
-                .arrays
-                .iter()
-                .map(|a| 3 + a.nalus.iter().map(|x| 2 + x.data.len() as u64).sum::<u64>())
-                .sum::<u64>()
-    }
-
-    #[cfg(feature = "json")]
-    fn to_json(&self) -> Result<String> {
-        Ok(serde_json::to_string(&self).expect("Failed to convert to JSON"))
-    }
-
-    fn summary(&self) -> Result<String> {
-        Ok(format!("configuration_version={} general_profile_space={} general_tier_flag={} general_profile_idc={} general_profile_compatibility_flags={} general_constraint_indicator_flag={} general_level_idc={} min_spatial_segmentation_idc={} parallelism_type={} chroma_format_idc={} bit_depth_luma_minus8={} bit_depth_chroma_minus8={} avg_frame_rate={} constant_frame_rate={} num_temporal_layers={} temporal_id_nested={} length_size_minus_one={}",
-            self.configuration_version,
-            self.general_profile_space,
-            self.general_tier_flag,
-            self.general_profile_idc,
-            self.general_profile_compatibility_flags,
-            self.general_constraint_indicator_flag,
-            self.general_level_idc,
-            self.min_spatial_segmentation_idc,
-            self.parallelism_type,
-            self.chroma_format_idc,
-            self.bit_depth_luma_minus8,
-            self.bit_depth_chroma_minus8,
-            self.avg_frame_rate,
-            self.constant_frame_rate,
-            self.num_temporal_layers,
-            self.temporal_id_nested,
-            self.length_size_minus_one
-        ))
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
-#[cfg_attr(feature = "json", derive(Serialize))]
 pub struct HvcCArrayNalu {
     pub size: u16,
     pub data: Vec<u8>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
-#[cfg_attr(feature = "json", derive(Serialize))]
 pub struct HvcCArray {
     pub completeness: bool,
     pub nal_unit_type: u8,

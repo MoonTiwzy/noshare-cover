@@ -12,7 +12,7 @@
 //!
 //! Intentionally free of `noshare-cover`-specific ABI types so the implementation is portable.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::mem::ManuallyDrop;
 use std::ptr::{NonNull, null};
 use std::rc::Rc;
@@ -29,8 +29,7 @@ use cros_codecs::decoder::stateless::{
     StatelessVideoDecoder,
 };
 use cros_codecs::decoder::{DecodedHandle, DecoderEvent, StreamInfo};
-use cros_codecs::video_frame::{ReadMapping, VideoFrame, WriteMapping};
-use cros_codecs::{BlockingMode, DecodedFormat, Fourcc, Resolution};
+use cros_codecs::{BlockingMode, DecodedFormat, Resolution};
 
 use super::device::VkContext;
 use super::session::{
@@ -38,7 +37,7 @@ use super::session::{
     VideoSession, align_up, query_video_caps,
 };
 use super::shader::{ChromaSiting, ColorMatrix};
-use super::{CodecPipeline, DecodeStatus, ReadyPicture};
+use super::{CodecPipeline, CodecStep, DrainKind, ReadyPicture};
 use crate::vk_sys as vk;
 
 /// Annex-B 3-byte start code prepended to each slice NALU (`cros_codecs` strips start codes).
@@ -48,46 +47,8 @@ const ANNEXB_START_CODE: [u8; 3] = [0x00, 0x00, 0x01];
 const MAX_H264_SPS_SLOTS: u32 = 32;
 const MAX_H264_PPS_SLOTS: u32 = 256;
 
-/// Zero-size placeholder satisfying `cros_codecs 0.0.6`'s `DecodedHandle::Frame: VideoFrame`
-/// bound without touching GBM or libva. Never instantiated for actual pixel access.
-#[derive(Debug, Default)]
-struct VkDummyFrame;
-
-impl VideoFrame for VkDummyFrame {
-    type MemDescriptor = ();
-    type NativeHandle = cros_codecs::libva::Surface<()>;
-
-    fn fourcc(&self) -> Fourcc {
-        Fourcc::from(b"NV12")
-    }
-
-    fn resolution(&self) -> Resolution {
-        Resolution::from((16, 16))
-    }
-
-    fn get_plane_size(&self) -> Vec<usize> {
-        vec![0, 0]
-    }
-
-    fn get_plane_pitch(&self) -> Vec<usize> {
-        vec![0, 0]
-    }
-
-    fn map<'a>(&'a self) -> Result<Box<dyn ReadMapping<'a> + 'a>, String> {
-        Err("VkDummyFrame is not CPU-mappable".to_owned())
-    }
-
-    fn map_mut<'a>(&'a mut self) -> Result<Box<dyn WriteMapping<'a> + 'a>, String> {
-        Err("VkDummyFrame is not CPU-mappable".to_owned())
-    }
-
-    fn to_native_handle(
-        &self,
-        _display: &Rc<cros_codecs::libva::Display>,
-    ) -> Result<Self::NativeHandle, String> {
-        Err("VkDummyFrame has no VA-API native handle".to_owned())
-    }
-}
+/// Maximum consecutive bitstream parse errors tolerated before aborting decode.
+const MAX_CONSECUTIVE_PARSE_ERRORS: u32 = 64;
 
 /// Lock-free atomic bitmask allocator for DPB slots (`0..dpb_slot_count`, max 64).
 ///
@@ -261,7 +222,7 @@ struct H264HandleInner {
     display_res: Resolution,
     coded_kind: CodedKind,
     color: ColorMeta,
-    dummy_frame: Arc<VkDummyFrame>,
+    unit_frame: Arc<()>,
 }
 
 #[derive(Clone)]
@@ -295,15 +256,17 @@ impl H264Handle {
             full_range: c.full_range,
             matrix: c.matrix,
             siting: c.siting,
+            picture_id: 0,
+            is_show_existing: false,
         }
     }
 }
 
 impl DecodedHandle for H264Handle {
-    type Frame = VkDummyFrame;
+    type Frame = ();
 
     fn video_frame(&self) -> Arc<Self::Frame> {
-        Arc::clone(&self.inner.dummy_frame)
+        Arc::clone(&self.inner.unit_frame)
     }
 
     fn timestamp(&self) -> u64 {
@@ -322,7 +285,7 @@ impl DecodedHandle for H264Handle {
         true
     }
 
-    fn sync(&self) -> anyhow::Result<()> {
+    fn sync(&self) -> Result<(), String> {
         // `VideoSession::decode_picture` waits on the decode fence synchronously before returning.
         Ok(())
     }
@@ -969,6 +932,22 @@ struct PendingPicture {
     slice_offsets: Vec<u32>,
 }
 
+/// Tight DPB sizing plan computed from an H.264 SPS.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct H264DpbPlan {
+    /// DPB capacity handed to `cros_codecs` (`1..=16`).
+    dpb_frames: usize,
+    /// Reorder queue depth handed to `cros_codecs` (`0..=dpb_frames`).
+    reorder_frames: usize,
+    /// Physical Vulkan DPB slots (`dpb_frames + 1`, clamped `>= 2`).
+    dpb_slots: u32,
+    /// Active reference picture ceiling (`sps.max_num_ref_frames.max(1)`).
+    max_active_refs: u32,
+    /// Full level-table DPB fallback `(full_dpb_frames, full_reorder_frames)` if a tight
+    /// estimate without `vui.bitstream_restriction_flag` ever exhausts slots.
+    full_fallback: Option<(usize, usize)>,
+}
+
 /// Shared Vulkan state owned exclusively by [`H264VkDecoder`] and borrowed by [`H264Backend`]
 /// strictly during `StatelessDecoder` calls (zero overlapping `&mut` borrows).
 struct H264Shared {
@@ -982,11 +961,17 @@ struct H264Shared {
     /// Validated sequence waiting to replace `session` on the next `new_picture()` once
     /// any previously drained frames have been displayed.
     pending_seq: Option<SequenceKey>,
-    /// Set when `new_sequence` rejects an unsupported profile/format/resolution so
-    /// `decode_packet` returns `Ok(DecodeStatus::Unsupported)`.
+    /// Pre-validated full-DPB fallback `(key, dpb_frames, reorder_frames)` when tight DPB
+    /// sizing is active without `vui.bitstream_restriction_flag`.
+    full_dpb_fallback: Option<(SequenceKey, usize, usize)>,
+    /// Set once transparent session-grow fallback triggers so subsequent SPS updates keep
+    /// full level-table DPB sizing.
+    force_full_dpb: bool,
+    /// Set when `new_sequence`, `start_picture`, or `submit_picture` rejects an unsupported
+    /// profile/format/resolution/feature so `decode_packet` returns `CodecStep::Unsupported`.
     unsupported_reason: Option<String>,
-    /// Reusable dummy frame `Arc` so `H264Handle` never allocates a fresh `Arc<VkDummyFrame>`.
-    dummy_frame: Arc<VkDummyFrame>,
+    /// Reusable unit `Arc` so `H264Handle` never allocates per frame.
+    unit_frame: Arc<()>,
 }
 
 impl H264Shared {
@@ -997,6 +982,13 @@ impl H264Shared {
         self.slot_pool = None;
         self.seq_key = None;
         self.aux_tracker = Arc::new(AuxFreeTracker::new());
+    }
+
+    fn needs_session_recreate(&self) -> bool {
+        matches!(
+            (self.seq_key, self.pending_seq),
+            (Some(cur), Some(want)) if cur != want
+        )
     }
 
     fn ensure_session(&mut self) -> Result<&mut VideoSession, String> {
@@ -1056,7 +1048,7 @@ impl StatelessDecoderBackend for H264Backend {
         self.shared().stream_info.as_ref()
     }
 
-    fn reset_backend(&mut self) -> anyhow::Result<()> {
+    fn reset_backend(&mut self) -> Result<(), String> {
         let shared = self.shared_mut();
         shared.teardown_session();
         Ok(())
@@ -1068,33 +1060,52 @@ impl StatelessDecoderBackendPicture<H264> for H264Backend {
 }
 
 impl StatelessH264DecoderBackend for H264Backend {
+    fn dpb_limits(&self, sps: &Sps) -> Option<(usize, usize)> {
+        let plan = compute_h264_dpb_plan(sps, self.shared().force_full_dpb);
+        Some((plan.dpb_frames, plan.reorder_frames))
+    }
+
     fn new_sequence(&mut self, sps: &Rc<Sps>) -> StatelessBackendResult<()> {
         let shared = self.shared_mut();
         shared.unsupported_reason = None;
+        shared.full_dpb_fallback = None;
 
         let profile = match build_profile_spec(sps) {
             Ok(p) => p,
             Err(reason) => {
                 shared.unsupported_reason = Some(reason.clone());
-                return Err(StatelessBackendError::Other(anyhow::anyhow!(reason)));
+                return Err(StatelessBackendError::Other(reason));
             }
         };
 
         let caps = match query_video_caps(&shared.ctx, profile) {
             Ok(c) => c,
             Err(reason) => {
-                shared.unsupported_reason = Some(reason.clone());
-                return Err(StatelessBackendError::Other(anyhow::anyhow!(reason)));
+                let msg = format!(
+                    "Vulkan Video h264: profile_idc={} {}-bit chroma={} unsupported by GPU ({reason})",
+                    sps.profile_idc,
+                    sps.bit_depth_luma_minus8.saturating_add(8),
+                    sps.chroma_format_idc
+                );
+                shared.unsupported_reason = Some(msg.clone());
+                return Err(StatelessBackendError::Other(msg));
             }
         };
 
-        let key = match validate_sequence_against_caps(sps, &caps) {
-            Ok(k) => k,
-            Err(reason) => {
-                shared.unsupported_reason = Some(reason.clone());
-                return Err(StatelessBackendError::Other(anyhow::anyhow!(reason)));
-            }
-        };
+        let (key, plan) =
+            match validate_sequence_against_caps_with_mode(sps, &caps, shared.force_full_dpb) {
+                Ok(k) => k,
+                Err(reason) => {
+                    shared.unsupported_reason = Some(reason.clone());
+                    return Err(StatelessBackendError::Other(reason));
+                }
+            };
+
+        if let Some((full_dpb, full_reorder)) = plan.full_fallback
+            && let Ok((full_key, _)) = validate_sequence_against_caps_with_mode(sps, &caps, true)
+        {
+            shared.full_dpb_fallback = Some((full_key, full_dpb, full_reorder));
+        }
 
         let (_, _, crop_w, crop_h) = compute_crop_rect(sps);
         let bit_depth = sps.bit_depth_luma_minus8.saturating_add(8);
@@ -1113,15 +1124,16 @@ impl StatelessH264DecoderBackend for H264Backend {
     fn new_picture(
         &mut self,
         timestamp: u64,
-        _alloc_cb: &mut dyn FnMut() -> Option<VkDummyFrame>,
+        _alloc_cb: &mut dyn FnMut() -> Option<()>,
     ) -> NewPictureResult<Self::Picture> {
         let shared = self.shared_mut();
         shared
             .ensure_session()
-            .map_err(|e| NewPictureError::BackendError(anyhow::anyhow!(e)))?;
-        let pool = shared.slot_pool.as_ref().ok_or_else(|| {
-            NewPictureError::BackendError(anyhow::anyhow!("missing DPB slot pool"))
-        })?;
+            .map_err(NewPictureError::BackendError)?;
+        let pool = shared
+            .slot_pool
+            .as_ref()
+            .ok_or_else(|| NewPictureError::BackendError("missing DPB slot pool".to_owned()))?;
         let Some(slot_lease) = pool.alloc() else {
             return Err(NewPictureError::OutOfOutputBuffers);
         };
@@ -1164,7 +1176,7 @@ impl StatelessH264DecoderBackend for H264Backend {
         let shared = self.shared_mut();
         shared
             .ensure_session()
-            .map_err(|e| NewPictureError::BackendError(anyhow::anyhow!(e)))?;
+            .map_err(NewPictureError::BackendError)?;
         Ok(PendingPicture {
             timestamp,
             slot_lease: Arc::clone(&first_field.inner.slot_lease),
@@ -1194,8 +1206,14 @@ impl StatelessH264DecoderBackend for H264Backend {
         dpb: &Dpb<Self::Handle>,
         _hdr: &SliceHeader,
     ) -> StatelessBackendResult<()> {
-        let sps_payload = SpsPayload::from_sps(sps)
-            .map_err(|e| StatelessBackendError::Other(anyhow::anyhow!(e)))?;
+        if pps.num_slice_groups_minus1 > 0 {
+            let reason =
+                "Vulkan Video h264: FMO (num_slice_groups_minus1 > 0) is unsupported".to_owned();
+            self.shared_mut().unsupported_reason = Some(reason.clone());
+            return Err(StatelessBackendError::Other(reason));
+        }
+
+        let sps_payload = SpsPayload::from_sps(sps).map_err(StatelessBackendError::Other)?;
         let pps_payload = PpsPayload::from_pps(pps);
         let color = extract_color_meta(sps);
 
@@ -1231,15 +1249,15 @@ impl StatelessH264DecoderBackend for H264Backend {
     ) -> StatelessBackendResult<()> {
         let raw = slice.nalu.as_ref();
         if raw.is_empty() {
-            return Err(StatelessBackendError::Other(anyhow::anyhow!(
-                "empty H.264 slice NALU"
-            )));
+            return Err(StatelessBackendError::Other(
+                "empty H.264 slice NALU".to_owned(),
+            ));
         }
         // `cros_codecs 0.0.6` never populates `PictureData::type_` (leaves it `SliceType::P`),
         // so derive `is_intra` accurately across every slice in the picture.
         picture.is_intra &= matches!(slice.header.slice_type, SliceType::I | SliceType::Si);
         append_annexb_slice(&mut picture.bitstream, &mut picture.slice_offsets, raw)
-            .map_err(|e| StatelessBackendError::Other(anyhow::anyhow!(e)))?;
+            .map_err(StatelessBackendError::Other)?;
         picture.slice_count = picture.slice_count.saturating_add(1);
         Ok(())
     }
@@ -1249,39 +1267,52 @@ impl StatelessH264DecoderBackend for H264Backend {
         mut picture: Self::Picture,
     ) -> StatelessBackendResult<Self::Handle> {
         if picture.slice_offsets.is_empty() || picture.bitstream.is_empty() {
-            return Err(StatelessBackendError::Other(anyhow::anyhow!(
-                "submit_picture called with zero slices"
-            )));
+            return Err(StatelessBackendError::Other(
+                "submit_picture called with zero slices".to_owned(),
+            ));
         }
-        let sps_payload = picture.sps.take().ok_or_else(|| {
-            StatelessBackendError::Other(anyhow::anyhow!("missing SPS in submit_picture"))
-        })?;
-        let pps_payload = picture.pps.take().ok_or_else(|| {
-            StatelessBackendError::Other(anyhow::anyhow!("missing PPS in submit_picture"))
-        })?;
+        let sps_payload = picture
+            .sps
+            .take()
+            .ok_or_else(|| StatelessBackendError::Other("missing SPS in submit_picture".into()))?;
+        let pps_payload = picture
+            .pps
+            .take()
+            .ok_or_else(|| StatelessBackendError::Other("missing PPS in submit_picture".into()))?;
 
         picture.pic_info.flags = picture.pic_info.flags.with_is_intra(picture.is_intra);
 
         let shared = self.shared_mut();
         let use_inline = shared.ctx.ext.video_maintenance2;
         let aux_tracker = Arc::clone(&shared.aux_tracker);
-        let dummy_frame = Arc::clone(&shared.dummy_frame);
+        let unit_frame = Arc::clone(&shared.unit_frame);
 
         // Drain any `AuxDst` indices freed by dropped handles before allocating.
         {
             let sess = shared
                 .session
                 .as_mut()
-                .ok_or_else(|| StatelessBackendError::Other(anyhow::anyhow!("no VideoSession")))?;
+                .ok_or_else(|| StatelessBackendError::Other("no VideoSession".to_owned()))?;
             aux_tracker.drain_into(sess);
         }
 
         let max_active_refs = shared
-            .session
-            .as_ref()
-            .map_or(16, |s| s.caps().max_active_refs as usize);
+            .seq_key
+            .map(|k| k.max_active_refs as usize)
+            .or_else(|| {
+                shared
+                    .session
+                    .as_ref()
+                    .map(|s| s.caps().max_active_refs as usize)
+            })
+            .unwrap_or(16);
         if picture.refs.len() > max_active_refs {
-            picture.refs.truncate(max_active_refs);
+            let reason = format!(
+                "Vulkan Video h264: picture requires {} active references, exceeding session maxActiveReferencePictures ({max_active_refs})",
+                picture.refs.len()
+            );
+            shared.unsupported_reason = Some(reason.clone());
+            return Err(StatelessBackendError::Other(reason));
         }
 
         // Sync `VkVideoSessionParametersKHR` when `video_maintenance2` is unavailable.
@@ -1291,22 +1322,20 @@ impl StatelessH264DecoderBackend for H264Backend {
             let sess = shared
                 .session
                 .as_ref()
-                .ok_or_else(|| StatelessBackendError::Other(anyhow::anyhow!("no VideoSession")))?;
+                .ok_or_else(|| StatelessBackendError::Other("no VideoSession".to_owned()))?;
             shared
                 .params
                 .ensure_synced(sess, &sps_payload, &pps_payload)
-                .map_err(|e| StatelessBackendError::Other(anyhow::anyhow!(e)))?
+                .map_err(StatelessBackendError::Other)?
         };
 
         let sess = shared
             .session
             .as_mut()
-            .ok_or_else(|| StatelessBackendError::Other(anyhow::anyhow!("no VideoSession")))?;
+            .ok_or_else(|| StatelessBackendError::Other("no VideoSession".to_owned()))?;
 
         let aux_lease = if sess.needs_aux_dst(false) {
-            let idx = sess
-                .alloc_aux_dst()
-                .map_err(|e| StatelessBackendError::Other(anyhow::anyhow!(e)))?;
+            let idx = sess.alloc_aux_dst().map_err(StatelessBackendError::Other)?;
             Some(Arc::new(AuxLease::new(idx, aux_tracker)))
         } else {
             None
@@ -1374,7 +1403,7 @@ impl StatelessH264DecoderBackend for H264Backend {
 
         let target = sess
             .decode_picture(&submit)
-            .map_err(|e| StatelessBackendError::Other(anyhow::anyhow!(e)))?;
+            .map_err(StatelessBackendError::Other)?;
 
         // Keep stack/arena references alive past `decode_picture`.
         drop(decode_refs);
@@ -1392,7 +1421,7 @@ impl StatelessH264DecoderBackend for H264Backend {
                 display_res: picture.display_res,
                 coded_kind: picture.coded_kind,
                 color: picture.color,
-                dummy_frame,
+                unit_frame,
             }),
         })
     }
@@ -1406,9 +1435,14 @@ pub struct H264VkDecoder {
     state: NonNull<H264Shared>,
     /// Leases pinned for frames returned in `out` until [`Self::finish_display`] runs.
     pending_display: Vec<(DisplayTarget, Arc<SlotLease>, Option<Arc<AuxLease>>)>,
-    /// Remaining unprocessed bytes of an access unit deferred across a DRC flush or slot pressure
-    /// so `VkDecoder::emit_pictures` converts old-session frames before the session is replaced.
-    deferred: Option<(Vec<u8>, i64)>,
+    /// Remaining unprocessed access units deferred across a DRC flush or slot pressure
+    /// (preserving per-packet PTS without merging).
+    deferred: VecDeque<(Vec<u8>, i64)>,
+    /// Skip non-IDR slice NALUs after a corrupt `ParseFrameError` or DPB-grow flush until
+    /// the next IDR frame restores clean reference state.
+    awaiting_idr: bool,
+    /// Consecutive `ParseFrameError` counter preventing infinite silent drops on garbage input.
+    consecutive_parse_errors: u32,
 }
 
 // SAFETY: `H264VkDecoder` exclusively owns `decoder` (whose internal `Rc`s never escape it)
@@ -1433,8 +1467,10 @@ impl H264VkDecoder {
             stream_info: None,
             seq_key: None,
             pending_seq: None,
+            full_dpb_fallback: None,
+            force_full_dpb: false,
             unsupported_reason: None,
-            dummy_frame: Arc::new(VkDummyFrame),
+            unit_frame: Arc::new(()),
         });
         let state = NonNull::from(Box::leak(shared));
         let backend = H264Backend { shared: state };
@@ -1453,7 +1489,9 @@ impl H264VkDecoder {
             decoder: ManuallyDrop::new(decoder),
             state,
             pending_display: Vec::with_capacity(8),
-            deferred: None,
+            deferred: VecDeque::new(),
+            awaiting_idr: false,
+            consecutive_parse_errors: 0,
         })
     }
 
@@ -1465,6 +1503,10 @@ impl H264VkDecoder {
 
     fn take_unsupported(&mut self) -> Option<String> {
         self.shared_mut().unsupported_reason.take()
+    }
+
+    fn needs_session_recreate(&mut self) -> bool {
+        self.shared_mut().needs_session_recreate()
     }
 
     /// Drain all pending `FrameReady` and `FormatChanged` events from `self.decoder`.
@@ -1497,44 +1539,85 @@ impl H264VkDecoder {
 
     /// Feed Annex-B bytes `data` at `pts_us` through `StatelessDecoder`.
     ///
-    /// Returns `Ok((status, defer_from_offset))` where `defer_from_offset` is `Some(off)` when
-    /// remaining bytes must wait until `VkDecoder::emit_pictures` converts the frames already
-    /// pushed into `out` (preventing DRC teardown or slot exhaustion from invalidating `out`).
+    /// Returns `Ok((step, defer_from_offset))` where `defer_from_offset` is `Some(off)` when
+    /// remaining bytes must wait until `VkDecoder` drains queued display targets.
     fn decode_slice_annexb(
         &mut self,
         data: &[u8],
         pts_us: i64,
+        allow_defer_ok: bool,
         out: &mut Vec<ReadyPicture>,
-    ) -> Result<(DecodeStatus, Option<usize>), String> {
+    ) -> Result<(CodecStep, Option<usize>), String> {
         let ts = pts_us as u64;
         let mut off = 0usize;
         let mut stalls = 0u32;
 
         while off < data.len() {
+            // Never enter `decoder.decode()` if a pending DRC session replacement would
+            // destroy the old VideoSession while frames are still queued for display.
+            if self.needs_session_recreate() {
+                if allow_defer_ok && !out.is_empty() {
+                    return Ok((CodecStep::Ok, Some(off)));
+                }
+                if !out.is_empty() || !self.pending_display.is_empty() {
+                    return Ok((CodecStep::NeedDrain(DrainKind::All), Some(off)));
+                }
+            }
+
             let Some(rel) = next_start_code_offset(&data[off..]) else {
                 // Only trailing zero/padding bytes remain; packet complete.
                 break;
             };
             off += rel;
 
+            if self.awaiting_idr
+                && let Some(nal_type) = peek_h264_nalu_type(&data[off..])
+            {
+                match nal_type {
+                    // Non-IDR VCL slices: skip cleanly until the next IDR restores references.
+                    1..=4 => {
+                        off = off.saturating_add(3);
+                        continue;
+                    }
+                    // IDR slice: clear recovery gate and decode normally.
+                    5 => {
+                        self.awaiting_idr = false;
+                    }
+                    // SPS / PPS / SEI / AUD / filler: feed normally so param sets stay current.
+                    _ => {}
+                }
+            }
+
             match self.decoder.decode(ts, &data[off..], &mut || None) {
                 Ok(0) => break,
                 Ok(consumed) => {
                     off += consumed;
                     stalls = 0;
+                    self.consecutive_parse_errors = 0;
                     // Drain any ready frames emitted by this NALU (e.g., IDR or P-frame bump).
                     let _ = self.drain_events(out);
+                    if let Some(reason) = self.take_unsupported() {
+                        return Ok((CodecStep::Unsupported(reason), None));
+                    }
                 }
                 Err(DecodeError::CheckEvents) => {
-                    if self.take_unsupported().is_some() {
-                        return Ok((DecodeStatus::Unsupported, None));
+                    if let Some(reason) = self.take_unsupported() {
+                        return Ok((CodecStep::Unsupported(reason), None));
                     }
-                    let (progress, emitted) = self.drain_events(out);
-                    if emitted > 0 {
-                        // A DRC flush or format event drained frames belonging to the current
-                        // VideoSession. Defer the remaining NALUs so `VkDecoder` converts and
-                        // displays `out` BEFORE the next call tears down/recreates the session.
-                        return Ok((DecodeStatus::Ok, Some(off)));
+                    let (progress, _) = self.drain_events(out);
+                    if let Some(reason) = self.take_unsupported() {
+                        return Ok((CodecStep::Unsupported(reason), None));
+                    }
+                    if allow_defer_ok && !out.is_empty() {
+                        // Yield freshly ready old-session frames for paced display before
+                        // `wait_for_drc_flush() -> reset_backend()` replaces `VideoSession`.
+                        return Ok((CodecStep::Ok, Some(off)));
+                    }
+                    if !out.is_empty() || !self.pending_display.is_empty() {
+                        // `CheckEvents` precedes `wait_for_drc_flush() -> reset_backend()` (which
+                        // tears down the active `VideoSession`) as well as format swaps. Drain
+                        // EVERY queued old-session frame before re-entering `decoder.decode()`.
+                        return Ok((CodecStep::NeedDrain(DrainKind::All), Some(off)));
                     }
                     if !progress {
                         stalls += 1;
@@ -1547,12 +1630,40 @@ impl H264VkDecoder {
                 }
                 Err(DecodeError::NotEnoughOutputBuffers(_)) => {
                     let (progress, emitted) = self.drain_events(out);
-                    if !out.is_empty() {
-                        // Defer remaining bytes until `VkDecoder` runs `finish_display` and
+                    if allow_defer_ok && !out.is_empty() {
+                        // Yield freshly ready pictures for paced display and defer the
+                        // remaining packet bytes until `convert_next()`/`drop_next()` frees
+                        // their DPB slot leases (avoids eager conversion & OutputRing churn).
+                        return Ok((CodecStep::Ok, Some(off)));
+                    }
+                    if !out.is_empty() || !self.pending_display.is_empty() {
+                        // Defer remaining bytes until `VkDecoder` converts queued frames and
                         // frees the DPB slots currently pinned in `pending_display`.
-                        return Ok((DecodeStatus::Ok, Some(off)));
+                        return Ok((CodecStep::NeedDrain(DrainKind::One), Some(off)));
                     }
                     if !progress && emitted == 0 {
+                        // Transparent session-grow fallback: if tight DPB sizing without
+                        // `vui.bitstream_restriction_flag` ever exhausts slots with zero
+                        // display-pinned frames, grow to full level-table DPB size.
+                        let fallback = self.shared_mut().full_dpb_fallback.take();
+                        if let Some((full_key, full_dpb, full_reorder)) = fallback {
+                            self.shared_mut().force_full_dpb = true;
+                            let _ = self.decoder.flush();
+                            let _ = self.drain_events(out);
+                            self.decoder.set_dpb_limits(full_dpb, full_reorder);
+                            self.shared_mut().pending_seq = Some(full_key);
+                            if !matches!(peek_h264_nalu_type(&data[off..]), Some(5 | 7 | 8)) {
+                                self.awaiting_idr = true;
+                            }
+                            if allow_defer_ok && !out.is_empty() {
+                                return Ok((CodecStep::Ok, Some(off)));
+                            }
+                            if !out.is_empty() || !self.pending_display.is_empty() {
+                                return Ok((CodecStep::NeedDrain(DrainKind::All), Some(off)));
+                            }
+                            stalls = 0;
+                            continue;
+                        }
                         stalls += 1;
                         if stalls > 4 {
                             return Err(
@@ -1565,17 +1676,23 @@ impl H264VkDecoder {
                     }
                 }
                 Err(DecodeError::BackendError(e)) => {
-                    if self.take_unsupported().is_some() {
-                        return Ok((DecodeStatus::Unsupported, None));
+                    if let Some(reason) = self.take_unsupported() {
+                        return Ok((CodecStep::Unsupported(reason), None));
                     }
                     return Err(format!("H.264 Vulkan backend error: {e}"));
                 }
                 Err(DecodeError::ParseFrameError(e)) => {
-                    return Err(format!("H.264 bitstream parse error: {e}"));
+                    self.consecutive_parse_errors = self.consecutive_parse_errors.saturating_add(1);
+                    if self.consecutive_parse_errors > MAX_CONSECUTIVE_PARSE_ERRORS {
+                        return Err(format!("H.264 repeated bitstream parse errors: {e}"));
+                    }
+                    // Recover cleanly from isolated corrupt NALUs by skipping until the next IDR.
+                    self.awaiting_idr = true;
+                    off = off.saturating_add(3);
                 }
                 Err(DecodeError::DecoderError(e)) => {
-                    if self.take_unsupported().is_some() {
-                        return Ok((DecodeStatus::Unsupported, None));
+                    if let Some(reason) = self.take_unsupported() {
+                        return Ok((CodecStep::Unsupported(reason), None));
                     }
                     return Err(format!("H.264 decoder error: {e}"));
                 }
@@ -1583,12 +1700,15 @@ impl H264VkDecoder {
         }
 
         let _ = self.drain_events(out);
-        let status = if out.is_empty() {
-            DecodeStatus::NeedMoreData
+        if let Some(reason) = self.take_unsupported() {
+            return Ok((CodecStep::Unsupported(reason), None));
+        }
+        let step = if out.is_empty() {
+            CodecStep::NeedMoreData
         } else {
-            DecodeStatus::Ok
+            CodecStep::Ok
         };
-        Ok((status, None))
+        Ok((step, None))
     }
 }
 
@@ -1598,56 +1718,98 @@ impl CodecPipeline for H264VkDecoder {
         data: &[u8],
         pts_us: i64,
         out: &mut Vec<ReadyPicture>,
-    ) -> Result<DecodeStatus, String> {
-        // Process any deferred DRC / slot-pressure tail from the previous packet first.
-        if let Some((prev_data, prev_pts)) = self.deferred.take() {
-            let (status, defer_off) = self.decode_slice_annexb(&prev_data, prev_pts, out)?;
-            if status == DecodeStatus::Unsupported {
-                return Ok(DecodeStatus::Unsupported);
+    ) -> Result<CodecStep, String> {
+        if self.has_deferred() {
+            if !data.is_empty() {
+                self.deferred.push_back((data.to_vec(), pts_us));
             }
-            if let Some(rem) = defer_off {
-                let mut merged = prev_data[rem..].to_vec();
-                merged.extend_from_slice(data);
-                self.deferred = Some((merged, pts_us));
-                return Ok(DecodeStatus::Ok);
-            }
+            return self.continue_deferred(out);
         }
 
-        let (status, defer_off) = self.decode_slice_annexb(data, pts_us, out)?;
-        if let Some(rem) = defer_off {
-            self.deferred = Some((data[rem..].to_vec(), pts_us));
+        if data.is_empty() {
+            return Ok(CodecStep::NeedMoreData);
         }
-        Ok(status)
+
+        let (step, defer_off) = self.decode_slice_annexb(data, pts_us, true, out)?;
+        if let Some(rem) = defer_off
+            && rem < data.len()
+        {
+            self.deferred.push_back((data[rem..].to_vec(), pts_us));
+        }
+        Ok(step)
     }
 
-    fn flush(&mut self, out: &mut Vec<ReadyPicture>) -> Result<(), String> {
-        if let Some((prev_data, prev_pts)) = self.deferred.take() {
-            let (status, defer_off) = self.decode_slice_annexb(&prev_data, prev_pts, out)?;
-            if status == DecodeStatus::Unsupported {
-                return Ok(());
+    fn continue_deferred(&mut self, out: &mut Vec<ReadyPicture>) -> Result<CodecStep, String> {
+        let mut decoded_any = false;
+        while let Some((prev_data, prev_pts)) = self.deferred.pop_front() {
+            let allow_defer_ok = self.deferred.is_empty();
+            let (step, defer_off) =
+                self.decode_slice_annexb(&prev_data, prev_pts, allow_defer_ok, out)?;
+            if let Some(rem) = defer_off
+                && rem < prev_data.len()
+            {
+                self.deferred
+                    .push_front((prev_data[rem..].to_vec(), prev_pts));
+                if matches!(step, CodecStep::Ok) {
+                    return Ok(CodecStep::Ok);
+                }
             }
-            if let Some(rem) = defer_off {
-                // Keep any remaining tail only if DRC drained old frames; cannot decode
-                // across two distinct VideoSessions within a single `out` batch.
-                self.deferred = Some((prev_data[rem..].to_vec(), prev_pts));
-                return Ok(());
+            match step {
+                CodecStep::Ok => decoded_any = true,
+                CodecStep::NeedMoreData => {}
+                CodecStep::NeedDrain(kind) => return Ok(CodecStep::NeedDrain(kind)),
+                CodecStep::Unsupported(reason) => {
+                    self.deferred.clear();
+                    return Ok(CodecStep::Unsupported(reason));
+                }
             }
+        }
+        if decoded_any || !out.is_empty() {
+            Ok(CodecStep::Ok)
+        } else {
+            Ok(CodecStep::NeedMoreData)
+        }
+    }
+
+    fn has_deferred(&self) -> bool {
+        !self.deferred.is_empty()
+    }
+
+    fn flush(&mut self, out: &mut Vec<ReadyPicture>) -> Result<CodecStep, String> {
+        if self.has_deferred() {
+            return self.continue_deferred(out);
         }
 
         self.decoder
             .flush()
             .map_err(|e| format!("H.264 Vulkan flush: {e}"))?;
         let _ = self.drain_events(out);
-        Ok(())
+        Ok(CodecStep::Ok)
     }
 
     fn reset(&mut self) -> Result<(), String> {
-        self.deferred = None;
-        let _ = self.decoder.flush();
+        self.deferred.clear();
+        self.awaiting_idr = false;
+        self.consecutive_parse_errors = 0;
+
+        let flush_ok = self.decoder.flush().is_ok();
         while self.decoder.next_event().is_some() {}
         self.pending_display.clear();
 
+        if !flush_ok {
+            let backend = H264Backend { shared: self.state };
+            let fresh = StatelessDecoder::<H264, H264Backend>::new(backend, BlockingMode::Blocking)
+                .map_err(|e| format!("H.264 StatelessDecoder recreate on reset: {e}"))?;
+            *self.decoder = fresh;
+        }
+
         let shared = self.shared_mut();
+        // Only clear `pending_seq` when the stateless decoder itself was recreated fresh;
+        // when `flush()` succeeded, `cros-codecs` retains `negotiation_info` for the already-
+        // negotiated SPS, so keeping `pending_seq` ensures `ensure_session` matches it on resume.
+        if !flush_ok {
+            shared.pending_seq = None;
+        }
         shared.unsupported_reason = None;
         let bound_params = if shared.ctx.ext.video_maintenance2 {
             None
@@ -1696,7 +1858,7 @@ impl CodecPipeline for H264VkDecoder {
 impl Drop for H264VkDecoder {
     fn drop(&mut self) {
         self.pending_display.clear();
-        self.deferred = None;
+        self.deferred.clear();
         // SAFETY: drop `decoder` (and its `H264Backend` + all `H264Handle`s) BEFORE freeing `state`.
         unsafe {
             ManuallyDrop::drop(&mut self.decoder);
@@ -1777,13 +1939,23 @@ fn build_profile_spec(sps: &Sps) -> Result<VideoProfileSpec, String> {
     if sps.width() == 0 || sps.height() == 0 {
         return Err("H.264 SPS has zero coded dimensions".to_owned());
     }
+    if sps.separate_colour_plane_flag {
+        return Err(
+            "Vulkan Video h264: separate_colour_plane_flag=1 (4:4:4 separate planes) is unsupported"
+                .to_owned(),
+        );
+    }
     let profile_idc = map_profile_idc(sps.profile_idc, sps.constraint_set1_flag)?;
     let chroma_subsampling = map_chroma_subsampling(sps.chroma_format_idc)?;
     // Read luma and chroma bit depths independently (avoiding `cros_codecs` `vaapi.rs:79` bug).
+    // VUID-VkVideoProfileInfoKHR-chromaSubsampling-07013: monochrome requires chromaBitDepth == 0.
     let luma_bit_depth =
         VideoProfileSpec::bit_depth_flag(sps.bit_depth_luma_minus8.saturating_add(8))?;
-    let chroma_bit_depth =
-        VideoProfileSpec::bit_depth_flag(sps.bit_depth_chroma_minus8.saturating_add(8))?;
+    let chroma_bit_depth = if sps.chroma_format_idc == 0 {
+        0
+    } else {
+        VideoProfileSpec::bit_depth_flag(sps.bit_depth_chroma_minus8.saturating_add(8))?
+    };
     let picture_layout = if sps.frame_mbs_only_flag {
         vk::VK_VIDEO_DECODE_H264_PICTURE_LAYOUT_PROGRESSIVE_KHR as i32
     } else {
@@ -1800,12 +1972,60 @@ fn build_profile_spec(sps: &Sps) -> Result<VideoProfileSpec, String> {
     })
 }
 
+/// Compute tight H.264 DPB sizing (`dpb_slots`, `max_active_refs`, and `cros_codecs`
+/// reorder bounds) to avoid ITU Table A.1 worst-case 16/17-slot VRAM bloat on Level 5.x
+/// streams that omit `vui.bitstream_restriction_flag`.
+fn compute_h264_dpb_plan(sps: &Sps, force_full_dpb: bool) -> H264DpbPlan {
+    let ref_frames = usize::from(sps.max_num_ref_frames);
+    let full_dpb = sps.max_dpb_frames().max(ref_frames).clamp(1, 16);
+    let full_reorder = (sps.max_num_order_frames() as usize).min(full_dpb);
+    let has_vui_restriction =
+        sps.vui_parameters_present_flag && sps.vui_parameters.bitstream_restriction_flag;
+
+    let (dpb_frames, reorder_frames, can_grow) = if force_full_dpb || has_vui_restriction {
+        (full_dpb, full_reorder, false)
+    } else if sps.profile_idc == 66 || sps.pic_order_cnt_type == 2 || full_reorder == 0 {
+        // Baseline / POC type 2 / intra-only (`full_reorder == 0` via Annex A/E):
+        // zero B-frame reordering by spec. (Note: `constraint_set3_flag` on Main/Extended
+        // profile means Level 1b, which still allows B-frames, so do NOT test it blindly.)
+        let tight = ref_frames.clamp(1, 16);
+        (tight, 0, tight < full_dpb)
+    } else {
+        // Main / High without explicit VUI restriction: tighten to `max(refs + 2, 4)`
+        // (bounded by `full_dpb`) with transparent session-grow fallback to `full_dpb`.
+        let tight = full_dpb.min(ref_frames.saturating_add(2).max(4)).max(1);
+        (tight, full_reorder.min(tight), tight < full_dpb)
+    };
+
+    // `+1` mandatory setup/reconstruct slot per VUID-08376 (minimum 2 slots total).
+    let dpb_slots = (dpb_frames as u32).saturating_add(1).max(2);
+    // VUID-VkVideoSessionCreateInfoKHR-maxDpbSlots-04850: `maxActiveReferencePictures >= 1`.
+    let max_active_refs = u32::from(sps.max_num_ref_frames).max(1);
+
+    H264DpbPlan {
+        dpb_frames,
+        reorder_frames,
+        dpb_slots,
+        max_active_refs,
+        full_fallback: can_grow.then_some((full_dpb, full_reorder)),
+    }
+}
+
+#[cfg(test)]
 fn validate_sequence_against_caps(sps: &Sps, caps: &SessionCaps) -> Result<SequenceKey, String> {
+    validate_sequence_against_caps_with_mode(sps, caps, false).map(|(k, _)| k)
+}
+
+fn validate_sequence_against_caps_with_mode(
+    sps: &Sps,
+    caps: &SessionCaps,
+    force_full_dpb: bool,
+) -> Result<(SequenceKey, H264DpbPlan), String> {
     let coded_w = sps.width();
     let coded_h = sps.height();
     if coded_w < caps.min_coded_extent.width || coded_h < caps.min_coded_extent.height {
         return Err(format!(
-            "H.264 coded extent {coded_w}x{coded_h} below GPU min {}x{}",
+            "Vulkan Video h264: coded extent {coded_w}x{coded_h} below GPU min {}x{}",
             caps.min_coded_extent.width, caps.min_coded_extent.height
         ));
     }
@@ -1813,46 +2033,51 @@ fn validate_sequence_against_caps(sps: &Sps, caps: &SessionCaps) -> Result<Seque
     let backed_h = align_up(coded_h, caps.picture_access_granularity.height);
     if backed_w > caps.max_coded_extent.width || backed_h > caps.max_coded_extent.height {
         return Err(format!(
-            "H.264 coded extent {backed_w}x{backed_h} exceeds GPU max {}x{}",
+            "Vulkan Video h264: coded extent {backed_w}x{backed_h} exceeds GPU max {}x{}",
             caps.max_coded_extent.width, caps.max_coded_extent.height
+        ));
+    }
+    if sps.chroma_format_idc != 0 && sps.bit_depth_luma_minus8 != sps.bit_depth_chroma_minus8 {
+        return Err(format!(
+            "Vulkan Video h264: mismatched luma ({}-bit) and chroma ({}-bit) bit depths unsupported",
+            sps.bit_depth_luma_minus8.saturating_add(8),
+            sps.bit_depth_chroma_minus8.saturating_add(8)
         ));
     }
 
     if caps.max_dpb_slots < 2 || caps.max_active_refs == 0 {
         return Err(format!(
-            "H.264 GPU caps insufficient (maxDpbSlots={}, maxActiveRefs={})",
+            "Vulkan Video h264: GPU caps insufficient (maxDpbSlots={}, maxActiveRefs={})",
             caps.max_dpb_slots, caps.max_active_refs
         ));
     }
+
+    let plan = compute_h264_dpb_plan(sps, force_full_dpb);
     let min_required_refs = u32::from(sps.max_num_ref_frames);
-    if min_required_refs > caps.max_active_refs || min_required_refs + 1 > caps.max_dpb_slots {
+    let max_slots = caps.max_dpb_slots.min(64);
+    if min_required_refs > caps.max_active_refs || plan.dpb_slots > max_slots {
         return Err(format!(
-            "H.264 max_num_ref_frames={min_required_refs} exceeds GPU caps (maxDpbSlots={}, maxActiveRefs={})",
-            caps.max_dpb_slots, caps.max_active_refs
+            "Vulkan Video h264: stream needs {} DPB slots / {} refs, exceeding GPU caps (maxDpbSlots={}, maxActiveRefs={})",
+            plan.dpb_slots, min_required_refs, caps.max_dpb_slots, caps.max_active_refs
         ));
     }
 
-    // Reserve `max_dpb_frames + 1` slots (`+1` mandatory setup/reconstruct slot per VUID-08376),
-    // clamped to the driver's `max_dpb_slots` ceiling (at least `min_required_refs + 1`).
-    // VUID-VkVideoSessionCreateInfoKHR-maxDpbSlots-04850: `maxActiveReferencePictures` MUST be >= 1
-    // whenever `maxDpbSlots > 0` (covers all-intra streams with `max_num_ref_frames == 0`).
-    let want_dpb_frames = sps
-        .max_dpb_frames()
-        .max(usize::from(sps.max_num_ref_frames)) as u32;
-    let max_slots = caps.max_dpb_slots.min(64);
-    let dpb_slots = want_dpb_frames.saturating_add(1).clamp(2, max_slots);
-    let max_active_refs = want_dpb_frames
-        .max(1)
+    let max_active_refs = plan
+        .max_active_refs
         .min(caps.max_active_refs)
-        .min(dpb_slots);
+        .min(plan.dpb_slots.saturating_sub(1))
+        .max(1);
 
-    Ok(SequenceKey {
-        profile: caps.effective_profile,
-        coded_w,
-        coded_h,
-        dpb_slots,
-        max_active_refs,
-    })
+    Ok((
+        SequenceKey {
+            profile: caps.effective_profile,
+            coded_w,
+            coded_h,
+            dpb_slots: plan.dpb_slots,
+            max_active_refs,
+        },
+        plan,
+    ))
 }
 
 const fn decoded_format_for_sps(chroma_format_idc: u8, bit_depth: u8) -> DecodedFormat {
@@ -1915,7 +2140,12 @@ fn extract_color_meta(sps: &Sps) -> ColorMeta {
     let matrix = if sps.chroma_format_idc == 0 {
         ColorMatrix::Mono
     } else if sig_present && vui.colour_description_present_flag {
-        ColorMatrix::from_h273(vui.matrix_coefficients, crop_h)
+        let m = ColorMatrix::from_h273(vui.matrix_coefficients, crop_h);
+        if m == ColorMatrix::Identity && sps.chroma_format_idc != 3 {
+            ColorMatrix::from_h273(2, crop_h)
+        } else {
+            m
+        }
     } else {
         ColorMatrix::from_h273(2, crop_h)
     };
@@ -1989,15 +2219,31 @@ fn build_setup_ref_info(pic: &PictureData) -> vk::StdVideoDecodeH264ReferenceInf
         Field::Top => (true, false, [pic.top_field_order_cnt, 0]),
         Field::Bottom => (false, true, [0, pic.bottom_field_order_cnt]),
     };
+    let (is_long_term, lt_idx) = if matches!(pic.is_idr, IsIdr::Yes { .. }) {
+        (pic.ref_pic_marking.long_term_reference_flag, 0u16)
+    } else if pic.ref_pic_marking.adaptive_ref_pic_marking_mode_flag {
+        pic.ref_pic_marking
+            .inner
+            .iter()
+            .take_while(|m| m.memory_management_control_operation != 0)
+            .find(|m| m.memory_management_control_operation == 6)
+            .map_or((false, 0), |m| (true, m.long_term_frame_idx as u16))
+    } else {
+        (false, 0)
+    };
     let flags = vk::StdVideoDecodeH264ReferenceInfoFlags::default()
         .with_top_field_flag(top_flag)
         .with_bottom_field_flag(bot_flag)
-        .with_used_for_long_term_reference(false)
+        .with_used_for_long_term_reference(is_long_term)
         .with_is_non_existing(false);
 
     vk::StdVideoDecodeH264ReferenceInfo {
         flags,
-        FrameNum: pic.frame_num as u16,
+        FrameNum: if is_long_term {
+            lt_idx
+        } else {
+            pic.frame_num as u16
+        },
         reserved: 0,
         PicOrderCnt: poc,
     }
@@ -2095,7 +2341,7 @@ fn build_dpb_refs_from_snapshots(snaps: &[DpbEntrySnapshot]) -> Vec<PreparedRef>
                 }
             }
             existing.ref_info.flags = flags;
-            if lt {
+            if s.is_long_term {
                 existing.ref_info.FrameNum = s.long_term_frame_idx;
             }
             continue;
@@ -2167,6 +2413,17 @@ fn next_start_code_offset(data: &[u8]) -> Option<usize> {
     })
 }
 
+/// Peek H.264 `nal_unit_type` (bits `0..5`) at an Annex-B start code offset.
+fn peek_h264_nalu_type(data: &[u8]) -> Option<u8> {
+    if data.starts_with(&[0, 0, 1]) && data.len() >= 4 {
+        Some(data[3] & 0x1F)
+    } else if data.starts_with(&[0, 0, 0, 1]) && data.len() >= 5 {
+        Some(data[4] & 0x1F)
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2206,6 +2463,8 @@ mod tests {
             dst_format: vk::VK_FORMAT_G8_B8R8_2PLANE_420_UNORM,
             dpb_supports_sampled: true,
             dst_supports_sampled: true,
+            dpb_supports_transfer_src: true,
+            dst_supports_transfer_src: true,
             film_grain_supported: false,
             use_distinct: false,
             use_layered_dpb: false,
@@ -2576,6 +2835,41 @@ mod tests {
         assert!(!refs[3].ref_info.flags.top_field_flag());
         assert!(refs[3].ref_info.flags.bottom_field_flag());
         assert_eq!(refs[3].ref_info.PicOrderCnt, [0, 25]);
+
+        // Field pair where top field is LongTerm (idx=5) and bottom field is ShortTerm:
+        // merging the short-term second field MUST preserve FrameNum = 5 (not clobber with 0).
+        let mixed_lt = [
+            DpbEntrySnapshot {
+                slot_index: 7,
+                coded_kind: CodedKind::FieldPair,
+                coded_extent: ext,
+                field: Field::Top,
+                is_long_term: true,
+                frame_num: 13,
+                long_term_frame_idx: 5,
+                top_poc: 30,
+                bottom_poc: 0,
+                other_top_poc: None,
+                other_bottom_poc: Some(31),
+            },
+            DpbEntrySnapshot {
+                slot_index: 7,
+                coded_kind: CodedKind::FieldPair,
+                coded_extent: ext,
+                field: Field::Bottom,
+                is_long_term: false,
+                frame_num: 13,
+                long_term_frame_idx: 0,
+                top_poc: 0,
+                bottom_poc: 31,
+                other_top_poc: Some(30),
+                other_bottom_poc: None,
+            },
+        ];
+        let merged = build_dpb_refs_from_snapshots(&mixed_lt);
+        assert_eq!(merged.len(), 1);
+        assert!(merged[0].ref_info.flags.used_for_long_term_reference());
+        assert_eq!(merged[0].ref_info.FrameNum, 5);
     }
 
     #[test]
@@ -2693,25 +2987,107 @@ mod tests {
             .build();
         assert!(validate_sequence_against_caps(&sps_tiny, &make_caps(8192, 8192, 17, 16)).is_err());
 
-        // VUID-04850: all-intra stream (`max_num_ref_frames == 0`, `max_dpb_frames == 0`) must
+        // VUID-04850: all-intra stream (`max_num_ref_frames == 0`) must
         // request `max_active_refs >= 1` whenever `dpb_slots > 0`, and reject `max_active_refs == 0`.
         let sps_intra = Sps {
             profile_idc: 100,
             level_idc: Level::L1,
             chroma_format_idc: 1,
             frame_mbs_only_flag: true,
-            pic_width_in_mbs_minus1: 119, // 1920x1088 -> max_dpb_mbs(396)/(120*68) == 0
+            pic_width_in_mbs_minus1: 119, // 1920x1088 -> max_dpb_mbs(396)/(120*68) == 0, clamped to 1
             pic_height_in_map_units_minus1: 67,
             max_num_ref_frames: 0,
             ..Default::default()
         };
-        assert_eq!(sps_intra.max_dpb_frames(), 0);
+        assert_eq!(sps_intra.max_dpb_frames(), 1);
         let intra_key =
             validate_sequence_against_caps(&sps_intra, &make_caps(8192, 8192, 17, 16)).unwrap();
         assert!(intra_key.dpb_slots >= 2);
         assert!(intra_key.max_active_refs >= 1);
         assert!(validate_sequence_against_caps(&sps_intra, &make_caps(8192, 8192, 17, 0)).is_err());
         assert!(validate_sequence_against_caps(&sps_intra, &make_caps(8192, 8192, 1, 1)).is_err());
+
+        // Tight DPB sizing when VUI `bitstream_restriction_flag` is absent:
+        // Level 5.1 1080p High with 4 refs must NOT bloat to 17 slots / 16 active refs!
+        let make_l51 = || Sps {
+            profile_idc: 100,
+            level_idc: Level::L5_1,
+            chroma_format_idc: 1,
+            frame_mbs_only_flag: true,
+            pic_width_in_mbs_minus1: 119,
+            pic_height_in_map_units_minus1: 67,
+            max_num_ref_frames: 4,
+            ..Default::default()
+        };
+        let sps_l51 = make_l51();
+        assert_eq!(sps_l51.max_dpb_frames(), 16);
+        let (tight_key, tight_plan) = validate_sequence_against_caps_with_mode(
+            &sps_l51,
+            &make_caps(8192, 8192, 17, 16),
+            false,
+        )
+        .unwrap();
+        assert_eq!(tight_key.dpb_slots, 7); // max(4 + 2, 4) + 1
+        assert_eq!(tight_key.max_active_refs, 4);
+        assert!(tight_plan.full_fallback.is_some());
+
+        // Baseline / POC2 without VUI restriction -> exact `max_num_ref_frames + 1` slots, 0 reorder.
+        let mut sps_base = make_l51();
+        sps_base.profile_idc = 66;
+        sps_base.max_num_ref_frames = 2;
+        let base_plan = compute_h264_dpb_plan(&sps_base, false);
+        assert_eq!(base_plan.dpb_slots, 3);
+        assert_eq!(base_plan.reorder_frames, 0);
+        assert_eq!(base_plan.max_active_refs, 2);
+
+        // Main Profile Level 1b (`profile_idc == 77, constraint_set3_flag == true`, QCIF 176x144)
+        // still allows B-frame reordering and MUST NOT be forced to `reorder_frames == 0`.
+        let sps_main_1b = Sps {
+            profile_idc: 77,
+            level_idc: Level::L1B,
+            constraint_set3_flag: true,
+            chroma_format_idc: 1,
+            frame_mbs_only_flag: true,
+            pic_width_in_mbs_minus1: 10,       // 176px (11 MBs)
+            pic_height_in_map_units_minus1: 8, // 144px (9 MBs) -> 396 / 99 = 4 DPB frames
+            max_num_ref_frames: 2,
+            ..Default::default()
+        };
+        let main_1b_plan = compute_h264_dpb_plan(&sps_main_1b, false);
+        assert!(main_1b_plan.reorder_frames > 0);
+        assert_eq!(main_1b_plan.dpb_slots, 5); // min(4, max(2 + 2, 4)) + 1
+
+        // High Intra-only (`profile_idc == 100, constraint_set3_flag == true`) has `full_reorder == 0`.
+        let mut sps_high_intra = make_l51();
+        sps_high_intra.profile_idc = 100;
+        sps_high_intra.constraint_set3_flag = true;
+        sps_high_intra.max_num_ref_frames = 1;
+        let high_intra_plan = compute_h264_dpb_plan(&sps_high_intra, false);
+        assert_eq!(high_intra_plan.reorder_frames, 0);
+        assert_eq!(high_intra_plan.dpb_slots, 2);
+
+        // Monochrome sets chroma_bit_depth = 0 (VUID-07013), separate_colour_plane_flag rejected,
+        // and Identity matrix on 4:2:0 falls back to BT.709/BT.601.
+        let mut sps_mono = make_l51();
+        sps_mono.chroma_format_idc = 0;
+        let mono_spec = build_profile_spec(&sps_mono).unwrap();
+        assert_eq!(mono_spec.chroma_bit_depth, 0);
+        let mut sps_sep = make_l51();
+        sps_sep.chroma_format_idc = 3;
+        sps_sep.separate_colour_plane_flag = true;
+        assert!(build_profile_spec(&sps_sep).is_err());
+
+        let mut sps_id420 = make_l51();
+        sps_id420.vui_parameters_present_flag = true;
+        sps_id420.vui_parameters.video_signal_type_present_flag = true;
+        sps_id420.vui_parameters.colour_description_present_flag = true;
+        sps_id420.vui_parameters.matrix_coefficients = 0; // Identity
+        assert_eq!(extract_color_meta(&sps_id420).matrix, ColorMatrix::Bt709);
+        sps_id420.chroma_format_idc = 3;
+        assert_eq!(extract_color_meta(&sps_id420).matrix, ColorMatrix::Identity);
+
+        // GPU with fewer DPB slots than required must be rejected rather than silently clamped.
+        assert!(validate_sequence_against_caps(&sps_l51, &make_caps(8192, 8192, 6, 16)).is_err());
     }
 
     #[test]
@@ -2787,7 +3163,14 @@ mod tests {
         let setup_frame = build_setup_ref_info(&idr_pic);
         assert!(!setup_frame.flags.top_field_flag());
         assert!(!setup_frame.flags.bottom_field_flag());
+        assert!(!setup_frame.flags.used_for_long_term_reference());
         assert!(!setup_frame.flags.is_non_existing());
+
+        // IDR marked as long-term reference sets used_for_long_term_reference and FrameNum=0.
+        idr_pic.ref_pic_marking.long_term_reference_flag = true;
+        let setup_lt_idr = build_setup_ref_info(&idr_pic);
+        assert!(setup_lt_idr.flags.used_for_long_term_reference());
+        assert_eq!(setup_lt_idr.FrameNum, 0);
 
         let mut non_ref_b = PictureData::default();
         non_ref_b.top_field_order_cnt = 4;

@@ -32,27 +32,31 @@ namespace nsc {
         const CBox       captureRect{-REGION_MARGIN, -REGION_MARGIN, captureSize.x + 2.0 * REGION_MARGIN, captureSize.y + 2.0 * REGION_MARGIN};
         const auto       inCapture = [&](const CBox& box) { return !isRegion || captureSize.x < 1 || captureSize.y < 1 || box.overlaps(captureRect); };
         const auto       hidden    = [](const auto& v) { return v && v->m_ruleApplicator && v->m_ruleApplicator->noScreenShare().valueOrDefault(); };
-        for (const auto& w : Desktop::windowState()->windows()) {
-            if (!hidden(w))
-                continue;
-            const auto geo = windowGeo(w, mon, capturePos);
-            if (!geo || !inCapture(geo->area))
-                continue;
-            if (transparentCover(ruleValuesFor(w)))
-                out.keys.insert(reinterpret_cast<uintptr_t>(w.get()));
-        }
-        for (const auto& l : Desktop::layerState()->layers()) {
-            if (!hidden(l) || !viewVisible(l) || l->m_monitor.lock() != mon || layerHiddenByFullscreen(l, mon))
-                continue;
-            if (isRegion) {
-                const auto pos  = l->position(Desktop::View::IGeometric::GEOMETRIC_CURRENT);
-                const auto size = l->size(Desktop::View::IGeometric::GEOMETRIC_CURRENT);
-                const auto box  = zoomed(mon, CBox{pos.x, pos.y, std::max(size.x, 5.0), std::max(size.y, 5.0)}.translate(-mon->m_position).scale(mon->m_scale)).translate(-capturePos);
-                if (!inCapture(box))
+        if (const auto& ws = Desktop::windowState()) {
+            for (const auto& w : ws->windows()) {
+                if (!hidden(w))
                     continue;
+                const auto geo = windowGeo(w, mon, capturePos);
+                if (!geo || !inCapture(geo->area))
+                    continue;
+                if (transparentCover(ruleValuesFor(w)))
+                    out.keys.insert(reinterpret_cast<uintptr_t>(w.get()));
             }
-            if (transparentCover(ruleValuesFor(l)))
-                out.keys.insert(reinterpret_cast<uintptr_t>(l.get()));
+        }
+        if (const auto& ls = Desktop::layerState()) {
+            for (const auto& l : ls->layers()) {
+                if (!hidden(l) || !viewVisible(l) || l->m_monitor.lock() != mon || layerHiddenByFullscreen(l, mon))
+                    continue;
+                if (isRegion) {
+                    const auto pos  = l->position(Desktop::View::IGeometric::GEOMETRIC_CURRENT);
+                    const auto size = l->size(Desktop::View::IGeometric::GEOMETRIC_CURRENT);
+                    const auto box  = zoomed(mon, CBox{pos.x, pos.y, std::max(size.x, 5.0), std::max(size.y, 5.0)}.translate(-mon->m_position).scale(mon->m_scale)).translate(-capturePos);
+                    if (!inCapture(box))
+                        continue;
+                }
+                if (transparentCover(ruleValuesFor(l)))
+                    out.keys.insert(reinterpret_cast<uintptr_t>(l.get()));
+            }
         }
         const auto now     = std::chrono::steady_clock::now();
         const auto applies = [&](const SRuleValues& rules) { return transparentCover(rules) && !client.sees(rules); };
@@ -75,6 +79,10 @@ namespace nsc {
         auto desc = mirror->imageDescription();
         if (desc.expired())
             desc = mon->m_imageDescription;
+        if (desc.expired() && g_pHyprRenderer)
+            desc = g_pHyprRenderer->workBufferImageDescription(ctx);
+        if (desc.expired())
+            return;
         // Borrow a monitor-sized work buffer from CMonitorResources::m_workBuffers: it
         // already shares res->m_stencilTex (needed by blur under ignore_alpha layers) and
         // auto-expires after 5s of idle without holding a separate stencil or FBO.
@@ -86,7 +94,9 @@ namespace nsc {
         const auto               zoom = zoomBox(mon);
         SP<Render::IFramebuffer> out  = fb;
         if (zoom) {
-            out = res->getUnusedWorkBuffer(mirror->m_drmFormat, desc, size);
+            // Omit size so m_workBuffers is reused instead of allocating an extra monitor-sized
+            // FBO in m_sizedWorkBuffers.
+            out = res->getUnusedWorkBuffer(mirror->m_drmFormat, desc);
             if (!out || out->m_size != size) {
                 NSC_TRACE("scene: can't draw zoomed %s without the transparent surfaces\n", mon->m_name.c_str());
                 return;
@@ -110,6 +120,7 @@ namespace nsc {
             const auto    bound = g_pHyprRenderer->bindTempFB(ctx, fb);
             const CRegion full{CBox{{}, size}};
             ctx.m_data.mainFB      = fb;
+            ctx.m_data.fbSize      = size;
             ctx.m_data.damage      = full;
             ctx.m_data.finalDamage = full;
             g_pHyprRenderer->setProjectionType(ctx, Render::RPT_MONITOR);
@@ -130,16 +141,22 @@ namespace nsc {
                 pass.render(ctx, full);
             }
             if (out != fb) {
+                const auto fbTex = fb->getTexture();
+                if (!fbTex)
+                    return;
                 // the mirror image is taken after the cursor zoom (see recordZoom)
                 const auto boundOut = g_pHyprRenderer->bindTempFB(ctx, out);
                 g_pHyprRenderer->draw(ctx, CClearPassElement::SClearData{{0.F, 0.F, 0.F, 0.F}}, full);
-                g_pHyprRenderer->draw(ctx, CTexPassElement::SRenderData{.tex = fb->getTexture(), .box = *zoom}, full);
+                g_pHyprRenderer->draw(ctx, CTexPassElement::SRenderData{.tex = fbTex, .box = *zoom}, full);
             }
         }
+        const auto outTex = out->getTexture();
+        if (!outTex)
+            return;
         NSC_TRACE("scene: %s drawn without %zu transparent surface(s)\n", mon->m_name.c_str(), left.size());
         m_mirror = mirror;
         m_outFB  = std::move(out);
-        m_real   = std::exchange(SFramebufferAccess::texture(*mirror), m_outFB->getTexture());
+        m_real   = std::exchange(SFramebufferAccess::texture(*mirror), outTex);
     }
 
     void CSceneSwap::restoreMirror() {
@@ -162,8 +179,8 @@ namespace nsc {
     // over the covers, unless it is drawn here too. The scene without transparent surfaces
     // has it for a capture that asked and for one by a client that sees no hidden surface.
     void cursorOverCovers(Render::CRenderContext& ctx, const PHLMONITOR& mon, const Vector2D& capturePos, bool cursor) {
-        if (!cursor || !g_cfgCursorOverCovers || !g_cfgCursorOverCovers->value() || g_painted.empty() || !Pointer::mgr()->softwareLockedFor(mon) ||
-            !g_pHyprRenderer->shouldRenderCursor())
+        if (!cursor || !g_cfgCursorOverCovers || !g_cfgCursorOverCovers->value() || g_painted.empty() || !Pointer::mgr() || !g_pHyprRenderer ||
+            !Pointer::mgr()->softwareLockedFor(mon) || !g_pHyprRenderer->shouldRenderCursor())
             return;
         const auto          state = ctx.saveDrawState();
         Render::CRenderPass pass;

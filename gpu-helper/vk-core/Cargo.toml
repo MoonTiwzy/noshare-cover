@@ -1,0 +1,12 @@
+[package]
+name = "vk-core"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+description = "Vulkan Video device, session, compute, output ring, shaders, and VP9 header parser for noshare-cover-gpu"
+license = "GPL-3.0-only"
+publish = false
+
+[dependencies]
+libc = "0.2"
+vk-sys = { path = "../vk-sys" }

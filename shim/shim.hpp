@@ -93,10 +93,6 @@ namespace nsc {
         return windowFade(w) * w->presentation().alphaValue(Desktop::View::WINDOW_ALPHA_ACTIVE);
     }
 
-    inline bool windowPinned(const PHLWINDOW& w) {
-        return static_cast<bool>(w->m_state & Desktop::View::WINDOW_STATE_PINNED);
-    }
-
     // Hyprland renders a capture frame only when the monitor repaints, and it
     // repaints only on damage. A video cover doesn't damage anything by itself,
     // so on a static monitor (e.g. while you work on another one) the stream
@@ -131,7 +127,7 @@ namespace nsc {
 
     // The last matching rule wins, same as in Hyprland itself.
     struct SRuleValues {
-        std::optional<std::string> path, speed, loop, hold;
+        std::optional<std::string> path, speed, loop, hold, fps;
         std::optional<std::string> showTo, hideFrom; // per-rule capture client lists, override the global ones
         std::optional<SCoverKind>  kind;             // what path asks for, parsed once with it
     };
@@ -139,13 +135,14 @@ namespace nsc {
     // What the core is asked to play for these rules. size: how large it is drawn, in capture
     // pixels (none: at its own size); the core hands out smaller frames for a small box.
     inline nsc_play_request playRequest(const SRuleValues& rules, const Vector2D& size = {}) {
-        const auto px = [](double v) { return uint32_t(std::clamp(std::ceil(v), 0.0, 65535.0)); };
+        const auto px = [](double v) { return std::isfinite(v) ? uint32_t(std::clamp(std::ceil(v), 0.0, 65535.0)) : 0u; };
         return nsc_play_request{
             .rule_path  = rules.path ? rules.path->c_str() : nullptr,
             .rule_speed = rules.speed ? rules.speed->c_str() : nullptr,
             .rule_loop  = rules.loop ? rules.loop->c_str() : nullptr,
             .width      = px(size.x),
             .height     = px(size.y),
+            .rule_fps   = rules.fps ? rules.fps->c_str() : nullptr,
         };
     }
 
@@ -167,8 +164,9 @@ namespace nsc {
     // priority slot (restored exactly right after), and we draw every box ourselves:
     // covers, or plain black where no cover is set.
     struct SSuppressed {
-        Desktop::Types::COverridableVar<bool>* var = nullptr;
-        std::optional<bool>                    prev;
+        PHLWINDOWREF        win;
+        PHLLSREF            layer;
+        std::optional<bool> prev;
     };
 
     // Closing windows and layers. Hyprland replaces a closed window or layer with a
@@ -315,6 +313,7 @@ namespace nsc {
     extern SP<Config::Values::CStringValue> g_cfgPath;
     extern SP<Config::Values::CBoolValue>   g_cfgLoop;
     extern SP<Config::Values::CFloatValue>  g_cfgSpeed;
+    extern SP<Config::Values::CIntValue>    g_cfgFps;
     extern SP<Config::Values::CStringValue> g_cfgBackend;
     extern SP<Config::Values::CStringValue> g_cfgGpu;
     extern SP<Config::Values::CIntValue>    g_cfgCloseHold;
@@ -328,6 +327,8 @@ namespace nsc {
     SRuleValues ruleValuesFor(const PHLLS& l);
     std::chrono::milliseconds holdFor(const SRuleValues& rules);
     void pushSettings();
+    bool blurEnabled();
+    int  blurSize();
     std::string cfgString(const SP<Config::Values::CStringValue>& cfg);
     void registerConfig();
     void unregisterConfig();
@@ -350,8 +351,26 @@ namespace nsc {
     STransparentOn transparentOn(const PHLMONITOR& mon, const Vector2D& capturePos, const Vector2D& captureSize, bool isRegion, const SCaptureClient& client);
     void           cursorOverCovers(Render::CRenderContext& ctx, const PHLMONITOR& mon, const Vector2D& capturePos, bool cursor);
 
-    // paint.cpp
+    // paint_media.cpp / paint_border.cpp / paint.cpp
     extern CRegion g_painted;
+    int            safeRound(double v, int fallback = 0);
+    void           syncEpoch();
+    void           pollCompletedDmaBufTokens();
+    void           drainEvictedBuffers();
+    void           drawBlack(Render::CRenderContext& ctx, const CBox& box, int round = 0, float roundingPower = 2.F, const CRegion& clip = {});
+    bool           drawMediaFrame(Render::CRenderContext& ctx, const nsc_frame& f, const CBox& box, int round, float roundingPower, const CRegion& area, std::string_view what);
+    bool           drawEffect(Render::CRenderContext& ctx, const SP<Render::ITexture>& image, const SCoverKind& kind, const CBox& box, const Vector2D& capturePos, int round,
+                              float roundingPower, const CRegion& clip);
+    bool           drawBentImpl(Render::CRenderContext& ctx, const PHLWINDOW& w, const PHLMONITOR& mon, const Vector2D& capturePos, const CRegion& clip,
+                                void (*paint)(const CBox&, void*), void* user);
+    template <class F>
+    inline bool drawBent(Render::CRenderContext& ctx, const PHLWINDOW& w, const PHLMONITOR& mon, const Vector2D& capturePos, const CRegion& clip, const F& paint) {
+        return drawBentImpl(
+            ctx, w, mon, capturePos, clip, [](const CBox& canvas, void* user) { (*static_cast<const F*>(user))(canvas); },
+            const_cast<void*>(static_cast<const void*>(&paint)));
+    }
+    void           redrawBorder(Render::CRenderContext& ctx, const PHLWINDOW& w, const SWinGeo& geo, const CRegion& clip, const PHLMONITOR& mon);
+    void           pruneTextures(std::chrono::steady_clock::time_point now);
     int            windowStack(const PHLWINDOW& w);
     std::optional<SWinGeo> windowGeo(const PHLWINDOW& w, const PHLMONITOR& mon, const Vector2D& capturePos);
     uint64_t paintCover(Render::CRenderContext& ctx, const SP<Render::ITexture>& image, std::string_view what, const SRuleValues& rules, const CBox& box, const Vector2D& capturePos,
@@ -377,7 +396,7 @@ namespace nsc {
     // asked about yet), so it ticks within PUMP_EVERY even when it sleeps longer; otherwise it
     // is only woken if idle.
     void     startPump(bool soon = true);
-    void     syncPumpAfterFrame(const PHLMONITOR& mon, bool fresh, bool holding);
+    void     syncPumpAfterFrame(const PHLMONITOR& mon, bool holding);
     void     armIdleGc(bool resetGrace = true);
     void     onScreenshareState(bool started);
     void     onWindowClose(const PHLWINDOW& w);

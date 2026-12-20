@@ -1,16 +1,11 @@
-use byteorder::{BigEndian, ReadBytesExt};
-#[cfg(feature = "json")]
-use serde::Serialize;
+use crate::byteorder::{BigEndian, ReadBytesExt};
 use std::char::{decode_utf16, REPLACEMENT_CHARACTER};
 use std::io::{Read, Seek};
 
 use crate::mp4box::{
-    box_start, read_box_header_ext, skip_bytes_to, BoxType, Error, Mp4Box, ReadBox, Result,
-    HEADER_EXT_SIZE, HEADER_SIZE,
-};
+    box_start, read_box_header_ext, skip_bytes_to, Error, ReadBox, Result,};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(feature = "json", derive(Serialize))]
 pub struct MdhdBox {
     pub version: u8,
     pub flags: u32,
@@ -21,23 +16,6 @@ pub struct MdhdBox {
     pub language: String,
 }
 
-impl MdhdBox {
-    pub fn get_type(&self) -> BoxType {
-        BoxType::MdhdBox
-    }
-
-    pub fn get_size(&self) -> u64 {
-        let mut size = HEADER_SIZE + HEADER_EXT_SIZE;
-
-        if self.version == 1 {
-            size += 28;
-        } else if self.version == 0 {
-            size += 16;
-        }
-        size += 4;
-        size
-    }
-}
 
 impl Default for MdhdBox {
     fn default() -> Self {
@@ -50,29 +28,6 @@ impl Default for MdhdBox {
             duration: 0,
             language: String::from("und"),
         }
-    }
-}
-
-impl Mp4Box for MdhdBox {
-    fn box_type(&self) -> BoxType {
-        self.get_type()
-    }
-
-    fn box_size(&self) -> u64 {
-        self.get_size()
-    }
-
-    #[cfg(feature = "json")]
-    fn to_json(&self) -> Result<String> {
-        Ok(serde_json::to_string(&self).expect("Failed to convert to JSON"))
-    }
-
-    fn summary(&self) -> Result<String> {
-        let s = format!(
-            "creation_time={} timescale={} duration={} language={}",
-            self.creation_time, self.timescale, self.duration, self.language
-        );
-        Ok(s)
     }
 }
 

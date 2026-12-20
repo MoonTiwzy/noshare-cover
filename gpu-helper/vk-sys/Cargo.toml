@@ -1,0 +1,9 @@
+[package]
+name = "vk-sys"
+version = "0.1.0"
+edition = "2024"
+description = "Minimal zero-dependency Vulkan 1.4 + Vulkan Video FFI bindings for noshare-cover-gpu"
+license = "GPL-3.0-only"
+publish = false
+
+[dependencies]

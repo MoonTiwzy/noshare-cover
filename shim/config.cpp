@@ -1,6 +1,7 @@
 // Config values, window and layer rule effects, and what the rules of a surface ask for.
 
 #include "shim.hpp"
+#include "paint_nv12.hpp"
 
 #include <array>
 #include <charconv>
@@ -26,7 +27,7 @@ namespace nsc {
         //   hl.window_rule({ match = {...}, no_screen_share = true,
         //                    no_screen_share_cover = "~/x.mp4", no_screen_share_cover_speed = 1.5 })
         // Colon names come from the original plugin, so old configs keep working.
-        enum eField : uint8_t { FIELD_PATH, FIELD_SPEED, FIELD_LOOP, FIELD_HOLD, FIELD_SHOW_TO, FIELD_HIDE_FROM };
+        enum eField : uint8_t { FIELD_PATH, FIELD_SPEED, FIELD_LOOP, FIELD_HOLD, FIELD_FPS, FIELD_SHOW_TO, FIELD_HIDE_FROM };
 
         struct SEffect {
             const char* name;
@@ -34,30 +35,34 @@ namespace nsc {
             EffectId    id = 0;
         };
 
-        std::array<SEffect, 9> g_effects = {{
+        std::array<SEffect, 11> g_effects = {{
             {"no_screen_share_cover", FIELD_PATH},
             {"no_screen_share_cover_speed", FIELD_SPEED},
             {"no_screen_share_cover_loop", FIELD_LOOP},
             {"no_screen_share_cover_hold", FIELD_HOLD},
+            {"no_screen_share_cover_fps", FIELD_FPS},
             {"no_screen_share_show_to", FIELD_SHOW_TO},
             {"no_screen_share_hide_from", FIELD_HIDE_FROM},
             {"no_screen_share_cover:path_cover", FIELD_PATH},
             {"no_screen_share_cover:speed", FIELD_SPEED},
             {"no_screen_share_cover:loop", FIELD_LOOP},
+            {"no_screen_share_cover:fps", FIELD_FPS},
         }};
 
         // Same fields for layer rules (bars, launchers and other layer-shell surfaces):
         //   hl.layer_rule({ match = { namespace = "waybar" }, no_screen_share = true, no_screen_share_cover = "~/x.png" })
-        std::array<SEffect, 9> g_layerEffects = {{
+        std::array<SEffect, 11> g_layerEffects = {{
             {"no_screen_share_cover", FIELD_PATH},
             {"no_screen_share_cover_speed", FIELD_SPEED},
             {"no_screen_share_cover_loop", FIELD_LOOP},
             {"no_screen_share_cover_hold", FIELD_HOLD},
+            {"no_screen_share_cover_fps", FIELD_FPS},
             {"no_screen_share_show_to", FIELD_SHOW_TO},
             {"no_screen_share_hide_from", FIELD_HIDE_FROM},
             {"no_screen_share_cover:path_cover", FIELD_PATH},
             {"no_screen_share_cover:speed", FIELD_SPEED},
             {"no_screen_share_cover:loop", FIELD_LOOP},
+            {"no_screen_share_cover:fps", FIELD_FPS},
         }};
 
         // See CRuleCache: by surface address, for the capture frame being drawn.
@@ -67,14 +72,19 @@ namespace nsc {
         // What the core was last given (see pushSettings).
         struct SPushed {
             std::string path, backend, gpu;
-            bool        noFile = false; // path is cleared then: "" and "blur" differ only here
-            bool        loop   = true;
-            double      speed  = 1.0;
-            uint64_t    dev    = 0;
+            bool        noFile  = false; // path is cleared then: "" and "blur" differ only here
+            bool        cpuNv12 = false;
+            bool        loop    = true;
+            uint16_t    maxFps  = 0;
+            double      speed   = 1.0;
+            uint64_t    dev     = 0;
             bool        operator==(const SPushed&) const = default;
         };
         std::optional<SPushed>                g_pushed;
         std::chrono::steady_clock::time_point g_pushedAt;
+        bool                                  g_nv12ModsSent = false;
+        bool                                  g_glUuidsSent  = false;
+        uint8_t                               g_glUuidsTries = 0;
 
         // The GPU the compositor draws with, as the device number of its DRM node (0:
         // unknown). A video decoded on that GPU is shown straight from video memory, unless
@@ -96,6 +106,7 @@ namespace nsc {
                 case FIELD_SPEED: out.speed = raw; break;
                 case FIELD_LOOP: out.loop = raw; break;
                 case FIELD_HOLD: out.hold = raw; break;
+                case FIELD_FPS: out.fps = raw; break;
                 case FIELD_SHOW_TO: out.showTo = raw; break;
                 case FIELD_HIDE_FROM: out.hideFrom = raw; break;
             }
@@ -209,6 +220,7 @@ namespace nsc {
     SP<Config::Values::CStringValue> g_cfgPath;
     SP<Config::Values::CBoolValue>   g_cfgLoop;
     SP<Config::Values::CFloatValue>  g_cfgSpeed;
+    SP<Config::Values::CIntValue>    g_cfgFps;
     SP<Config::Values::CStringValue> g_cfgBackend;
     SP<Config::Values::CStringValue> g_cfgGpu;
     SP<Config::Values::CIntValue>    g_cfgCloseHold;
@@ -247,11 +259,28 @@ namespace nsc {
     }
 
     void pushSettings() {
+        const bool cpuNv12 = nv12::supported();
+        if (!g_nv12ModsSent && cpuNv12) {
+            const auto mods = nv12::queryDmaBufModifiers();
+            nsc_set_nv12_modifiers(mods.data(), mods.size());
+            g_nv12ModsSent = true;
+        }
+        if (!g_glUuidsSent && cpuNv12) {
+            const auto uuids = nv12::queryGlUuids();
+            if (uuids.valid) {
+                nsc_set_gl_uuids(uuids.driver.data(), uuids.devices.empty() ? nullptr : uuids.devices[0].data(), uuids.devices.size());
+                g_glUuidsSent = true;
+            } else if (++g_glUuidsTries >= 4) {
+                g_glUuidsSent = true;
+            }
+        }
         SPushed now{
             .path    = g_cfgPath ? g_cfgPath->value() : std::string{},
             .backend = g_cfgBackend ? g_cfgBackend->value() : std::string{"auto"},
             .gpu     = g_cfgGpu ? g_cfgGpu->value() : std::string{},
+            .cpuNv12 = cpuNv12,
             .loop    = g_cfgLoop ? g_cfgLoop->value() : true,
+            .maxFps  = static_cast<uint16_t>(std::clamp<long long>(g_cfgFps ? g_cfgFps->value() : 0, 0, 240)),
             .speed   = g_cfgSpeed ? static_cast<double>(g_cfgSpeed->value()) : 1.0,
             .dev     = g_pushed && g_pushed->dev ? g_pushed->dev : compositorDev(), // the same for the whole session
         };
@@ -273,6 +302,8 @@ namespace nsc {
             .path_cover = now.path.c_str(),
             .loop       = now.loop,
             .no_file    = now.noFile,
+            .cpu_nv12   = now.cpuNv12,
+            .max_fps    = now.maxFps,
             .speed      = now.speed,
             .backend    = now.backend.c_str(),
             .gpu_device = now.gpu.c_str(),
@@ -326,14 +357,19 @@ namespace nsc {
     }
 
     void registerConfig() {
-        for (auto& fx : g_effects)
-            fx.id = Desktop::Rule::windowEffects()->registerEffect(fx.name);
-        for (auto& fx : g_layerEffects)
-            fx.id = Desktop::Rule::layerEffects()->registerEffect(fx.name);
+        if (const auto& fx = Desktop::Rule::windowEffects()) {
+            for (auto& e : g_effects)
+                e.id = fx->registerEffect(e.name);
+        }
+        if (const auto& fx = Desktop::Rule::layerEffects()) {
+            for (auto& e : g_layerEffects)
+                e.id = fx->registerEffect(e.name);
+        }
 
         g_cfgPath    = makeValue<Config::Values::CStringValue>("plugin:no_screen_share_cover:path_cover", "Default media for no_screen_share windows", Config::STRING{});
         g_cfgLoop    = makeValue<Config::Values::CBoolValue>("plugin:no_screen_share_cover:loop", "Loop gif and video", true);
         g_cfgSpeed   = makeValue<Config::Values::CFloatValue>("plugin:no_screen_share_cover:speed", "Playback speed for gif and video", 1.F);
+        g_cfgFps     = makeValue<Config::Values::CIntValue>("plugin:no_screen_share_cover:fps", "Maximum cover frame rate in fps (0 = native)", Config::INTEGER{0});
         g_cfgBackend = makeValue<Config::Values::CStringValue>("plugin:no_screen_share_cover:backend", "Video decode backend: auto, gpu or cpu", Config::STRING{"auto"});
         g_cfgGpu     = makeValue<Config::Values::CStringValue>("plugin:no_screen_share_cover:gpu_device", "Render node for GPU decode, empty = first one", Config::STRING{});
         g_cfgCloseHold = makeValue<Config::Values::CIntValue>("plugin:no_screen_share_cover:close_hold", "Keep the cover this many ms after a closed window's animation ends",
@@ -364,12 +400,16 @@ namespace nsc {
         g_cfgPath.reset();
         g_cfgLoop.reset();
         g_cfgSpeed.reset();
+        g_cfgFps.reset();
         g_cfgBackend.reset();
         g_cfgGpu.reset();
         g_cfgCloseHold.reset();
         g_cfgShowTo.reset();
         g_cfgHideFrom.reset();
         g_cfgCursorOverCovers.reset();
+        g_nv12ModsSent = false;
+        g_glUuidsSent  = false;
+        g_glUuidsTries = 0;
         g_pushed.reset();
         g_ruleCache.clear();
     }

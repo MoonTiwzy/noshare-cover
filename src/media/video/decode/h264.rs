@@ -12,9 +12,8 @@ use std::ffi::{c_char, c_int, c_long, c_uchar, c_uint, c_ulonglong, c_void};
 use std::ptr::null_mut;
 use std::time::Duration;
 
-use libloading::Library;
-
-use super::Refusals;
+use super::{CpuSkipGate, Refusals};
+use crate::dl::PinnedLibrary;
 use crate::frame::FrameData;
 use crate::media::video::pipeline::{DecodedFrame, Decoder, Packet, PipeResult};
 use crate::media::video::yuv::{Chroma, ChromaPlanes, Converter, Matrix, Plane, YuvImage};
@@ -149,11 +148,12 @@ pub struct H264Decoder {
     get_option: unsafe extern "C" fn(Handle, c_int, *mut c_void) -> c_long,
     destroy: FnDestroy,
     // keep the library loaded while pointers into it are alive
-    _lib: Library,
+    _lib: PinnedLibrary,
     /// Packets in a row that openh264 refused without producing a picture.
     refusals: Refusals,
     last_state: i32,
     conv: Converter,
+    skip_gate: CpuSkipGate,
 }
 
 // The decoder is only used from the decoder thread.
@@ -166,27 +166,21 @@ const MAX_REFUSED: u32 = 90;
 const DS_NO_PARAM_SETS: i32 = 0x10;
 const DS_BITSTREAM_ERROR: i32 = 0x04;
 
-fn open_lib() -> Result<Library, String> {
-    let mut tried = Vec::new();
-    let explicit = std::env::var(ENV_PATH).ok();
+fn open_lib() -> Result<PinnedLibrary, String> {
+    let explicit = std::env::var(ENV_PATH).ok().filter(|s| !s.is_empty());
     // NSC_LIB_OPENH264: absolute path baked in at build time (Nix: library from the store;
     // on NixOS dlopen by soname won't find it)
-    for name in explicit
+    let candidates: Vec<&str> = explicit
         .iter()
         .map(String::as_str)
-        .chain(option_env!("NSC_LIB_OPENH264"))
+        .chain(option_env!("NSC_LIB_OPENH264").filter(|s| !s.is_empty()))
         .chain(CANDIDATES.iter().copied())
-    {
-        // SAFETY: openh264 has no constructors with side effects.
-        match unsafe { Library::new(name) } {
-            Ok(l) => return Ok(l),
-            Err(e) => tried.push(format!("{name}: {e}")),
-        }
-    }
-    Err(format!(
-        "libopenh264 not found (install the openh264 package or set {ENV_PATH}); tried: {}",
-        tried.join("; ")
-    ))
+        .collect();
+    PinnedLibrary::open_any(&candidates).map_err(|e| {
+        format!(
+            "libopenh264 not found (install the openh264 package or set {ENV_PATH}); tried: {e}"
+        )
+    })
 }
 
 impl H264Decoder {
@@ -195,16 +189,12 @@ impl H264Decoder {
         // SAFETY: signatures and layouts are from codec_api.h (pinned above); the decoder
         // is destroyed exactly once, here on failure or in Drop.
         unsafe {
-            let sym = |n: &[u8]| -> Result<*const c_void, String> {
-                lib.get::<*const c_void>(n).map(|s| *s).map_err(|e| {
-                    format!(
-                        "libopenh264: missing {}: {e}",
-                        String::from_utf8_lossy(&n[..n.len() - 1])
-                    )
-                })
-            };
-            let create: FnCreate = std::mem::transmute(sym(b"WelsCreateDecoder\0")?);
-            let destroy: FnDestroy = std::mem::transmute(sym(b"WelsDestroyDecoder\0")?);
+            let create: FnCreate = lib
+                .sym(c"WelsCreateDecoder")
+                .map_err(|e| format!("libopenh264: missing WelsCreateDecoder: {e}"))?;
+            let destroy: FnDestroy = lib
+                .sym(c"WelsDestroyDecoder")
+                .map_err(|e| format!("libopenh264: missing WelsDestroyDecoder: {e}"))?;
             let mut dec: Handle = null_mut();
             if create(&raw mut dec) != 0 || dec.is_null() || (*dec).is_null() {
                 return Err("openh264: WelsCreateDecoder failed".into());
@@ -264,6 +254,7 @@ impl H264Decoder {
                 refusals: Refusals::default(),
                 last_state: 0,
                 conv: Converter::default(),
+                skip_gate: CpuSkipGate::default(),
             })
         }
     }
@@ -293,21 +284,26 @@ impl H264Decoder {
             let mut info = SBufferInfo::new(0);
             // SAFETY: same as in decode.
             unsafe { (self.flush_frame)(self.dec, dst.as_mut_ptr(), &raw mut info) };
-            if let Some(f) = convert(&mut self.conv, &dst, &info) {
-                any = true;
-                push(f);
+            let ready = info.buffer_status == 1 && !dst.iter().any(|p| p.is_null());
+            if ready {
+                let pts = Duration::from_micros(info.out_timestamp);
+                if !self.skip_gate.allow(pts) {
+                    any = true;
+                    continue;
+                }
+                if let Some(f) = convert(&mut self.conv, &dst, &info) {
+                    any = true;
+                    push(f);
+                }
             }
         }
         any
     }
 
     fn decode_one(&mut self, packet: &Packet) -> PipeResult<Option<DecodedFrame>> {
-        // Only keyframes carry SPS; copy just those when their level needs clamping.
-        let patched = if packet.keyframe {
-            clamp_sps_level(&packet.data)
-        } else {
-            None
-        };
+        // Scan any packet for an SPS > 5.2 (handles avc3 / non-sync packet 0); zero-alloc
+        // unless clamping is actually needed.
+        let patched = clamp_sps_level(&packet.data);
         let data: &[u8] = patched.as_deref().unwrap_or(&packet.data);
         let Ok(len) = i32::try_from(data.len()) else {
             return Ok(None);
@@ -326,10 +322,21 @@ impl H264Decoder {
                 &raw mut info,
             );
         }
-        let frame = convert(&mut self.conv, &dst, &info);
-        let refused = frame.is_none() && self.last_state != 0;
-        self.refusals
-            .note(refused, packet.keyframe, frame.is_some());
+        let ready = info.buffer_status == 1 && !dst.iter().any(|p| p.is_null());
+        let (frame, decoded_ok) = if ready {
+            let pts = Duration::from_micros(info.out_timestamp);
+            if self.skip_gate.allow(pts) {
+                let f = convert(&mut self.conv, &dst, &info);
+                let ok = f.is_some();
+                (f, ok)
+            } else {
+                (None, true)
+            }
+        } else {
+            (None, false)
+        };
+        let refused = !decoded_ok && self.last_state != 0;
+        self.refusals.note(refused, packet.keyframe, decoded_ok);
         if self.refusals.run() >= MAX_REFUSED {
             return Err(refusal_text(self.last_state));
         }
@@ -363,10 +370,16 @@ fn convert(conv: &mut Converter, dst: &[*mut u8; 3], info: &SBufferInfo) -> Opti
         return None;
     }
     let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
-    // SAFETY: openh264 guarantees stride*rows bytes per plane (I420).
-    let plane = |p: *mut u8, stride: usize, width: usize, rows: usize| Plane {
-        data: unsafe { std::slice::from_raw_parts(p, stride * (rows - 1) + width) },
-        stride,
+    let plane = |p: *mut u8, stride: usize, width: usize, rows: usize| -> Option<Plane<'_>> {
+        if rows == 0 || stride < width {
+            return None;
+        }
+        let len = stride.checked_mul(rows - 1)?.checked_add(width)?;
+        // SAFETY: openh264 guarantees stride*rows bytes per plane (I420).
+        Some(Plane {
+            data: unsafe { std::slice::from_raw_parts(p, len) },
+            stride,
+        })
     };
     // openh264 outputs only 8-bit 4:2:0 and doesn't expose the VUI matrix.
     let yuv = YuvImage {
@@ -376,10 +389,10 @@ fn convert(conv: &mut Converter, dst: &[*mut u8; 3], info: &SBufferInfo) -> Opti
         chroma: Chroma::Sub420,
         matrix: Matrix::guess(u32::try_from(h).ok()?),
         full_range: false,
-        y: plane(dst[0], ys, w, h),
+        y: plane(dst[0], ys, w, h)?,
         uv: ChromaPlanes::Planar {
-            u: plane(dst[1], cs, cw, ch),
-            v: plane(dst[2], cs, cw, ch),
+            u: plane(dst[1], cs, cw, ch)?,
+            v: plane(dst[2], cs, cw, ch)?,
         },
     };
     Some(DecodedFrame {
@@ -390,13 +403,15 @@ fn convert(conv: &mut Converter, dst: &[*mut u8; 3], info: &SBufferInfo) -> Opti
 
 fn refusal_text(state: i32) -> String {
     let why = if state & DS_NO_PARAM_SETS != 0 {
-        "it rejected the SPS/PPS (unsupported profile, e.g. High 10 / 4:2:2)"
+        "it rejected the SPS/PPS (unsupported profile, e.g. High 10 / 4:2:2 / 4:4:4)"
     } else if state & DS_BITSTREAM_ERROR != 0 {
         "bitstream error"
     } else {
         "no pictures"
     };
-    format!("openh264 can't decode this video: {why}, state {state:#x}; try backend = \"gpu\"")
+    format!(
+        "openh264 can't decode this video: {why}, state {state:#x} (install ffmpeg/libavcodec for full H.264 profile support)"
+    )
 }
 
 /// Highest level openh264 accepts (5.2). An SPS above it is rejected outright, the
@@ -446,12 +461,18 @@ impl Decoder for H264Decoder {
         let mut out = Vec::new();
         let any = self.buffered_push(|f| out.push(f));
         self.refusals.flushed(any);
+        if self.refusals.blank_pass() {
+            return Err(refusal_text(self.last_state));
+        }
         Ok(out)
     }
 
     fn flush_into(&mut self, out: &mut VecDeque<DecodedFrame>) -> PipeResult<()> {
         let any = self.buffered_push(|f| out.push_back(f));
         self.refusals.flushed(any);
+        if self.refusals.blank_pass() {
+            return Err(refusal_text(self.last_state));
+        }
         Ok(())
     }
 
@@ -461,10 +482,27 @@ impl Decoder for H264Decoder {
         // its refusals if the pass showed anything.
         self.buffered_push(|_| {});
         self.refusals.reset();
+        self.skip_gate.reset();
     }
 
     fn set_target(&mut self, width: u32, height: u32) {
         self.conv.set_target(width, height);
+    }
+
+    fn set_output_nv12(&mut self, enable: bool) {
+        self.conv.set_output_nv12(enable);
+    }
+
+    fn set_fps_cap(&mut self, max_fps: u16, speed: f64) {
+        self.skip_gate.configure(max_fps, speed);
+    }
+
+    fn handles_fps_cap(&self) -> bool {
+        true
+    }
+
+    fn take_skipped(&mut self) -> Option<(u32, Duration)> {
+        self.skip_gate.take_skipped()
     }
 
     fn idle(&mut self) {
@@ -541,8 +579,8 @@ mod tests {
         }
     }
 
-    /// A clip shorter than the limit that openh264 refuses from start to end still ends
-    /// with the reason when it loops, not hundreds of empty passes later.
+    /// A clip shorter than the limit that openh264 refuses from start to end fails on
+    /// flush at the end of the first pass instead of returning blank End or looping forever.
     #[test]
     fn a_short_clip_openh264_refuses_ends_with_why() {
         let Some(mut dec) = decoder() else {
@@ -552,9 +590,7 @@ mod tests {
         for _ in 0..pass {
             assert!(dec.decode(&broken()).is_ok());
         }
-        dec.flush().unwrap();
-        dec.reset();
-        let failed = (0..pass).position(|_| dec.decode(&broken()).is_err());
-        assert_eq!(failed, Some((MAX_REFUSED - pass - 1) as usize));
+        let err = dec.flush().expect_err("blank pass must fail on flush");
+        assert!(err.contains("openh264"), "{err}");
     }
 }

@@ -7,7 +7,7 @@ use std::cell::RefMut;
 use std::fmt;
 use std::rc::Rc;
 
-use log::debug;
+use crate::log::debug;
 
 use crate::codec::h264::parser::MaxLongTermFrameIdx;
 use crate::codec::h264::parser::RefPicMarkingInner;
@@ -221,7 +221,7 @@ impl<T: Clone> Dpb<T> {
             let discard = !pic.is_ref() && !entry.needed_for_output;
 
             if discard {
-                log::debug!("Removing unused picture {:#?}", pic);
+                crate::log::debug!("Removing unused picture {:#?}", pic);
             }
 
             !discard
@@ -234,7 +234,7 @@ impl<T: Clone> Dpb<T> {
             .pictures()
             .position(|p| matches!(p.reference(), Reference::ShortTerm) && p.pic_num == pic_num);
 
-        log::debug!("find_short_term_with_pic_num: {}, found position {:?}", pic_num, position);
+        crate::log::debug!("find_short_term_with_pic_num: {}, found position {:?}", pic_num, position);
 
         position
     }
@@ -252,7 +252,7 @@ impl<T: Clone> Dpb<T> {
             matches!(p.reference(), Reference::LongTerm) && p.long_term_pic_num == long_term_pic_num
         });
 
-        log::debug!(
+        crate::log::debug!(
             "find_long_term_with_long_term_pic_num: {}, found position {:?}",
             long_term_pic_num,
             position
@@ -526,7 +526,7 @@ impl<T: Clone> Dpb<T> {
                 to_unmark.pic.borrow_mut().set_reference(Reference::None, true);
                 num_ref_pics -= 1;
             } else {
-                log::warn!("could not find a ShortTerm picture to unmark in the DPB");
+                crate::log::warn!("could not find a ShortTerm picture to unmark in the DPB");
                 break;
             }
         }
@@ -541,8 +541,8 @@ impl<T: Clone> Dpb<T> {
     ) -> Result<(), MmcoError> {
         let pic_num_x = pic.pic_num - (marking.difference_of_pic_nums_minus1 as i32 + 1);
 
-        log::debug!("MMCO op 1 for pic_num_x {}", pic_num_x);
-        log::trace!("Dpb state before MMCO=1: {:#?}", self);
+        crate::log::debug!("MMCO op 1 for pic_num_x {}", pic_num_x);
+        crate::log::trace!("Dpb state before MMCO=1: {:#?}", self);
 
         let to_mark =
             self.find_short_term_with_pic_num(pic_num_x).ok_or(MmcoError::NoShortTermPic)?;
@@ -557,9 +557,9 @@ impl<T: Clone> Dpb<T> {
         pic: &PictureData,
         marking: &RefPicMarkingInner,
     ) -> Result<(), MmcoError> {
-        log::debug!("MMCO op 2 for long_term_pic_num {}", marking.long_term_pic_num);
+        crate::log::debug!("MMCO op 2 for long_term_pic_num {}", marking.long_term_pic_num);
 
-        log::trace!("Dpb state before MMCO=2: {:#?}", self);
+        crate::log::trace!("Dpb state before MMCO=2: {:#?}", self);
 
         let to_mark = self
             .find_long_term_with_long_term_pic_num(marking.long_term_pic_num)
@@ -577,8 +577,8 @@ impl<T: Clone> Dpb<T> {
     ) -> Result<(), MmcoError> {
         let pic_num_x = pic.pic_num - (marking.difference_of_pic_nums_minus1 as i32 + 1);
 
-        log::debug!("MMCO op 3 for pic_num_x {}", pic_num_x);
-        log::trace!("Dpb state before MMCO=3: {:#?}", self);
+        crate::log::debug!("MMCO op 3 for pic_num_x {}", pic_num_x);
+        crate::log::trace!("Dpb state before MMCO=3: {:#?}", self);
 
         let to_mark_as_long_pos =
             self.find_short_term_with_pic_num_pos(pic_num_x).ok_or(MmcoError::NoShortTermPic)?;
@@ -658,7 +658,7 @@ impl<T: Clone> Dpb<T> {
             if matches!(other_field.reference(), Reference::LongTerm) {
                 other_field.long_term_frame_idx = long_term_frame_idx;
 
-                log::debug!(
+                crate::log::debug!(
                     "Assigned long_term_frame_idx {} to other_field {:#?}",
                     long_term_frame_idx,
                     &other_field
@@ -671,9 +671,9 @@ impl<T: Clone> Dpb<T> {
 
     /// Returns the new `max_long_term_frame_idx`.
     pub fn mmco_op_4(&mut self, marking: &RefPicMarkingInner) -> MaxLongTermFrameIdx {
-        log::debug!("MMCO op 4, max_long_term_frame_idx: {:?}", marking.max_long_term_frame_idx);
+        crate::log::debug!("MMCO op 4, max_long_term_frame_idx: {:?}", marking.max_long_term_frame_idx);
 
-        log::trace!("Dpb state before MMCO=4: {:#?}", self);
+        crate::log::trace!("Dpb state before MMCO=4: {:#?}", self);
 
         for mut dpb_pic in self
             .pictures_mut()
@@ -688,8 +688,8 @@ impl<T: Clone> Dpb<T> {
 
     /// Returns the new `max_long_term_frame_idx`.
     pub fn mmco_op_5(&mut self, pic: &mut PictureData) -> MaxLongTermFrameIdx {
-        log::debug!("MMCO op 5, marking all pictures in the DPB as unused for reference");
-        log::trace!("Dpb state before MMCO=5: {:#?}", self);
+        crate::log::debug!("MMCO op 5, marking all pictures in the DPB as unused for reference");
+        crate::log::trace!("Dpb state before MMCO=5: {:#?}", self);
 
         self.mark_all_as_unused_for_ref();
 
@@ -733,8 +733,8 @@ impl<T: Clone> Dpb<T> {
     pub fn mmco_op_6(&mut self, pic: &mut PictureData, marking: &RefPicMarkingInner) {
         let long_term_frame_idx = marking.long_term_frame_idx;
 
-        log::debug!("MMCO op 6, long_term_frame_idx: {}", long_term_frame_idx);
-        log::trace!("Dpb state before MMCO=6: {:#?}", self);
+        crate::log::debug!("MMCO op 6, long_term_frame_idx: {}", long_term_frame_idx);
+        crate::log::trace!("Dpb state before MMCO=6: {:#?}", self);
 
         for mut dpb_pic in self.pictures_mut() {
             // When a variable LongTermFrameIdx equal to long_term_frame_idx is
@@ -782,10 +782,10 @@ impl<T: Clone> Dpb<T> {
     }
 
     #[cfg(debug_assertions)]
-    fn debug_ref_list_p(ref_pic_list: &[&DpbEntry<T>], field_pic: bool) {
+    fn debug_ref_list_p(_ref_pic_list: &[&DpbEntry<T>], _field_pic: bool) {
         debug!(
             "ref_list_p0: (ShortTerm|LongTerm, pic_num) {:?}",
-            ref_pic_list
+            _ref_pic_list
                 .iter()
                 .map(|h| {
                     let p = h.pic.borrow();
@@ -799,7 +799,7 @@ impl<T: Clone> Dpb<T> {
 
                     let field = format!("{}, {:?}", field, p.field);
 
-                    let inner = match (field_pic, p.reference()) {
+                    let inner = match (_field_pic, p.reference()) {
                         (false, _) => ("pic_num", p.pic_num, field),
                         (true, Reference::ShortTerm) => ("frame_num_wrap", p.frame_num_wrap, field),
                         (true, Reference::LongTerm) => {
@@ -815,11 +815,11 @@ impl<T: Clone> Dpb<T> {
     }
 
     #[cfg(debug_assertions)]
-    fn debug_ref_list_b(ref_pic_list: &[&DpbEntry<T>], ref_pic_list_name: &str) {
+    fn debug_ref_list_b(_ref_pic_list: &[&DpbEntry<T>], _ref_pic_list_name: &str) {
         debug!(
             "{:?}: (ShortTerm|LongTerm, (POC|LongTermPicNum)) {:?}",
-            ref_pic_list_name,
-            ref_pic_list
+            _ref_pic_list_name,
+            _ref_pic_list
                 .iter()
                 .map(|h| {
                     let p = h.pic.borrow();

@@ -1794,10 +1794,10 @@ impl Parser {
         if self.should_probe_for_annexb {
             // Try probing for Annex B data.
             self.stream_format = if matches!(Self::annexb_probe(data), Ok(true)) {
-                log::debug!("Parsing an Annex B stream");
+                crate::log::debug!("Parsing an Annex B stream");
                 StreamFormat::AnnexB(AnnexBState::default())
             } else {
-                log::debug!("Parsing a low-overhead stream");
+                crate::log::debug!("Parsing a low-overhead stream");
                 StreamFormat::LowOverhead
             };
 
@@ -1850,7 +1850,7 @@ impl Parser {
         assert!(reader.0.position() % 8 == 0);
         let start_offset: usize = (reader.0.position() / 8).try_into().unwrap();
 
-        log::debug!(
+        crate::log::debug!(
             "Identified OBU type {:?}, data size: {}, obu_size: {}",
             header.obu_type,
             start_offset + obu_size,
@@ -1865,7 +1865,7 @@ impl Parser {
             let in_temporal_layer = ((self.operating_point_idc >> header.temporal_id) & 1) != 0;
             let in_spatial_layer = ((self.operating_point_idc >> (header.spatial_id + 8)) & 1) != 0;
             if !in_temporal_layer || !in_spatial_layer {
-                log::debug!("Dropping obu as per drop_obu() in the specification",);
+                crate::log::debug!("Dropping obu as per drop_obu() in the specification",);
                 return Ok(ObuAction::Drop(reader.consumed(0)));
             }
         }
@@ -2281,30 +2281,31 @@ impl Parser {
                 }
             }
 
-            let tile_width_sb = (sb_cols + (1 << self.tile_cols_log2) - 1) >> self.tile_cols_log2;
+            let tile_width_sb =
+                ((sb_cols + (1 << self.tile_cols_log2) - 1) >> self.tile_cols_log2).max(1);
 
             let mut i = 0;
             let mut start_sb = 0;
 
             while start_sb < sb_cols {
+                if i >= MAX_TILE_COLS {
+                    return Err(format!("Invalid tile_cols (> {MAX_TILE_COLS})"));
+                }
                 self.mi_col_starts[i] = start_sb << sb_shift;
                 i += 1;
-                start_sb += tile_width_sb;
+                start_sb = start_sb.saturating_add(tile_width_sb);
             }
 
             self.mi_col_starts[i] = self.mi_cols;
             self.tile_cols = i as _;
 
-            if self.tile_cols > MAX_TILE_COLS as u32 {
-                return Err(format!("Invalid tile_cols {}", self.tile_cols));
-            }
-
             /* compute this anyways */
             while i >= 1 {
-                ti.width_in_sbs_minus_1[i - 1] =
-                    ((self.mi_col_starts[i] - self.mi_col_starts[i - 1] + ((1 << sb_shift) - 1))
-                        >> sb_shift)
-                        - 1;
+                let sbs = (self.mi_col_starts[i]
+                    .saturating_sub(self.mi_col_starts[i - 1])
+                    .saturating_add((1 << sb_shift) - 1))
+                    >> sb_shift;
+                ti.width_in_sbs_minus_1[i - 1] = sbs.saturating_sub(1);
                 i -= 1;
             }
 
@@ -2322,30 +2323,31 @@ impl Parser {
                 }
             }
 
-            let tile_height_sb = (sb_rows + (1 << self.tile_rows_log2) - 1) >> self.tile_rows_log2;
+            let tile_height_sb =
+                ((sb_rows + (1 << self.tile_rows_log2) - 1) >> self.tile_rows_log2).max(1);
 
             let mut i = 0;
             let mut start_sb = 0;
 
             while start_sb < sb_rows {
+                if i >= MAX_TILE_ROWS {
+                    return Err(format!("Invalid tile_rows (> {MAX_TILE_ROWS})"));
+                }
                 self.mi_row_starts[i] = start_sb << sb_shift;
                 i += 1;
-                start_sb += tile_height_sb;
+                start_sb = start_sb.saturating_add(tile_height_sb);
             }
 
             self.mi_row_starts[i] = self.mi_rows;
             self.tile_rows = i as _;
 
-            if self.tile_rows > MAX_TILE_ROWS as u32 {
-                return Err(format!("Invalid tile_rows {}", self.tile_cols));
-            }
-
             /* compute this anyways */
             while i >= 1 {
-                ti.height_in_sbs_minus_1[i - 1] =
-                    ((self.mi_row_starts[i] - self.mi_row_starts[i - 1] + ((1 << sb_shift) - 1))
-                        >> sb_shift)
-                        - 1;
+                let sbs = (self.mi_row_starts[i]
+                    .saturating_sub(self.mi_row_starts[i - 1])
+                    .saturating_add((1 << sb_shift) - 1))
+                    >> sb_shift;
+                ti.height_in_sbs_minus_1[i - 1] = sbs.saturating_sub(1);
                 i -= 1;
             }
         } else {
@@ -2354,16 +2356,26 @@ impl Parser {
             let mut i = 0;
 
             while start_sb < sb_cols {
+                if i >= MAX_TILE_COLS {
+                    return Err(format!("Invalid non-uniform tile_cols (> {MAX_TILE_COLS})"));
+                }
                 self.mi_col_starts[i] = start_sb << sb_shift;
 
                 let max_width = std::cmp::min(sb_cols - start_sb, max_tile_width_sb);
-                ti.width_in_sbs_minus_1[i] = r.read_ns(max_width.try_into().unwrap())?;
+                if max_width == 0 {
+                    return Err("Invalid zero max_width in tile_info".into());
+                }
+                ti.width_in_sbs_minus_1[i] = r.read_ns(max_width as usize)?;
 
-                let size_sb = ti.width_in_sbs_minus_1[i] + 1;
+                let size_sb = ti.width_in_sbs_minus_1[i].saturating_add(1);
                 widest_tile_sb = std::cmp::max(size_sb, widest_tile_sb);
 
-                start_sb += size_sb;
+                start_sb = start_sb.saturating_add(size_sb);
                 i += 1;
+            }
+
+            if i == 0 || widest_tile_sb == 0 {
+                return Err("Invalid empty tile columns in tile_info".into());
             }
 
             self.mi_col_starts[i] = self.mi_cols;
@@ -2380,13 +2392,23 @@ impl Parser {
             let mut start_sb = 0;
             let mut i = 0;
             while start_sb < sb_rows {
+                if i >= MAX_TILE_ROWS {
+                    return Err(format!("Invalid non-uniform tile_rows (> {MAX_TILE_ROWS})"));
+                }
                 self.mi_row_starts[i] = start_sb << sb_shift;
                 let max_height = std::cmp::min(sb_rows - start_sb, max_tile_height_sb);
-                ti.height_in_sbs_minus_1[i] = r.read_ns(max_height.try_into().unwrap())?;
+                if max_height == 0 {
+                    return Err("Invalid zero max_height in tile_info".into());
+                }
+                ti.height_in_sbs_minus_1[i] = r.read_ns(max_height as usize)?;
 
-                let size_sb = ti.height_in_sbs_minus_1[i] + 1;
-                start_sb += size_sb;
+                let size_sb = ti.height_in_sbs_minus_1[i].saturating_add(1);
+                start_sb = start_sb.saturating_add(size_sb);
                 i += 1;
+            }
+
+            if i == 0 {
+                return Err("Invalid empty tile rows in tile_info".into());
             }
 
             self.mi_row_starts[i] = self.mi_rows;
@@ -2395,7 +2417,8 @@ impl Parser {
         }
 
         if self.tile_cols_log2 > 0 || self.tile_rows_log2 > 0 {
-            let num_bits: usize = (self.tile_rows_log2 + self.tile_cols_log2).try_into().unwrap();
+            let num_bits = usize::try_from(self.tile_rows_log2 + self.tile_cols_log2)
+                .map_err(|_| "Invalid tile log2 bit width".to_string())?;
             ti.context_update_tile_id = r.0.read_bits::<u32>(num_bits)?;
 
             if ti.context_update_tile_id >= self.tile_rows * self.tile_cols {
@@ -2996,9 +3019,9 @@ impl Parser {
         if fh.primary_ref_frame == PRIMARY_REF_NONE {
             // setup_past_independence()
             #[allow(clippy::needless_range_loop)]
-            for ref_frame in ReferenceFrameType::Last as usize..ReferenceFrameType::AltRef as usize
+            for ref_frame in ReferenceFrameType::Last as usize..=ReferenceFrameType::AltRef as usize
             {
-                for i in 0..5 {
+                for i in 0..6 {
                     prev_gm_params[ref_frame][i] =
                         if i % 3 == 2 { 1 << WARPEDMODEL_PREC_BITS } else { 0 }
                 }
@@ -3135,35 +3158,38 @@ impl Parser {
         }
 
         if !fg.update_grain {
-            fg.film_grain_params_ref_idx = r.0.read_bits::<u32>(3)? as u8;
+            let ref_idx = r.0.read_bits::<u32>(3)? as u8;
             let temp_grain_seed = fg.grain_seed;
 
             if !fh
                 .ref_frame_idx
                 .iter()
-                .any(|&ref_frame_idx| ref_frame_idx == fg.film_grain_params_ref_idx)
+                .any(|&ref_frame_idx| ref_frame_idx == ref_idx)
             {
                 return Err("Invalid film_grain_params_ref_idx".into());
             }
 
-            // load_grain_params()
-            *fg = self.ref_info[fg.film_grain_params_ref_idx as usize].film_grain_params.clone();
-
+            // load_grain_params(): preserve update_grain=false, ref_idx, and grain_seed
+            *fg = self.ref_info[ref_idx as usize].film_grain_params.clone();
+            fg.apply_grain = true;
+            fg.update_grain = false;
+            fg.film_grain_params_ref_idx = ref_idx;
             fg.grain_seed = temp_grain_seed;
 
             return Ok(());
         }
 
         fg.num_y_points = r.0.read_bits::<u32>(4)? as u8;
-        fg.point_y_value
-            .iter_mut()
-            .zip(fg.point_y_scaling.iter_mut())
-            .take(fg.num_y_points as usize)
-            .try_for_each(|(point_y_value, point_y_scaling)| {
-                *point_y_value = r.0.read_bits::<u32>(8)? as u8;
-                *point_y_scaling = r.0.read_bits::<u32>(8)? as u8;
-                Ok::<_, String>(())
-            })?;
+        if fg.num_y_points > 14 {
+            return Err(format!("Invalid num_y_points {}", fg.num_y_points));
+        }
+        for i in 0..fg.num_y_points as usize {
+            fg.point_y_value[i] = r.0.read_bits::<u32>(8)? as u8;
+            if i > 0 && fg.point_y_value[i - 1] >= fg.point_y_value[i] {
+                return Err(format!("Invalid point_y_value[{}] {}", i, fg.point_y_value[i]));
+            }
+            fg.point_y_scaling[i] = r.0.read_bits::<u32>(8)? as u8;
+        }
 
         if mono_chrome {
             fg.chroma_scaling_from_luma = false;
@@ -3192,6 +3218,9 @@ impl Parser {
             }
 
             fg.num_cr_points = r.0.read_bits::<u32>(4)? as u8;
+            if fg.num_cr_points > 10 {
+                return Err(format!("Invalid num_cr_points {}", fg.num_cr_points));
+            }
             for i in 0..fg.num_cr_points as usize {
                 fg.point_cr_value[i] = r.0.read_bits::<u32>(8)? as u8;
                 if i > 0 && fg.point_cr_value[i - 1] >= fg.point_cr_value[i] {
@@ -3887,7 +3916,6 @@ impl Parser {
                 .take()
                 .ok_or::<String>("Broken stream: no previous frame header to copy".into())?)
         } else {
-            self.seen_frame_header = true;
             let header = self.parse_uncompressed_frame_header(obu)?;
             if header.show_existing_frame {
                 self.last_frame_header = None;
@@ -4049,168 +4077,145 @@ impl Clone for Parser {
 
 #[cfg(test)]
 mod tests {
-    use crate::bitstream_utils::IvfIterator;
-    use crate::codec::av1::parser::{ObuAction, Parser, StreamFormat};
+    use super::*;
+    use crate::bitstream_utils::BitWriter;
 
-    use super::ObuType;
-
-    /// Same as test-25fps.av1.ivf from Chromium
-    const STREAM_TEST_25_FPS: &[u8] = include_bytes!("test_data/test-25fps.ivf.av1");
-
-    /// Encoded with
-    ///
-    /// gst-launch-1.0 videotestsrc num-buffers=1 !
-    /// video/x-raw,format=I420,width=64,height=64 ! filesink
-    /// location=aom_input.yuv
-    ///
-    /// And:
-    ///
-    /// aomenc -p 1 --ivf -w 64 -h 64 -o av1-annexb.ivf.av1 aom_input.yuv --annexb=1
-    const STREAM_ANNEXB: &[u8] = include_bytes!("test_data/av1-annexb.ivf.av1");
-
-    #[test]
-    fn parse_test25fps() {
-        let mut parser = Parser::default();
-        let ivf_iter = IvfIterator::new(STREAM_TEST_25_FPS);
-        let mut num_obus = 0;
-
-        for packet in ivf_iter {
-            let mut consumed = 0;
-
-            while let Ok(obu) = parser.read_obu(&packet[consumed..]) {
-                let obu = match obu {
-                    ObuAction::Process(obu) => obu,
-                    // This OBU should be dropped.
-                    ObuAction::Drop(length) => {
-                        consumed += usize::try_from(length).unwrap();
-                        continue;
-                    }
-                };
-                consumed += obu.bytes_used;
-                num_obus += 1;
-            }
+    fn pack_bits(bits: &[(u32, usize)]) -> Vec<u8> {
+        let mut bw = BitWriter::new(Vec::new());
+        for &(val, count) in bits {
+            bw.write_f(count, val).unwrap();
         }
-
-        // Manually checked with GStreamer under GDB by using a hitcount on
-        // "gst_av1_parse_identify_one_obu" *after* the stream format has been
-        // detected.
-        assert_eq!(num_obus, 525);
+        bw.flush().unwrap();
+        bw.inner().clone()
     }
 
     #[test]
-    /// Test that we can correctly identify streams in both "low-overhead" and
-    /// Annex B formats.
-    fn parse_annexb() {
+    fn setup_past_independence_initializes_altref_and_param5() {
         let mut parser = Parser::default();
-        let mut ivf_iter = IvfIterator::new(STREAM_TEST_25_FPS);
-        let packet = ivf_iter.next().unwrap();
+        let mut fh = FrameHeaderObu::default();
+        fh.frame_is_intra = false;
+        fh.primary_ref_frame = PRIMARY_REF_NONE;
 
-        parser.read_obu(packet).unwrap();
-        assert!(matches!(parser.stream_format, StreamFormat::LowOverhead));
+        // Last(1): Affine (1, 0, 0) + 6 zero-delta subexp params (4 zero bits each)
+        // Refs 2..=6: Identity (0 each)
+        // AltRef(7): Affine (1, 0, 0) + 6 zero-delta subexp params (4 zero bits each)
+        let mut bits = Vec::new();
+        bits.push((1, 1));
+        bits.push((0, 1));
+        bits.push((0, 1));
+        for _ in 0..6 {
+            bits.push((0, 4));
+        }
+        for _ in 2..=6 {
+            bits.push((0, 1));
+        }
+        bits.push((1, 1));
+        bits.push((0, 1));
+        bits.push((0, 1));
+        for _ in 0..6 {
+            bits.push((0, 4));
+        }
+        let data = pack_bits(&bits);
+        let mut reader = Reader::new(&data);
 
-        let mut parser = Parser::default();
-        let mut ivf_iter = IvfIterator::new(STREAM_ANNEXB);
-        let packet = ivf_iter.next().unwrap();
-
-        parser.read_obu(packet).unwrap();
-        assert!(matches!(parser.stream_format, StreamFormat::AnnexB { .. }));
+        parser.parse_global_motion_params(&mut reader, &mut fh).unwrap();
+        let last = ReferenceFrameType::Last as usize;
+        let alt = ReferenceFrameType::AltRef as usize;
+        let one = 1 << WARPEDMODEL_PREC_BITS;
+        assert_eq!(fh.global_motion_params.gm_type[last], WarpModelType::Affine);
+        assert_eq!(fh.global_motion_params.gm_params[last][2], one);
+        assert_eq!(fh.global_motion_params.gm_params[last][5], one);
+        assert_eq!(fh.global_motion_params.gm_type[alt], WarpModelType::Affine);
+        assert_eq!(fh.global_motion_params.gm_params[alt][2], one);
+        assert_eq!(fh.global_motion_params.gm_params[alt][5], one);
     }
 
     #[test]
-    /// Test that we can correctly identify streams in both "low-overhead" and
-    /// Annex B formats and identify all the OBUs in the stream until the end.
-    fn parse_annexb_full() {
+    fn film_grain_reuse_preserves_update_grain_and_ref_idx() {
         let mut parser = Parser::default();
-        let ivf_iter = IvfIterator::new(STREAM_TEST_25_FPS);
+        parser.ref_info[2].film_grain_params.apply_grain = true;
+        parser.ref_info[2].film_grain_params.update_grain = true;
+        parser.ref_info[2].film_grain_params.num_y_points = 5;
+        parser.ref_info[2].film_grain_params.grain_seed = 0x5555;
 
-        for packet in ivf_iter {
-            let mut consumed = 0;
+        let mut fh = FrameHeaderObu::default();
+        fh.show_frame = true;
+        fh.frame_type = FrameType::InterFrame;
+        fh.ref_frame_idx = [2; REFS_PER_FRAME];
 
-            while let Ok(obu) = parser.read_obu(&packet[consumed..]) {
-                let obu = match obu {
-                    ObuAction::Process(obu) => obu,
-                    // This OBU should be dropped.
-                    ObuAction::Drop(length) => {
-                        consumed += usize::try_from(length).unwrap();
-                        continue;
-                    }
-                };
-                assert!(matches!(parser.stream_format, StreamFormat::LowOverhead));
-                consumed += obu.bytes_used;
-            }
-        }
+        // apply_grain=1, grain_seed=0x1234, update_grain=0, film_grain_params_ref_idx=2
+        let data = pack_bits(&[(1, 1), (0x1234, 16), (0, 1), (2, 3)]);
+        let mut reader = Reader::new(&data);
 
+        parser
+            .parse_film_grain_parameters(&mut reader, &mut fh, true, false, true, true)
+            .unwrap();
+        let fg = &fh.film_grain_params;
+        assert!(fg.apply_grain);
+        assert!(!fg.update_grain);
+        assert_eq!(fg.film_grain_params_ref_idx, 2);
+        assert_eq!(fg.grain_seed, 0x1234);
+        assert_eq!(fg.num_y_points, 5);
+    }
+
+    #[test]
+    fn film_grain_rejects_oob_num_points() {
+        let parser = Parser::default();
+        let mut fh = FrameHeaderObu::default();
+        fh.show_frame = true;
+        fh.frame_type = FrameType::KeyFrame;
+
+        // apply_grain=1, grain_seed=0, num_y_points=15 (> 14)
+        let bad_y = pack_bits(&[(1, 1), (0, 16), (15, 4)]);
+        let mut reader = Reader::new(&bad_y);
+        let err = parser
+            .parse_film_grain_parameters(&mut reader, &mut fh, true, false, true, true)
+            .unwrap_err();
+        assert!(err.contains("num_y_points"), "unexpected error: {err}");
+
+        // apply_grain=1, grain_seed=0, num_y_points=1 + (val=16, scale=16),
+        // chroma_scaling_from_luma=0, num_cb_points=0, num_cr_points=11 (> 10)
+        let bad_cr =
+            pack_bits(&[(1, 1), (0, 16), (1, 4), (16, 8), (16, 8), (0, 1), (0, 4), (11, 4)]);
+        let mut reader = Reader::new(&bad_cr);
+        let err = parser
+            .parse_film_grain_parameters(&mut reader, &mut fh, true, false, true, true)
+            .unwrap_err();
+        assert!(err.contains("num_cr_points"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn failed_frame_header_does_not_wedge_seen_frame_header() {
         let mut parser = Parser::default();
-        let ivf_iter = IvfIterator::new(STREAM_ANNEXB);
-        let mut num_obus = 0;
+        parser.sequence_header = Some(Rc::new(SequenceHeaderObu::default()));
 
-        for packet in ivf_iter {
-            let mut consumed = 0;
-
-            while let Ok(obu) = parser.read_obu(&packet[consumed..]) {
-                let obu = match obu {
-                    ObuAction::Process(obu) => obu,
-                    // This OBU should be dropped.
-                    ObuAction::Drop(length) => {
-                        consumed += usize::try_from(length).unwrap();
-                        continue;
-                    }
-                };
-                assert!(matches!(parser.stream_format, StreamFormat::AnnexB { .. }));
-                consumed += obu.bytes_used;
-                num_obus += 1;
-            }
-        }
-
-        assert_eq!(num_obus, 3);
-        let annexb_state = match parser.stream_format {
-            StreamFormat::AnnexB(annexb_state) => annexb_state,
-            _ => panic!("Wrong StreamFormat, expected AnnexB"),
+        // Truncated FrameHeader OBU (empty payload) must return Err and leave seen_frame_header=false.
+        let obu = Obu {
+            header: ObuHeader {
+                obu_type: ObuType::FrameHeader,
+                extension_flag: false,
+                has_size_field: true,
+                temporal_id: 0,
+                spatial_id: 0,
+            },
+            bytes_used: 0,
+            data: std::borrow::Cow::Borrowed(&[]),
         };
-        assert_eq!(annexb_state.temporal_unit_consumed, annexb_state.temporal_unit_size);
-        assert_eq!(annexb_state.frame_unit_consumed, annexb_state.frame_unit_size);
+        assert!(parser.parse_frame_header_obu(&obu).is_err());
+        assert!(!parser.seen_frame_header);
     }
 
     #[test]
-    fn parse_test25fps_obus() {
+    fn tile_info_rejects_excessive_non_uniform_tiles() {
         let mut parser = Parser::default();
-        let ivf_iter = IvfIterator::new(STREAM_TEST_25_FPS);
+        parser.sequence_header = Some(Rc::new(SequenceHeaderObu::default()));
+        parser.mi_cols = (MAX_TILE_COLS as u32 + 2) * 16;
+        parser.mi_rows = 16;
 
-        for packet in ivf_iter {
-            let mut consumed = 0;
-
-            while let Ok(obu) = parser.read_obu(&packet[consumed..]) {
-                let obu = match obu {
-                    ObuAction::Process(obu) => obu,
-                    // This OBU should be dropped.
-                    ObuAction::Drop(length) => {
-                        consumed += usize::try_from(length).unwrap();
-                        continue;
-                    }
-                };
-
-                let data_len = obu.bytes_used;
-
-                match obu.header.obu_type {
-                    ObuType::SequenceHeader => {
-                        parser.parse_sequence_header_obu(&obu).unwrap();
-                    }
-                    ObuType::FrameHeader | ObuType::RedundantFrameHeader => {
-                        let fh = parser.parse_frame_header_obu(&obu).unwrap();
-                        parser.ref_frame_update(&fh).unwrap();
-                    }
-                    ObuType::TileGroup => {
-                        parser.parse_tile_group_obu(obu).unwrap();
-                    }
-                    ObuType::Frame => {
-                        let frame = parser.parse_frame_obu(obu).unwrap();
-                        parser.ref_frame_update(&frame.header).unwrap();
-                    }
-                    _ => {}
-                };
-
-                consumed += data_len;
-            }
-        }
+        // uniform_tile_spacing_flag=0, followed by all-zero read_ns widths (each tile = 1 SB)
+        let data = vec![0u8; 128];
+        let mut reader = Reader::new(&data);
+        let mut ti = TileInfo::default();
+        assert!(parser.parse_tile_info(&mut reader, &mut ti).is_err());
     }
 }

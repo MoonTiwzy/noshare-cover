@@ -27,12 +27,13 @@ it was. With this plugin they see what you chose instead. On your own screen not
   speed you set, one for everything or one per window.
 - **Or no file at all.** `"blur"` and `"pixelate"` show the window's own picture made
   unreadable; `"transparent"` leaves the window out of the capture as if it were not there.
-- **Cheap videos.** Decoded on the GPU (NVDEC, VA-API) with a CPU fallback; a VA-API frame
-  stays in video memory (unless its stream names the BT.2020 matrix), and the screen repaints
-  only when the cover has a new frame.
+- **Cheap videos.** Decoded on the GPU via Vulkan Video (NVIDIA, AMD, Intel; no CUDA) or VA-API
+  (Intel, AMD) with CPU fallback. Frames on the compositor's GPU stay in video memory, CPU
+  frames upload directly as NV12 via a native GLES 3.00 shader, and the screen repaints only
+  when the cover has a new frame.
 - **Small and self-contained.** The core is Rust (media, decoding, playback clock, lifecycle,
-  public API), with a thin C++ layer for Hyprland's plugin API. No FFmpeg, no cairo, no
-  external processes.
+  public API), with a thin C++ layer for Hyprland's plugin API. Zero link-time FFmpeg, cairo,
+  or external processes: system decoder libraries are loaded on demand via `dlopen`.
 - **Safe to reload.** Repeated `hyprctl plugin unload/load` leaves no threads or memory behind.
 - **An API for other plugins**, so an overview or a switcher can show the covers too.
 
@@ -54,40 +55,51 @@ Everything else (per-window covers, effects, decoder choice) is in [Config](#con
 ## Status
 
 > **Status.** Works end to end on a live Hyprland 0.57 (Arch): a window with
-> `no_screen_share` shows the cover in a `grim` capture - still image, GIF, H.264, AV1, VP9 -
-> and survives repeated `hyprctl plugin unload/load` without thread or memory growth
+> `no_screen_share` shows the cover in a `grim` capture - still image, GIF, H.264, HEVC, AV1,
+> VP9 - and survives repeated `hyprctl plugin unload/load` without thread or memory growth
 > (`tests/e2e/run.sh`). Builds with Nix against Hyprland 0.57.0 (the hyprwm flake and nixpkgs)
 > and with makepkg on Arch. Hyprland 0.56 is no longer supported; on it hyprpm builds the last
-> version that is (pinned in `hyprpm.toml`). VA-API decoding was run on an AMD iGPU (radeonsi: H.264, VP9, AV1),
-> also with the frames staying in video memory (`tests/e2e/video-memory.sh`);
-> for NVDEC see [Checking the GPU path](#checking-the-gpu-path).
+> version that is (pinned in `hyprpm.toml`). Hardware decoding covers Vulkan Video (NVIDIA,
+> AMD, Intel; zero CUDA) and VA-API (AMD/Intel) with video-memory DMA-BUF frames;
+> see [Checking the GPU path](#checking-the-gpu-path).
 
 ## Video decoding
 
 | | Codecs | Where it comes from |
 |---|---|---|
-| NVDEC (NVIDIA) | H.264, HEVC, VP8, VP9, AV1 | `libcuda`/`libnvcuvid` from the driver, dlopen |
-| VA-API (Intel, AMD) | H.264, HEVC, VP8, VP9, AV1 (8-bit) | embedded helper over cros-codecs, needs `libva` |
-| CPU | AV1 | rav1d, built in |
-| CPU | H.264 | system `openh264`, dlopen |
+| Vulkan Video (NVIDIA, AMD, Intel) | H.264, HEVC, VP9, AV1 (8/10-bit) | embedded `gpu-helper`, `libvulkan` via dlopen (no CUDA) |
+| VA-API (Intel, AMD) | H.264, HEVC, VP8, VP9, AV1 (8-bit) | embedded `gpu-helper`, `libva` + `libgbm` via dlopen |
+| NVDEC (NVIDIA, opt-in `make NSC_NVDEC=1`) | H.264, HEVC, VP8, VP9, AV1 | `libcuda`/`libnvcuvid` from the driver, dlopen |
+| CPU | H.264 (incl. High 10, 4:2:2, 4:4:4), HEVC, VP8, VP9, AV1 | system `libavcodec` (FFmpeg), dlopen |
+| CPU | AV1 | system `libdav1d`, dlopen |
 | CPU | VP8, VP9 | system `libvpx`, dlopen |
+| CPU | H.264 (8-bit fallback) | system `openh264`, dlopen |
 
-`backend = "auto"` tries VA-API on non-NVIDIA GPUs first (zero-copy when it is the GPU the
-compositor draws with), then the CPU decoders, and only falls back to NVDEC for codecs
-without a CPU decoder (HEVC) unless `gpu_device` pins a node explicitly - loading CUDA into
-the compositor keeps a persistent CUDA context in VRAM while still copying frames back to
-CPU. `"gpu"` tries the GPU of `gpu_device` (or the compositor's GPU first, including NVDEC)
-and never falls back; `"cpu"` never touches the GPU. A missing library is not an error for
-the plugin: it tells you once which package to install and uses what is there.
+`backend = "auto"` picks the lightest zero-CUDA path for the cover: on AMD/Intel it tries
+Vulkan Video then VA-API on the compositor's GPU, then awake secondary GPUs, then CPU
+(`libavcodec`, `libdav1d`, `libvpx`, `openh264`); on NVIDIA it keeps small covers on direct
+CPU NV12 so tiny loops don't spin up GPU decode clocks and uses Vulkan Video for larger videos.
+It never loads CUDA/NVDEC or `nvidia-vaapi-driver` automatically: loading CUDA into the
+compositor keeps a persistent context in VRAM, whereas Vulkan Video tears down cleanly when
+idle. `"gpu"` tries Vulkan Video and non-NVIDIA VA-API and never falls back to CPU (still no
+CUDA); `"cpu"` never touches the GPU. Explicit `"vulkan"` (or `"vk"`), `"vaapi"` (or `"va"`),
+and `"nvdec"` (or `"cuda"`, requires building with `make NSC_NVDEC=1`) pin that specific
+backend. A missing library is not an error for the plugin: it tells you once which package to
+install and uses what is there.
 
-A video decoded with VA-API on the GPU the compositor draws with stays in video memory:
-the GPU's video processor turns each frame into an RGB picture of the size it is shown at, and
-Hyprland imports that as a texture. Everywhere else (NVDEC, the CPU decoders, a decoder on
-another GPU, a video whose stream names the BT.2020 matrix, which most video processors would
-convert with BT.709) a frame is converted to BGRA on the CPU (with AVX2 where the CPU has it) and
-uploaded; a video shown smaller than it is gets halved first, so a 4K clip in a small window
-costs about what a small clip does. If Hyprland's driver doesn't take a frame from video
-memory, the cover switches to the second way by itself.
+On the compositor's own GPU, Vulkan Video and VA-API keep frames in video memory without CPU
+readback: 2-plane NV12 (via `OPAQUE_FD` / `GL_EXT_memory_object_fd` optimal tiling or DMA-BUF)
+or RGB DMA-BUF. Vulkan Video handles 8-bit and 10-bit streams across BT.601, BT.709, and
+BT.2020 on the GPU, copies 8-bit 4:2:0 NV12 directly on the decode queue (`QF 3`) without
+running compute shaders (letting the GLES 3.00 shader handle mild downscales cleanly), uses
+compute downscaling only for steeper shrinks and 10-bit streams, and paces frames before
+converting them. Under an `fps` cap, skipped frames are dropped before copy, conversion, or
+upload. CPU video covers (and cross-GPU or fallback paths) pack frames directly into NV12 with
+fast AVX2 downscaling to the drawn size, skip identical consecutive frames, and convert YUV to
+RGB on the GPU via a GLES 3.00 shader. On HDR/wide-gamut targets, RGB streams, or drivers
+without GLES 3.00, the plugin falls back automatically to CPU BGRA (AVX2 where available). If
+Hyprland's driver refuses a video-memory or NV12 frame, the cover switches to the fallback path
+by itself.
 
 While a monitor with a video or GIF cover is being shared, the plugin damages the cover area
 whenever the cover has a new frame: a 24 fps video has the monitor repaint 24 times a second,
@@ -105,7 +117,9 @@ hl.config({
             path_cover = "~/.config/hypr/noshare-cover.gif",
             loop = true,
             speed = 1.0,
-            -- video decode: "auto" (GPU if possible, else CPU), "gpu" (only GPU), "cpu"
+            -- max cover frame rate (0 = native, 1..240)
+            fps = 0,
+            -- video decode: "auto", "gpu", "cpu", or explicit "vulkan", "vaapi", "nvdec"
             backend = "auto",
             -- render node for GPU decode; empty = the compositor's GPU, else the first /dev/dri/renderD*
             gpu_device = "",
@@ -126,8 +140,8 @@ hl.config({
 `~/.config/hypr/noshare-cover.{gif,jpg,jpeg,png,mp4}`; if there is none, windows without a
 cover of their own just get the black box, no error. `~` is expanded.
 
-A window can override the media, speed and loop with a rule. Plugin rule fields are flat,
-plain Lua names, so `hl.window_rule` takes them directly, no wrappers:
+A window can override the media, speed, loop, fps and hold with a rule. Plugin rule fields are
+flat, plain Lua names, so `hl.window_rule` takes them directly, no wrappers:
 
 ```lua
 hl.window_rule({
@@ -136,6 +150,7 @@ hl.window_rule({
     no_screen_share_cover = "~/.config/hypr/NoCover/67.mp4", -- media for this window
     no_screen_share_cover_speed = 1.5,                        -- optional
     no_screen_share_cover_loop = false,                       -- optional
+    no_screen_share_cover_fps = 30,                           -- optional, overrides fps (0 = native)
     no_screen_share_cover_hold = 300,                         -- optional, overrides close_hold
 })
 ```
@@ -186,13 +201,11 @@ too: otherwise the cursor would be everywhere but over them. The transparent sce
 drawn for the capture alone, has it as well, so a stream does not lose its cursor while a
 transparent surface is shown. Only for a client that sees hidden surfaces as they are (`show_to`:
 a screenshot tool, a shell's own captures) the scene leaves the cursor out unless that client
-asked for it (`grim -c`). The scene buffers
-(about 30 MB for a 2560x1440 monitor: the picture and its stencil, which blur under a layer
-with `ignore_alpha` needs; 15 MB more under cursor zoom) are freed 10 s after the
-last capture that needed them.
+asked for it (`grim -c`). The scene uses Hyprland's borrowed work buffers, which Hyprland
+reclaims automatically after ~5 s of idle.
 
 The field names of the original plugin (`["no_screen_share_cover:path_cover"]`,
-`[":speed"]`, `[":loop"]`) still work.
+`[":speed"]`, `[":loop"]`, `[":fps"]`) still work.
 
 Without `no_screen_share` the window is not covered. If several rules match, the last value wins.
 
@@ -331,32 +344,38 @@ gloview releases it as soon as it sees noshare-cover, so load order doesn't matt
 | `cargo` / `rustc` (1.89+) | the Rust core | `rust` | in the flake |
 | C++ compiler (C++26), `make`, `pkg-config` | the Hyprland shim | `base-devel`, `pkgconf` | in the flake |
 | Hyprland headers | the plugin API | `hyprland` (hyprpm installs its own) | from the Hyprland package |
-| `nasm` (x86 only) | AV1 decoder assembly (rav1d); on ARM the C compiler builds it | `nasm` | in the flake |
-| `libva`, `gbm` | the VA-API helper links against them | `libva`, `mesa` | in the flake |
 
-`make NSC_VAAPI=0` builds without VA-API; then libva and gbm are not needed. `make`
-checks everything first and lists what is missing.
+No `nasm`, `libva`, `gbm`, or FFmpeg headers are needed to build: every decoder and GPU loader
+is resolved via `dlopen` at runtime, keeping the build small and fast (`Makefile` automatically
+uses `lld` when installed). `make NSC_VAAPI=0` or `make NSC_VULKAN=0` omits that GPU backend
+from the embedded helper (setting both to `0` skips `gpu-helper` entirely); `make NSC_NVDEC=1`
+opts into the legacy CUDA/NVDEC backend (off by default since Vulkan Video covers NVIDIA
+without CUDA). `make` checks build tools first and lists anything missing.
 
 **At runtime** (all optional, the plugin loads without any of them)
 
 | What | For | Arch |
 |---|---|---|
-| NVIDIA driver (`libcuda`, `libnvcuvid`) | GPU decoding on NVIDIA (NVDEC) | `nvidia-utils` |
-| `libva` + a VA-API driver | GPU decoding on Intel/AMD | `libva` + `mesa` / `intel-media-driver` |
-| `openh264` | H.264 on the CPU | `openh264` |
+| `vulkan-icd-loader` + Vulkan driver | GPU decoding via Vulkan Video (NVIDIA, AMD, Intel) | `vulkan-icd-loader` + driver |
+| `libva` + `libgbm` + a VA-API driver | GPU decoding via VA-API (Intel, AMD) | `libva`, `mesa` / `intel-media-driver` |
+| `libavcodec` (FFmpeg) | H.264 (incl. High 10, 4:2:2, 4:4:4), HEVC, and CPU fallback | `ffmpeg` |
+| `libdav1d` | AV1 on the CPU | `dav1d` |
 | `libvpx` | VP8/VP9 on the CPU | `libvpx` |
+| `openh264` | H.264 (8-bit) fallback on the CPU | `openh264` |
+| NVIDIA driver (`libcuda`, `libnvcuvid`) | legacy `backend = "nvdec"` when built with `NSC_NVDEC=1` | `nvidia-utils` |
 
-AV1 on the CPU, images and GIFs need nothing extra. With Nix, `openh264` and `libvpx` are
-referenced from the store; the NVIDIA and VA-API drivers come from the system
+Images and GIFs need nothing extra. With Nix, `vulkan-loader`, `libva`, `libgbm`,
+`ffmpeg-headless`, `dav1d`, `libvpx`, and `openh264` are referenced directly from the store;
+GPU drivers (Vulkan ICDs, VA-API drivers, NVIDIA driver) come from the system
 (`/run/opengl-driver`).
 
 ## Install
 
 ### hyprpm (Arch and others)
 
-Needs `cargo`, `nasm` (on x86) and `libva` to build (Arch:
-`pacman -S rust pkgconf nasm libva`). If something is missing, `make` says what and
-which package to install. Without VA-API: `make NSC_VAAPI=0`.
+Needs only `cargo`, `pkg-config`, and a C++26 compiler to build (Arch:
+`pacman -S rust pkgconf`). If something is missing, `make` says what and which package to
+install.
 
 ```sh
 hyprpm add https://github.com/MoonTiwzy/noshare-cover
@@ -368,10 +387,9 @@ No trailing `/` in the URL: with it hyprpm can't derive the repository name and 
 plugin outside its own directory. hyprpm builds against the running Hyprland and loads the
 plugin itself. Do not also call `hl.plugin.load`.
 
-The first build compiles everything (most of it is the AV1 decoder's assembly). hyprpm keeps
-cargo's build directory in `~/.cache/noshare-cover/target` (~500 MB), so the rebuild after a
-Hyprland update compiles only this repository's crates and the C++ part, about a fifth of the
-first build. Delete the directory to free the space; the next build starts from scratch.
+hyprpm keeps cargo's build directory in `~/.cache/noshare-cover/target`, so a rebuild after a
+Hyprland update compiles only changed crates and the C++ shim. Delete the directory at any time
+to free space; the next build starts fresh.
 
 ### Arch
 
@@ -421,12 +439,12 @@ To see which Hyprland is running: `hyprctl version`.
 NOSHARE_COVER_DEBUG=/tmp/nsc.log Hyprland   # or export it in the session
 ```
 
-Set `backend = "gpu"` and a video `path_cover`, start any screen capture, then read
-`/tmp/nsc.log` and the Hyprland notification: with `gpu` the plugin never falls back, so a GPU
-problem is reported instead of hidden. Useful: `vainfo` (VA-API driver present), `nvidia-smi`.
-A line `from video memory, buffer N imported: ok` in the log means the frames are shown without
-being copied to system memory. A video whose stream names the BT.2020 matrix never logs it: its
-frames are converted on the CPU, so they keep their colours.
+Set `backend = "gpu"` (or explicit `"vulkan"`, `"vaapi"`, `"nvdec"`) and a video `path_cover`,
+start any screen capture, then read `/tmp/nsc.log` and the Hyprland notification: with GPU-only
+modes the plugin never falls back to CPU, so a GPU problem is reported instead of hidden.
+Useful: `vulkaninfo --summary` (Vulkan Video extensions), `vainfo` (VA-API driver), `nvidia-smi`.
+A line `from video memory, buffer N imported: ok` in the log means frames are shown without
+being copied to system memory.
 
 `gpu_device` can point at another GPU than the one that runs the session, e.g. decode the
 covers on an AMD or Intel iGPU and keep the NVIDIA card free (the frames then go through
@@ -437,17 +455,17 @@ driver, the plugin loads the render node's own one (radeonsi for AMD, iHD/i965 f
 ## Development
 
 ```sh
-cargo test                 # core: config, clock, media, demux, decoders, registry, API, ABI layout
+cargo test --workspace          # core + gpu-helper + CPU codec/FFI suite (no GPU touched)
 NSC_TEST_MEDIA=dir cargo test   # + real files: h264.mp4, av1.mp4, vp9.webm (decoded and checked)
-NSC_TEST_MEDIA=dir NSC_TEST_GPU=/dev/dri/renderD129 NSC_VAAPI_HELPER=target/release/libnoshare_cover_vaapi.so \
-    cargo test --release        # + the same files on that GPU through VA-API (cargo build -p noshare-cover-vaapi first)
+NSC_TEST_MEDIA=dir NSC_TEST_GPU=/dev/dri/renderD129 NSC_GPU_HELPER=target/release/libnoshare_cover_gpu.so \
+    cargo test --release        # + the same files on that GPU (cargo build --release -p noshare-cover-gpu first)
 tests/e2e/run.sh ./libnoshare-cover.so <media dir>   # live Hyprland + grim, unload/load cycles
 tests/e2e/with-gloview.sh ./libnoshare-cover.so ./gloview.so   # together with gloview
 tests/e2e/hyprctl.sh ./libnoshare-cover.so       # the plugin's fields in hyprctl clients / activewindow
 tests/e2e/wobble.sh ./libnoshare-cover.so        # covers bend with decoration:wobble, nothing shows from behind
 tests/e2e/pump.sh ./libnoshare-cover.so          # a stream gets frames at the cover's own frame rate
-tests/e2e/video-memory.sh ./libnoshare-cover.so  # VA-API frames shown from video memory look like the CPU's
-cargo clippy --all-targets -- -D warnings
-make                       # libnoshare-cover.so (Hyprland headers via pkg-config; NSC_VAAPI=0 skips VA-API)
+tests/e2e/video-memory.sh ./libnoshare-cover.so  # GPU frames shown from video memory look like the CPU's
+cargo clippy -p noshare-cover -p noshare-cover-gpu -p vk-core -p vk-sys --all-features --all-targets --no-deps -- -D warnings
+make                       # libnoshare-cover.so (Hyprland headers via pkg-config; NSC_VAAPI=0 / NSC_VULKAN=0 / NSC_NVDEC=1)
 nix build                  # hermetic build + tests
 ```

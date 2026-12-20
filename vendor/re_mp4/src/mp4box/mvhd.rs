@@ -1,17 +1,11 @@
-use byteorder::{BigEndian, ReadBytesExt};
-#[cfg(feature = "json")]
-use serde::Serialize;
+use crate::byteorder::{BigEndian, ReadBytesExt};
 use std::io::{Read, Seek};
 
 use crate::mp4box::{
-    box_start, read_box_header_ext, skip_bytes, skip_bytes_to, tkhd, BoxType, Error, FixedPointU16,
-    FixedPointU8, Mp4Box, ReadBox, Result, HEADER_EXT_SIZE, HEADER_SIZE,
-};
-#[cfg(feature = "json")]
-use crate::mp4box::{value_u32, value_u8};
+    box_start, read_box_header_ext, skip_bytes, skip_bytes_to, tkhd, Error, FixedPointU16,
+    FixedPointU8, ReadBox, Result,};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(feature = "json", derive(Serialize))]
 pub struct MvhdBox {
     pub version: u8,
     pub flags: u32,
@@ -20,9 +14,7 @@ pub struct MvhdBox {
     pub timescale: u32,
     pub duration: u64,
 
-    #[cfg_attr(feature = "json", serde(with = "value_u32"))]
     pub rate: FixedPointU16,
-    #[cfg_attr(feature = "json", serde(with = "value_u8"))]
     pub volume: FixedPointU8,
 
     pub matrix: tkhd::Matrix,
@@ -30,22 +22,6 @@ pub struct MvhdBox {
     pub next_track_id: u32,
 }
 
-impl MvhdBox {
-    pub fn get_type(&self) -> BoxType {
-        BoxType::MvhdBox
-    }
-
-    pub fn get_size(&self) -> u64 {
-        let mut size = HEADER_SIZE + HEADER_EXT_SIZE;
-        if self.version == 1 {
-            size += 28;
-        } else if self.version == 0 {
-            size += 16;
-        }
-        size += 80;
-        size
-    }
-}
 
 impl Default for MvhdBox {
     fn default() -> Self {
@@ -61,35 +37,6 @@ impl Default for MvhdBox {
             volume: FixedPointU8::new(1),
             next_track_id: 1,
         }
-    }
-}
-
-impl Mp4Box for MvhdBox {
-    fn box_type(&self) -> BoxType {
-        self.get_type()
-    }
-
-    fn box_size(&self) -> u64 {
-        self.get_size()
-    }
-
-    #[cfg(feature = "json")]
-    fn to_json(&self) -> Result<String> {
-        Ok(serde_json::to_string(&self).expect("Failed to convert to JSON"))
-    }
-
-    fn summary(&self) -> Result<String> {
-        let s = format!(
-            "creation_time={} timescale={} duration={} rate={} volume={}, matrix={}, next_track_id={}",
-            self.creation_time,
-            self.timescale,
-            self.duration,
-            self.rate.value(),
-            self.volume.value(),
-            self.matrix,
-            self.next_track_id
-        );
-        Ok(s)
     }
 }
 

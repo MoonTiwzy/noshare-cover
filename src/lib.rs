@@ -10,6 +10,7 @@
 
 pub mod clock;
 pub mod config;
+pub(crate) mod dl;
 pub mod extra;
 pub mod ffi;
 pub mod frame;

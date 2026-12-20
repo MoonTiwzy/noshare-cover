@@ -79,7 +79,7 @@ impl<T: Clone> Dpb<T> {
     pub fn find_ref_by_poc(&self, poc: i32) -> Option<DpbEntry<T>> {
         let position = self.pictures().position(|p| p.is_ref() && p.pic_order_cnt_val == poc);
 
-        log::debug!("find_ref_by_poc: {}, found position {:?}", poc, position);
+        crate::log::debug!("find_ref_by_poc: {}, found position {:?}", poc, position);
         Some(self.entries[position?].clone())
     }
 
@@ -88,7 +88,7 @@ impl<T: Clone> Dpb<T> {
         let position =
             self.pictures().position(|p| p.is_ref() && p.pic_order_cnt_val & mask == poc);
 
-        log::debug!("find_ref_by_poc: {}, found position {:?}", poc, position);
+        crate::log::debug!("find_ref_by_poc: {}, found position {:?}", poc, position);
         Some(self.entries[position?].clone())
     }
 
@@ -98,13 +98,13 @@ impl<T: Clone> Dpb<T> {
             matches!(p.reference(), Reference::ShortTerm) && p.pic_order_cnt_val == poc
         });
 
-        log::debug!("find_short_term_ref_by_poc: {}, found position {:?}", poc, position);
+        crate::log::debug!("find_short_term_ref_by_poc: {}, found position {:?}", poc, position);
         Some(self.entries[position?].clone())
     }
 
     /// Drains the DPB by continuously invoking the bumping process.
     pub fn drain(&mut self) -> Vec<DpbEntry<T>> {
-        log::debug!("Draining the DPB.");
+        crate::log::debug!("Draining the DPB.");
 
         let mut pics = vec![];
         while let Some(pic) = self.bump(true) {
@@ -154,19 +154,19 @@ impl<T: Clone> Dpb<T> {
         let mut pic = handle.0.borrow_mut();
 
         pic.needed_for_output = false;
-        log::debug!("Bumping POC {} from the dpb", pic.pic_order_cnt_val);
-        log::trace!("{:#?}", pic);
+        crate::log::debug!("Bumping POC {} from the dpb", pic.pic_order_cnt_val);
+        crate::log::trace!("{:#?}", pic);
 
         if !pic.is_ref() || flush {
             let index = self.get_position(&handle.0).unwrap();
 
-            log::debug!(
+            crate::log::debug!(
                 "Removed POC {} from the dpb: reference: {}, flush: {}",
                 pic.pic_order_cnt_val,
                 pic.is_ref(),
                 flush
             );
-            log::trace!("{:#?}", pic);
+            crate::log::trace!("{:#?}", pic);
 
             self.entries.remove(index);
         }
@@ -192,7 +192,7 @@ impl<T: Clone> Dpb<T> {
 
     /// Clears the DPB, dropping all the pictures.
     pub fn clear(&mut self) {
-        log::debug!("Clearing the DPB");
+        crate::log::debug!("Clearing the DPB");
 
         let max_num_pics = self.max_num_pics;
 
@@ -203,11 +203,11 @@ impl<T: Clone> Dpb<T> {
     /// Removes all pictures which are marked as "not needed for output" and
     /// "unused for reference". See C.5.2.2
     pub fn remove_unused(&mut self) {
-        log::debug!("Removing unused pictures from DPB.");
+        crate::log::debug!("Removing unused pictures from DPB.");
         self.entries.retain(|e| {
             let pic = e.0.borrow();
             let retain = pic.needed_for_output || pic.is_ref();
-            log::debug!("Retaining pic POC: {}: {}", pic.pic_order_cnt_val, retain);
+            crate::log::debug!("Retaining pic POC: {}: {}", pic.pic_order_cnt_val, retain);
             retain
         })
     }
@@ -223,7 +223,7 @@ impl<T: Clone> Dpb<T> {
         }
 
         let mut pic = picture.borrow_mut();
-        log::debug!(
+        crate::log::debug!(
             "Stored picture POC {:?}, the DPB length is {:?}",
             pic.pic_order_cnt_val,
             self.entries.len()

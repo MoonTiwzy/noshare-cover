@@ -113,6 +113,9 @@ static inline int noshare_cover_bind(noshare_cover_api* api) {
     int    failed = 0;
     size_t skip;
 
+    if (!api)
+        return 1;
+
     memset(api, 0, sizeof *api);
 
     for (skip = 0;; ++skip) {
@@ -156,12 +159,16 @@ static inline int noshare_cover_bind(noshare_cover_api* api) {
  * set_gone_callback: without it the pointers dangle after noshare-cover unloads. Don't
  * hold the handle longer than needed: while it's open, dlclose can't unload noshare-cover. */
 static inline void noshare_cover_drop_handle(noshare_cover_api* api) {
+    if (!api)
+        return;
     if (api->handle)
         dlclose(api->handle);
     api->handle = NULL;
 }
 
 static inline void noshare_cover_unbind(noshare_cover_api* api) {
+    if (!api)
+        return;
     if (api->handle)
         dlclose(api->handle);
     memset(api, 0, sizeof *api);

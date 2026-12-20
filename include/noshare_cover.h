@@ -24,8 +24,10 @@ typedef struct {
     const char* path_cover; /* "" = default file from ~/.config/hypr */
     bool        loop;
     bool        no_file;    /* path_cover is an effect, not a file: don't look for the default one */
+    bool        cpu_nv12;   /* compositor supports direct GLES NV12 (R8+RG8) CPU covers */
+    uint16_t    max_fps;    /* 0 = native/unlimited, clamped to 0..=240 */
     double      speed;
-    const char* backend;    /* "auto" | "gpu" | "cpu" */
+    const char* backend;    /* "auto" | "gpu" | "cpu" | "vulkan" | "vaapi" | "nvdec" */
     const char* gpu_device; /* "" = the compositor's GPU, or the first render node */
     uint64_t    render_dev; /* st_rdev of the DRM node the compositor draws with, 0 = unknown */
 } nsc_settings;
@@ -39,12 +41,25 @@ typedef struct {
     const char* rule_loop;
     uint32_t    width;
     uint32_t    height;
+    const char* rule_fps;   /* NULL/"" = inherit global max_fps; "0" = unlimited; "1".."240" = cap */
 } nsc_play_request;
 
 enum {
-    NSC_FRAME_NONE   = 0,
-    NSC_FRAME_CPU    = 1, /* pixels: premultiplied BGRA, fourcc = DRM_FORMAT_ARGB8888 */
-    NSC_FRAME_DMABUF = 2, /* planes[]: do NOT close fd, the core owns it; EGL doesn't take ownership */
+    NSC_FRAME_NONE      = 0,
+    NSC_FRAME_CPU       = 1, /* pixels: BGRA (AR24/XR24) or 2-plane NV12 (planes[0]=Y, planes[1]=UV) */
+    NSC_FRAME_DMABUF    = 2, /* planes[]: do NOT close fd, the core owns it; EGL doesn't take ownership */
+    NSC_FRAME_OPAQUE_FD = 3, /* 2-plane OPTIMAL NV12 via GL_EXT_memory_object_fd: planes[].stride=alloc_size, modifier=dedicated?1:0 */
+};
+
+enum {
+    NSC_COLOR_MATRIX_BT601  = 0,
+    NSC_COLOR_MATRIX_BT709  = 1,
+    NSC_COLOR_MATRIX_BT2020 = 2,
+};
+
+enum {
+    NSC_COLOR_RANGE_LIMITED = 0,
+    NSC_COLOR_RANGE_FULL    = 1,
 };
 
 typedef struct {
@@ -54,14 +69,17 @@ typedef struct {
 } nsc_plane;
 
 typedef struct {
-    uint64_t       cover_id;   /* stable texture cache key */
-    uint64_t       generation; /* changed: update the texture */
+    uint64_t       cover_id;     /* stable texture cache key */
+    uint64_t       generation;   /* changed: update the texture */
     uint32_t       kind;
     uint32_t       width;
     uint32_t       height;
     uint32_t       stride;
     const uint8_t* pixels;
     uint32_t       fourcc;
+    uint8_t        color_matrix; /* NSC_COLOR_MATRIX_* (0=BT.601, 1=BT.709, 2=BT.2020) */
+    uint8_t        color_range;  /* NSC_COLOR_RANGE_* (0=limited, 1=full) */
+    uint8_t        _pad0[2];
     uint64_t       modifier;
     uint32_t       plane_count;
     nsc_plane      planes[4];
@@ -96,10 +114,15 @@ typedef struct {
 #define NSC_ASSERT _Static_assert
 #endif
 NSC_ASSERT(sizeof(nsc_frame) == 120 && offsetof(nsc_frame, buffer_id) == 112, "nsc_frame layout");
-NSC_ASSERT(offsetof(nsc_frame, pixels) == 32 && offsetof(nsc_frame, modifier) == 48 && offsetof(nsc_frame, planes) == 60, "nsc_frame offsets");
+NSC_ASSERT(offsetof(nsc_frame, pixels) == 32 && offsetof(nsc_frame, fourcc) == 40 && offsetof(nsc_frame, color_matrix) == 44 &&
+               offsetof(nsc_frame, color_range) == 45 && offsetof(nsc_frame, modifier) == 48 && offsetof(nsc_frame, planes) == 60,
+           "nsc_frame offsets");
 NSC_ASSERT(sizeof(nsc_plane) == 12, "nsc_plane layout");
-NSC_ASSERT(sizeof(nsc_settings) == 48 && offsetof(nsc_settings, speed) == 16 && offsetof(nsc_settings, render_dev) == 40, "nsc_settings layout");
-NSC_ASSERT(sizeof(nsc_play_request) == 32 && offsetof(nsc_play_request, width) == 24, "nsc_play_request layout");
+NSC_ASSERT(sizeof(nsc_settings) == 48 && offsetof(nsc_settings, cpu_nv12) == 10 && offsetof(nsc_settings, max_fps) == 12 &&
+               offsetof(nsc_settings, speed) == 16 && offsetof(nsc_settings, render_dev) == 40,
+           "nsc_settings layout");
+NSC_ASSERT(sizeof(nsc_play_request) == 40 && offsetof(nsc_play_request, width) == 24 && offsetof(nsc_play_request, rule_fps) == 32,
+           "nsc_play_request layout");
 NSC_ASSERT(sizeof(nsc_extra_rect) == 56 && offsetof(nsc_extra_rect, fill) == 48, "nsc_extra_rect layout");
 NSC_ASSERT(sizeof(noshare_cover_rect) == 56 && offsetof(noshare_cover_rect, window) == 40, "noshare_cover_rect layout");
 NSC_ASSERT(sizeof(nsc_window_info) == 32 && offsetof(nsc_window_info, hidden) == 24, "nsc_window_info layout");
@@ -117,12 +140,12 @@ void     nsc_set_wait_first(bool wait);
 /* false: nothing to draw. out->cover_id is set even then when the cover exists and only
  * has no frame yet. */
 bool     nsc_resolve(const nsc_play_request* request, nsc_frame* out);
-/* Milliseconds until the cover has something new to show: 0 = now, -1 = no such cover.
- * A cover that doesn't change by itself (a still, a missing file) is due when its file is
- * looked at next: asking is what looks at it on a still screen. Asked by the id it had
- * before its file was opened again, it is 0 (that box shows the earlier picture). Asking
- * also keeps a video decoding between two frames. */
-int32_t  nsc_next_frame_ms(uint64_t cover_id);
+/* Microseconds until the cover has something new to show: 0 = now, -1 = no such cover or
+ * permanently failed. A cover that doesn't change by itself (a still, a missing file) is
+ * due when its file is looked at next: asking is what looks at it on a still screen. Asked
+ * by the id it had before its file was opened again, it is 0 (that box shows the earlier
+ * picture). Asking also keeps a video decoding between two frames. */
+int64_t  nsc_next_frame_us(uint64_t cover_id);
 void     nsc_prewarm(const nsc_play_request* request);
 void     nsc_end_frame(void);
 /* Evict unused covers (or all covers when force is true) and reap retired workers.
@@ -130,6 +153,19 @@ void     nsc_end_frame(void);
 bool     nsc_gc(bool force);
 /* A NSC_FRAME_DMABUF frame of this cover couldn't be imported: it sends pixels from now on. */
 void     nsc_refuse_video_memory(uint64_t cover_id);
+/* A NSC_FRAME_CPU NV12 frame of this cover couldn't be drawn via the NV12 shader: send BGRA8. */
+void     nsc_refuse_cpu_nv12(uint64_t cover_id);
+/* DRM format modifiers supported by EGL for both DRM_FORMAT_R8 and DRM_FORMAT_GR88. */
+void     nsc_set_nv12_modifiers(const uint64_t* mods, size_t count);
+/* Compositor GL driver UUID (16 bytes) and device UUIDs (device_count * 16 bytes) for
+ * VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT interop matching. */
+void     nsc_set_gl_uuids(const uint8_t* driver_uuid, const uint8_t* device_uuids, size_t device_count);
+/* Drain DMA-BUF buffer_ids destroyed by GPU decoders so the shim drops their EGLImages. */
+size_t   nsc_take_evicted_buffers(uint64_t* out_ids, size_t cap);
+/* Pin cover_id's DMA-BUF frame from the current render pass until GLsync finishes. */
+uint64_t nsc_defer_dmabuf_release(uint64_t cover_id);
+/* Release a deferred DMA-BUF token (cover_id == 0 && token == 0 releases all). */
+void     nsc_release_deferred(uint64_t cover_id, uint64_t token);
 bool     nsc_cover_alive(uint64_t cover_id);
 size_t   nsc_take_notification(char* buf, size_t cap);
 /* Fast lock-free check: whether any plugin currently holds extra rects on any monitor. */

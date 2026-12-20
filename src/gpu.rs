@@ -31,6 +31,19 @@ pub fn node_is_nvidia(node: &Path) -> bool {
         .is_some_and(|v| v.trim().eq_ignore_ascii_case("0x10de"))
 }
 
+/// Whether the GPU behind `node` is currently runtime-suspended (for example a hybrid
+/// laptop dGPU in D3cold). Only reads sysfs (`power/runtime_status`), never opens the
+/// device node.
+pub fn node_is_suspended(node: &Path) -> bool {
+    device_of_node(node).is_some_and(|dev| device_is_suspended(&dev))
+}
+
+fn device_is_suspended(sysfs_dev: &Path) -> bool {
+    std::fs::read_to_string(sysfs_dev.join("power/runtime_status"))
+        .ok()
+        .is_some_and(|s| s.trim().eq_ignore_ascii_case("suspended"))
+}
+
 /// The render nodes to decode on, in the order to try them: only `explicit` if it is
 /// set, otherwise the compositor's GPU (`compositor`, see [`device_of_dev`]) and then
 /// the others. Never empty.
@@ -39,11 +52,15 @@ pub fn render_node_order(
     compositor: Option<&Path>,
 ) -> Result<Vec<PathBuf>, String> {
     if let Some(p) = explicit {
-        return if p.exists() {
-            Ok(vec![p.to_path_buf()])
-        } else {
-            Err(format!("no such device: {}", p.display()))
-        };
+        use std::os::unix::fs::FileTypeExt;
+        let meta = std::fs::metadata(p).map_err(|e| match e.kind() {
+            std::io::ErrorKind::NotFound => format!("no such device: {}", p.display()),
+            _ => format!("{}: {e}", p.display()),
+        })?;
+        if !meta.file_type().is_char_device() {
+            return Err(format!("not a character device: {}", p.display()));
+        }
+        return Ok(vec![p.to_path_buf()]);
     }
     let mut nodes = render_nodes(Path::new("/dev/dri"))?;
     if nodes.is_empty() {
@@ -83,6 +100,42 @@ mod tests {
     #[test]
     fn explicit_missing_device_is_error() {
         assert!(render_node_order(Some(Path::new("/nonexistent/renderD128")), None).is_err());
+    }
+
+    #[test]
+    fn explicit_non_char_device_is_rejected() {
+        let dir = std::env::temp_dir().join(format!("nsc-nonchar-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("renderD128");
+        std::fs::write(&file, b"").unwrap();
+        let err_file = render_node_order(Some(&file), None).unwrap_err();
+        assert!(err_file.contains("character device"), "{err_file}");
+        let err_dir = render_node_order(Some(&dir), None).unwrap_err();
+        assert!(err_dir.contains("character device"), "{err_dir}");
+        // /dev/null is a real char device everywhere on Linux.
+        if Path::new("/dev/null").exists() {
+            assert_eq!(
+                render_node_order(Some(Path::new("/dev/null")), None).unwrap(),
+                vec![PathBuf::from("/dev/null")]
+            );
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn runtime_status_detects_suspended_gpu_without_opening_dri() {
+        let dir = std::env::temp_dir().join(format!("nsc-rtpm-{}", std::process::id()));
+        let power = dir.join("power");
+        std::fs::create_dir_all(&power).unwrap();
+        assert!(!device_is_suspended(&dir));
+        std::fs::write(power.join("runtime_status"), "suspended\n").unwrap();
+        assert!(device_is_suspended(&dir));
+        std::fs::write(power.join("runtime_status"), "active\n").unwrap();
+        assert!(!device_is_suspended(&dir));
+        std::fs::write(power.join("runtime_status"), "unsupported\n").unwrap();
+        assert!(!device_is_suspended(&dir));
+        assert!(!node_is_suspended(Path::new("/nonexistent/renderD128")));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

@@ -4,16 +4,16 @@
 #include "shim.hpp"
 
 #include <cerrno>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <drm_fourcc.h>
 #include <filesystem>
-#include <format>
 #include <ranges>
 #include <stdexcept>
+#include <type_traits>
 #include <unistd.h>
 
-#include "config/ConfigValue.hpp"
 #include "desktop/state/LayerState.hpp"
 #include "desktop/state/WindowState.hpp"
 #include "managers/SessionLockManager.hpp"
@@ -33,6 +33,10 @@
 #include "managers/screenshare/ScreenshareManager.hpp"
 #undef private
 
+// Compile-time guards against silent upstream signature drift on hooked private/internal methods.
+static_assert(std::is_same_v<decltype(&Screenshare::CScreenshareFrame::renderMonitor), void (Screenshare::CScreenshareFrame::*)(Render::CRenderContext&)>);
+static_assert(std::is_same_v<decltype(&Monitor::CMonitorZoomController::applyZoomTransform), void (Monitor::CMonitorZoomController::*)(Render::CRenderContext&, CBox&)>);
+
 namespace nsc {
 
     namespace {
@@ -45,6 +49,7 @@ namespace nsc {
         SP<CEventLoopTimer> g_hookRetry;
         constexpr auto      HOOK_RETRY_EVERY = std::chrono::milliseconds(500);
         CFunctionHook*      g_hook           = nullptr;
+        bool                g_inRenderMonitor = false;
 
         // Cursor zoom (cursor:zoom_factor). The screencast copies the monitor image after
         // the zoom, but Hyprland's no_screen_share boxes (and, before this, our covers) use
@@ -60,8 +65,10 @@ namespace nsc {
         CFunctionHook*                       g_zoomHook = nullptr;
 
         void recordZoom(const PHLMONITOR& mon, const CBox& monbox) {
-            const auto full = mon->m_transformedSize;
-            if (std::abs(monbox.x) < 0.5 && std::abs(monbox.y) < 0.5 && std::abs(monbox.w - full.x) < 0.5 && std::abs(monbox.h - full.y) < 0.5)
+            const auto full  = mon->m_transformedSize;
+            const bool valid = std::isfinite(monbox.x) && std::isfinite(monbox.y) && std::isfinite(monbox.w) && std::isfinite(monbox.h) && std::isfinite(full.x) &&
+                std::isfinite(full.y) && monbox.w > 0.0 && monbox.h > 0.0 && full.x > 0.0 && full.y > 0.0;
+            if (!valid || (std::abs(monbox.x) < 0.5 && std::abs(monbox.y) < 0.5 && std::abs(monbox.w - full.x) < 0.5 && std::abs(monbox.h - full.y) < 0.5))
                 g_zoom.erase(mon->m_id);
             else {
                 const auto it = g_zoom.find(mon->m_id);
@@ -76,8 +83,12 @@ namespace nsc {
 
         void hkApplyZoom(Monitor::CMonitorZoomController* self, Render::CRenderContext& ctx, CBox& monbox) {
             reinterpret_cast<ApplyZoomFn>(g_zoomHook->m_original)(self, ctx, monbox);
-            if (const auto mon = ctx.m_data.pMonitor.lock(); mon && ctx.m_mode == Render::RENDER_MODE_NORMAL)
-                recordZoom(mon, monbox);
+            try {
+                if (const auto mon = ctx.m_data.pMonitor.lock(); mon && ctx.m_mode == Render::RENDER_MODE_NORMAL)
+                    recordZoom(mon, monbox);
+            } catch (...) {
+                NSC_TRACE("hook: applyZoomTransform exception\n");
+            }
         }
 
         // Cached capture client identity keyed by (wl_client*, pid): wl_client_get_credentials
@@ -103,7 +114,7 @@ namespace nsc {
             if (!frame || frame->m_session.expired())
                 return {};
             const auto* session = frame->m_session.get();
-            if (!session || !session->m_client)
+            if (!session || session->m_stopped || !session->m_client)
                 return {};
             pid_t pid = 0;
             uid_t uid = 0;
@@ -120,15 +131,18 @@ namespace nsc {
                 }
             }
 
-            SClientId  id;
-            char       buf[4096];
-            const auto n = readlink(std::format("/proc/{}/exe", pid).c_str(), buf, sizeof(buf) - 1);
+            SClientId id;
+            char      buf[4096];
+            char      procPath[64];
+            std::snprintf(procPath, sizeof(procPath), "/proc/%d/exe", int(pid));
+            const auto n = readlink(procPath, buf, sizeof(buf) - 1);
             if (n <= 0) {
                 // exe needs ptrace read access, which some setups deny; comm is always
                 // readable (first 15 chars of the executable name)
                 NSC_TRACE("capture client pid %d: /proc/pid/exe: %s, falling back to comm\n", (int)pid, std::strerror(errno));
                 id.fromComm = true;
-                if (FILE* f = std::fopen(std::format("/proc/{}/comm", pid).c_str(), "r")) {
+                std::snprintf(procPath, sizeof(procPath), "/proc/%d/comm", int(pid));
+                if (FILE* f = std::fopen(procPath, "r")) {
                     if (std::fgets(buf, sizeof(buf), f))
                         id.name = buf;
                     std::fclose(f);
@@ -239,27 +253,35 @@ namespace nsc {
         // The surfaces this client may see get no_screen_share switched off for the cover
         // pass as well, so paintCovers treats them as normal windows: no cover, occlusion
         // and redraws as for any other window.
-        std::vector<SSuppressed> revealFor(const SCaptureClient& client, std::unordered_set<uintptr_t>& keys) {
-            std::vector<SSuppressed> out;
-            const auto               consider = [&](uintptr_t key, Desktop::Types::COverridableVar<bool>& var, const SRuleValues& rules) {
+        void revealFor(const SCaptureClient& client, std::unordered_set<uintptr_t>& keys, std::vector<SSuppressed>& out) {
+            const auto consider = [&](const auto& view, Desktop::Types::COverridableVar<bool>& var, const SRuleValues& rules) {
                 if (!client.sees(rules))
                     return;
                 std::optional<bool> prev;
                 if (var.hasValue() && var.getPriority() == Desktop::Types::PRIORITY_SET_PROP)
                     prev = var.value();
+                SSuppressed entry{.prev = prev};
+                if constexpr (std::is_same_v<std::decay_t<decltype(view)>, PHLWINDOW>)
+                    entry.win = view;
+                else
+                    entry.layer = view;
+                // Push before mutating so an allocation failure leaves no unrestored override.
+                out.push_back(std::move(entry));
                 var.set(false, Desktop::Types::PRIORITY_SET_PROP);
-                out.push_back({&var, prev});
-                keys.insert(key);
+                keys.insert(reinterpret_cast<uintptr_t>(view.get()));
             };
-            for (const auto& w : Desktop::windowState()->windows())
-                if (w && w->m_ruleApplicator && w->m_ruleApplicator->noScreenShare().valueOrDefault())
-                    consider(reinterpret_cast<uintptr_t>(w.get()), w->m_ruleApplicator->noScreenShare(), ruleValuesFor(w));
-            for (const auto& l : Desktop::layerState()->layers())
-                if (l && l->m_ruleApplicator && l->m_ruleApplicator->noScreenShare().valueOrDefault())
-                    consider(reinterpret_cast<uintptr_t>(l.get()), l->m_ruleApplicator->noScreenShare(), ruleValuesFor(l));
+            if (const auto& ws = Desktop::windowState()) {
+                for (const auto& w : ws->windows())
+                    if (w && w->m_ruleApplicator && w->m_ruleApplicator->noScreenShare().valueOrDefault())
+                        consider(w, w->m_ruleApplicator->noScreenShare(), ruleValuesFor(w));
+            }
+            if (const auto& ls = Desktop::layerState()) {
+                for (const auto& l : ls->layers())
+                    if (l && l->m_ruleApplicator && l->m_ruleApplicator->noScreenShare().valueOrDefault())
+                        consider(l, l->m_ruleApplicator->noScreenShare(), ruleValuesFor(l));
+            }
             if (!out.empty())
                 NSC_TRACE("capture client sees %zu hidden surface(s) as they are\n", out.size());
-            return out;
         }
 
         // A surface that stops being hidden while it's still on screen keeps its last cover for
@@ -269,17 +291,16 @@ namespace nsc {
         // from the moment it stopped being hidden (see SHidden), with the rules it had then.
         // Surfaces this client may see with those rules (show_to / hide_from) are not held for
         // it; they join revealed, as they are still covered for the other clients.
-        std::vector<SSuppressed> holdUnhidden(std::unordered_set<uintptr_t>& revealed, const SCaptureClient& client) {
-            std::vector<SSuppressed> out;
-            const auto               now  = std::chrono::steady_clock::now();
-            const auto               keep = [&](const auto& view, Desktop::Types::COverridableVar<bool>& var) {
+        void holdUnhidden(std::unordered_set<uintptr_t>& revealed, const SCaptureClient& client, std::vector<SSuppressed>& out) {
+            const auto now  = std::chrono::steady_clock::now();
+            const auto keep = [&](const auto& view, Desktop::Types::COverridableVar<bool>& var) {
                 const auto key = reinterpret_cast<uintptr_t>(view.get());
                 if (revealed.contains(key))
                     return; // hidden, and this client sees it as it is
                 const bool hidden = var.valueOrDefault();
                 if (!hidden && g_hidden.empty())
                     return;
-                const auto h      = trackHidden(view, hidden, now);
+                const auto h = trackHidden(view, hidden, now);
                 if (hidden || !h || !h->since || now - *h->since >= holdFor(h->rules))
                     return;
                 if (client.sees(h->rules)) {
@@ -289,20 +310,28 @@ namespace nsc {
                 std::optional<bool> prev;
                 if (var.hasValue() && var.getPriority() == Desktop::Types::PRIORITY_SET_PROP)
                     prev = var.value();
+                SSuppressed entry{.prev = prev};
+                if constexpr (std::is_same_v<std::decay_t<decltype(view)>, PHLWINDOW>)
+                    entry.win = view;
+                else
+                    entry.layer = view;
+                out.push_back(std::move(entry));
                 var.set(true, Desktop::Types::PRIORITY_SET_PROP);
-                out.push_back({&var, prev});
                 g_held.insert(key);
                 g_heldRules[key] = h->rules;
             };
-            for (const auto& w : Desktop::windowState()->windows())
-                if (w && w->m_ruleApplicator && w->mapped())
-                    keep(w, w->m_ruleApplicator->noScreenShare());
-            for (const auto& l : Desktop::layerState()->layers())
-                if (l && l->m_ruleApplicator && viewVisible(l))
-                    keep(l, l->m_ruleApplicator->noScreenShare());
+            if (const auto& ws = Desktop::windowState()) {
+                for (const auto& w : ws->windows())
+                    if (w && w->m_ruleApplicator && w->mapped())
+                        keep(w, w->m_ruleApplicator->noScreenShare());
+            }
+            if (const auto& ls = Desktop::layerState()) {
+                for (const auto& l : ls->layers())
+                    if (l && l->m_ruleApplicator && viewVisible(l))
+                        keep(l, l->m_ruleApplicator->noScreenShare());
+            }
             if (!out.empty())
                 NSC_TRACE("holding the cover of %zu surface(s) that just stopped being hidden\n", out.size());
-            return out;
         }
 
         // original: Hyprland's renderMonitor for this frame
@@ -361,18 +390,61 @@ namespace nsc {
         // is a translucent blurring window redrawn over a cover (redrawWindow). So the detour is
         // taken only when a non-hidden translucent window (without noBlur) is stacked above AND
         // overlaps a hidden or closing window on the monitor.
-        bool mayBlurOverCover(const PHLMONITOR& mon, const Vector2D& capturePos, const SCaptureClient& client) {
-            struct SBoxStack {
+        void subtractRoundedLocal(CRegion& region, const CBox& b, int r) {
+            r = std::clamp(r, 0, int(std::min(b.w, b.h) / 2));
+            region.subtract(CBox{b.x + r, b.y, b.w - 2 * r, b.h});
+            region.subtract(CBox{b.x, b.y + r, b.w, b.h - 2 * r});
+        }
+
+        bool mayBlurOverCover(const PHLMONITOR& mon, const Vector2D& capturePos, const Vector2D& captureSize, const SCaptureClient& client) {
+            struct SWinEntry {
+                CBox   box;
                 CBox   area;
-                int    layer   = 0;
-                size_t order   = 0;
-                bool   closing = false;
+                int    corner = 0;
+                int    layer  = 0;
+                size_t order  = 0;
+                bool   opaque = false;
+                bool   hidden = false;
+                bool   gone   = false;
+                bool   blur   = false;
             };
             const auto res = mon->resources();
             const bool canSwapScene =
                 !res.expired() && res->hasMirrorFB() && !mon->isMirror() && !(g_pSessionLockManager && g_pSessionLockManager->isSessionLocked());
             const auto             now = std::chrono::steady_clock::now();
-            std::vector<SBoxStack> hidden;
+            std::vector<SWinEntry> all;
+            bool                   anyHidden = false, anyBlur = false;
+            size_t                 order = 0;
+            if (const auto& ws = Desktop::windowState()) {
+                for (const auto& w : ws->windows()) {
+                    if (!w || !w->m_ruleApplicator)
+                        continue;
+                    const auto geo = windowGeo(w, mon, capturePos);
+                    if (!geo)
+                        continue;
+                    const size_t idx = order++;
+                    SWinEntry    e{
+                           .box    = geo->box,
+                           .area   = geo->area,
+                           .corner = geo->corner,
+                           .layer  = geo->layer,
+                           .order  = idx,
+                           .opaque = geo->opaque,
+                    };
+                    if (w->m_ruleApplicator->noScreenShare().valueOrDefault()) {
+                        e.gone   = canSwapScene && transparentCover(ruleValuesFor(w));
+                        e.hidden = !e.gone;
+                        anyHidden |= e.hidden;
+                    } else if (!geo->opaque && !geo->bent && !w->m_ruleApplicator->noBlur().valueOrDefault()) {
+                        // Match redrawWindow(): client-side alpha surfaces (e.g. transparent
+                        // terminals) have windowAlpha(w) == 1.0 but !geo->opaque, whereas bent
+                        // (wobbling) windows draw into a standalone canvas without blur.
+                        e.blur  = true;
+                        anyBlur = true;
+                    }
+                    all.push_back(e);
+                }
+            }
             for (const auto& c : g_closing) {
                 if (c.isLayer || c.mon.lock() != mon || (c.holdUntil && now >= *c.holdUntil))
                     continue;
@@ -380,31 +452,51 @@ namespace nsc {
                     continue;
                 const auto box =
                     zoomed(mon, CBox{c.box.x, c.box.y, std::max(c.box.w, 5.0), std::max(c.box.h, 5.0)}.translate(-mon->m_position).scale(mon->m_scale)).translate(-capturePos);
-                if (box.w >= 1 && box.h >= 1)
-                    hidden.push_back({box, c.stack, 0, true});
-            }
-            std::vector<SBoxStack> translucent;
-            size_t                 order = 0;
-            for (const auto& w : Desktop::windowState()->windows()) {
-                if (!w || !w->m_ruleApplicator)
-                    continue;
-                const auto geo = windowGeo(w, mon, capturePos);
-                if (!geo)
-                    continue;
-                const size_t idx = order++;
-                if (w->m_ruleApplicator->noScreenShare().valueOrDefault()) {
-                    if (!canSwapScene || !transparentCover(ruleValuesFor(w)))
-                        hidden.push_back({geo->area, geo->layer, idx, false});
-                } else if (!geo->opaque && !w->m_ruleApplicator->noBlur().valueOrDefault()) {
-                    translucent.push_back({geo->area, geo->layer, idx, false});
+                if (box.w >= 1 && box.h >= 1) {
+                    // Closing covers append after live windows (matching paintCovers visible[]).
+                    all.push_back({.box = box, .area = box, .layer = c.stack, .order = order++, .hidden = true});
+                    anyHidden = true;
                 }
             }
-            if (hidden.empty() || translucent.empty())
+            if (!anyHidden || !anyBlur)
                 return false;
-            for (const auto& t : translucent) {
-                for (const auto& h : hidden) {
-                    const bool above = h.closing ? (t.layer >= h.layer) : (t.layer > h.layer || (t.layer == h.layer && t.order > h.order));
-                    if (above && t.area.overlaps(h.area))
+
+            const auto isAbove = [](const SWinEntry& a, const SWinEntry& b) {
+                return a.layer > b.layer || (a.layer == b.layer && a.order > b.order);
+            };
+
+            for (size_t hi = 0; hi < all.size(); ++hi) {
+                const auto& h = all[hi];
+                if (!h.hidden)
+                    continue;
+                CRegion hVis{h.area};
+                if (captureSize.x >= 1 && captureSize.y >= 1)
+                    hVis.intersect(0.0, 0.0, captureSize.x, captureSize.y);
+                if (hVis.empty())
+                    continue;
+                for (size_t oi = 0; oi < all.size(); ++oi) {
+                    if (oi == hi || !all[oi].opaque || all[oi].gone)
+                        continue;
+                    if (isAbove(all[oi], h))
+                        subtractRoundedLocal(hVis, all[oi].box, all[oi].corner);
+                }
+                if (hVis.empty())
+                    continue;
+                for (size_t ti = 0; ti < all.size(); ++ti) {
+                    const auto& t = all[ti];
+                    if (!t.blur || !isAbove(t, h) || !t.area.overlaps(h.area))
+                        continue;
+                    CRegion inter{hVis};
+                    inter.intersect(CRegion{t.area});
+                    if (inter.empty())
+                        continue;
+                    for (size_t oi = 0; oi < all.size(); ++oi) {
+                        if (oi == ti || !all[oi].opaque || all[oi].gone)
+                            continue;
+                        if (isAbove(all[oi], t))
+                            subtractRoundedLocal(inter, all[oi].box, all[oi].corner);
+                    }
+                    if (!inter.empty())
                         return true;
                 }
             }
@@ -412,15 +504,18 @@ namespace nsc {
         }
 
         SP<Render::IFramebuffer> offscreenFor(const SP<Render::IFramebuffer>& target, const PHLMONITOR& mon, const Vector2D& capturePos, const SCaptureClient& client) {
-            static auto PBLUR = CConfigValue<Config::INTEGER>("decoration:blur:enabled");
-            if (!*PBLUR || !target || target->getTexture() || target->m_size.x < 1 || target->m_size.y < 1 || !mon || mon->resources().expired() ||
-                !mayBlurOverCover(mon, capturePos, client))
+            if (!blurEnabled() || blurSize() <= 0 || !target || target->getTexture() || target->m_size.x < 1 || target->m_size.y < 1 || !mon || mon->resources().expired() ||
+                !mayBlurOverCover(mon, capturePos, target->m_size, client))
                 return nullptr;
             const auto format = target->m_drmFormat != DRM_FORMAT_INVALID ? target->m_drmFormat : DRM_FORMAT_ARGB8888;
             const auto res    = mon->resources();
             auto       desc   = target->imageDescription();
             if (desc.expired())
                 desc = mon->m_imageDescription;
+            if (desc.expired() && g_pHyprRenderer)
+                desc = g_pHyprRenderer->workBufferImageDescription(g_pHyprRenderer->context());
+            if (desc.expired())
+                return nullptr;
             const bool full = target->m_size == mon->m_transformedSize;
             auto       fb   = full ? res->getUnusedWorkBuffer(format, desc) : res->getUnusedWorkBuffer(format, desc, target->m_size);
             if (!fb || fb->m_size != target->m_size)
@@ -433,51 +528,74 @@ namespace nsc {
         bool hasAnyCoverWork() {
             if (!g_hidden.empty() || !g_closing.empty() || !g_lastCovers.empty() || !g_animBoxes.empty() || nsc_has_extra_rects())
                 return true;
-            for (const auto& w : Desktop::windowState()->windows())
-                if (w && w->m_ruleApplicator && w->m_ruleApplicator->noScreenShare().valueOrDefault())
-                    return true;
-            for (const auto& l : Desktop::layerState()->layers())
-                if (l && l->m_ruleApplicator && l->m_ruleApplicator->noScreenShare().valueOrDefault())
-                    return true;
+            if (const auto& ws = Desktop::windowState()) {
+                for (const auto& w : ws->windows())
+                    if (w && w->m_ruleApplicator && w->m_ruleApplicator->noScreenShare().valueOrDefault())
+                        return true;
+            }
+            if (const auto& ls = Desktop::layerState()) {
+                for (const auto& l : ls->layers())
+                    if (l && l->m_ruleApplicator && l->m_ruleApplicator->noScreenShare().valueOrDefault())
+                        return true;
+            }
             return false;
         }
 
         void hkRenderMonitor(Screenshare::CScreenshareFrame* self, Render::CRenderContext& ctx) {
             using Fn            = void (*)(Screenshare::CScreenshareFrame*, Render::CRenderContext&);
-            const auto original = [&] { reinterpret_cast<Fn>(g_hook->m_original)(self, ctx); };
-            if (!hasAnyCoverWork()) {
+            bool       ranOrig  = false;
+            const auto original = [&] {
+                ranOrig = true;
+                reinterpret_cast<Fn>(g_hook->m_original)(self, ctx);
+            };
+            if (!self || self->m_session.expired() || self->done()) {
                 original();
                 return;
             }
-            NSC_TRACE("hook: renderMonitor\n");
-            const CRuleCache              rules; // every lookup below is for this one frame
-            std::unordered_set<uintptr_t> revealedKeys;
-            const SCaptureClient          client{.frame = self, .globalShow = cfgString(g_cfgShowTo), .globalHide = cfgString(g_cfgHideFrom)};
-            const auto                    revealed = revealFor(client, revealedKeys);
-            const auto                    held     = holdUnhidden(revealedKeys, client);
-            const Hyprutils::Utils::CScopeGuard restore{[&] {
-                restoreNoScreenShare(held);
-                restoreNoScreenShare(revealed);
-                g_held.clear();
-                g_heldRules.clear();
-            }};
-
-            // what is hidden and what is translucent is settled above (revealed, held)
-            const auto target = ctx.m_data.currentFB;
-            const auto off    = self && self->m_session ? offscreenFor(target, ctx.m_data.pMonitor.lock(), self->m_session->m_captureBox.pos(), client) : nullptr;
-            if (!off) {
-                renderMonitorWithCovers(self, ctx, original, client, revealedKeys);
+            const auto shareType = self->m_session->m_type;
+            if ((shareType != Screenshare::SHARE_MONITOR && shareType != Screenshare::SHARE_REGION) || g_inRenderMonitor || !hasAnyCoverWork()) {
+                original();
                 return;
             }
-            NSC_TRACE("frame drawn off screen: a translucent window may blur a cover\n");
-            const CBox    full{{}, target->m_size};
-            const CRegion region{full};
-            {
-                const auto bound = g_pHyprRenderer->bindTempFB(ctx, off);
-                g_pHyprRenderer->draw(ctx, CClearPassElement::SClearData{{0.F, 0.F, 0.F, 0.F}}, region);
-                renderMonitorWithCovers(self, ctx, original, client, revealedKeys);
+            g_inRenderMonitor = true;
+            const Hyprutils::Utils::CScopeGuard leaveHook{[&] { g_inRenderMonitor = false; }};
+            try {
+                NSC_TRACE("hook: renderMonitor\n");
+                const CRuleCache              rules; // every lookup below is for this one frame
+                std::unordered_set<uintptr_t> revealedKeys;
+                const SCaptureClient          client{.frame = self, .globalShow = cfgString(g_cfgShowTo), .globalHide = cfgString(g_cfgHideFrom)};
+                std::vector<SSuppressed>      revealed;
+                std::vector<SSuppressed>      held;
+                const Hyprutils::Utils::CScopeGuard restore{[&] {
+                    restoreNoScreenShare(held);
+                    restoreNoScreenShare(revealed);
+                    g_held.clear();
+                    g_heldRules.clear();
+                }};
+                revealFor(client, revealedKeys, revealed);
+                holdUnhidden(revealedKeys, client, held);
+
+                // what is hidden and what is translucent is settled above (revealed, held)
+                const auto target = ctx.m_data.currentFB;
+                const auto off    = self->m_session ? offscreenFor(target, ctx.m_data.pMonitor.lock(), self->m_session->m_captureBox.pos(), client) : nullptr;
+                if (!off) {
+                    renderMonitorWithCovers(self, ctx, original, client, revealedKeys);
+                    return;
+                }
+                NSC_TRACE("frame drawn off screen: a translucent window may blur a cover\n");
+                const CBox    full{{}, target->m_size};
+                const CRegion region{full};
+                {
+                    const auto bound = g_pHyprRenderer->bindTempFB(ctx, off);
+                    g_pHyprRenderer->draw(ctx, CClearPassElement::SClearData{{0.F, 0.F, 0.F, 0.F}}, region);
+                    renderMonitorWithCovers(self, ctx, original, client, revealedKeys);
+                }
+                g_pHyprRenderer->draw(ctx, CTexPassElement::SRenderData{.tex = off->getTexture(), .box = full}, region);
+            } catch (...) {
+                NSC_TRACE("hook: renderMonitor exception caught\n");
+                if (!ranOrig)
+                    original();
             }
-            g_pHyprRenderer->draw(ctx, CTexPassElement::SRenderData{.tex = off->getTexture(), .box = full}, region);
         }
 
         bool tryInstallHook() {
@@ -521,47 +639,71 @@ namespace nsc {
 
     // Unzoomed monitor pixel box -> where it ends up in the screencast image.
     CBox zoomed(const PHLMONITOR& mon, const CBox& b) {
+        if (!mon)
+            return b;
         const auto it = g_zoom.find(mon->m_id);
-        if (it == g_zoom.end() || it->second.full.x <= 0 || it->second.full.y <= 0)
+        if (it == g_zoom.end() || it->second.full.x <= 0.0 || it->second.full.y <= 0.0 || it->second.box.w <= 0.0 || it->second.box.h <= 0.0)
             return b;
         const auto&  z  = it->second;
         const double sx = z.box.w / z.full.x;
         const double sy = z.box.h / z.full.y;
+        if (!std::isfinite(sx) || !std::isfinite(sy))
+            return b;
         return CBox{z.box.x + b.x * sx, z.box.y + b.y * sy, b.w * sx, b.h * sy};
     }
 
     double zoomScale(const PHLMONITOR& mon) {
+        if (!mon)
+            return 1.0;
         const auto it = g_zoom.find(mon->m_id);
-        return it == g_zoom.end() || it->second.full.x <= 0 ? 1.0 : it->second.box.w / it->second.full.x;
+        if (it == g_zoom.end() || it->second.full.x <= 0.0 || it->second.box.w <= 0.0)
+            return 1.0;
+        const double s = it->second.box.w / it->second.full.x;
+        return (std::isfinite(s) && s > 0.0) ? s : 1.0;
     }
 
     // keep: surfaces (by address) that stay hidden
     std::vector<SSuppressed> suppressNoScreenShare(const std::unordered_set<uintptr_t>& keep) {
         std::vector<SSuppressed> out;
-        const auto               off = [&](Desktop::Types::COverridableVar<bool>& var) {
+        const auto               off = [&](const auto& view, Desktop::Types::COverridableVar<bool>& var) {
             if (!var.valueOrDefault())
                 return;
             std::optional<bool> prev;
             if (var.hasValue() && var.getPriority() == Desktop::Types::PRIORITY_SET_PROP)
                 prev = var.value();
             var.set(false, Desktop::Types::PRIORITY_SET_PROP);
-            out.push_back({&var, prev});
+            SSuppressed entry{.prev = prev};
+            if constexpr (std::is_same_v<std::decay_t<decltype(view)>, PHLWINDOW>)
+                entry.win = view;
+            else
+                entry.layer = view;
+            out.push_back(std::move(entry));
         };
-        for (const auto& w : Desktop::windowState()->windows())
-            if (w && w->m_ruleApplicator && !keep.contains(reinterpret_cast<uintptr_t>(w.get())))
-                off(w->m_ruleApplicator->noScreenShare());
-        for (const auto& l : Desktop::layerState()->layers())
-            if (l && l->m_ruleApplicator && !keep.contains(reinterpret_cast<uintptr_t>(l.get())))
-                off(l->m_ruleApplicator->noScreenShare());
+        if (const auto& ws = Desktop::windowState()) {
+            for (const auto& w : ws->windows())
+                if (w && w->m_ruleApplicator && !keep.contains(reinterpret_cast<uintptr_t>(w.get())))
+                    off(w, w->m_ruleApplicator->noScreenShare());
+        }
+        if (const auto& ls = Desktop::layerState()) {
+            for (const auto& l : ls->layers())
+                if (l && l->m_ruleApplicator && !keep.contains(reinterpret_cast<uintptr_t>(l.get())))
+                    off(l, l->m_ruleApplicator->noScreenShare());
+        }
         return out;
     }
 
     void restoreNoScreenShare(const std::vector<SSuppressed>& suppressed) {
-        for (const auto& e : suppressed) {
-            if (e.prev)
-                e.var->set(*e.prev, Desktop::Types::PRIORITY_SET_PROP);
+        const auto apply = [](Desktop::Types::COverridableVar<bool>& var, const std::optional<bool>& prev) {
+            if (prev)
+                var.set(*prev, Desktop::Types::PRIORITY_SET_PROP);
             else
-                e.var->unset(Desktop::Types::PRIORITY_SET_PROP);
+                var.unset(Desktop::Types::PRIORITY_SET_PROP);
+        };
+        for (const auto& e : suppressed) {
+            if (const auto w = e.win.lock(); w && w->m_ruleApplicator)
+                apply(w->m_ruleApplicator->noScreenShare(), e.prev);
+            else if (const auto l = e.layer.lock(); l && l->m_ruleApplicator)
+                apply(l->m_ruleApplicator->noScreenShare(), e.prev);
         }
     }
 
@@ -614,9 +756,8 @@ namespace nsc {
         if (id->fromComm) {
             // it would have been let through by its name: say once why it isn't
             if (listHas(show, *id) && g_commWarned.insert(id->name).second)
-                notify(std::format("noshare-cover: capture client \"{}\" is known only by its process name "
-                                   "(its /proc/<pid>/exe can't be read), show_to doesn't apply to it",
-                                   id->name),
+                notify("noshare-cover: capture client \"" + id->name +
+                           "\" is known only by its process name (its /proc/<pid>/exe can't be read), show_to doesn't apply to it",
                        10000);
             return false;
         }
@@ -648,19 +789,24 @@ namespace nsc {
         NSC_TRACE("zoom hook: %s\n", g_zoomHook ? "on" : "off");
 
         g_hookTarget = target;
-        if (!tryInstallHook()) {
+        if (!tryInstallHook() && g_pEventLoopManager) {
             // Hooked by another plugin. Wait until it's released (newer gloview does this
             // right after a config reload); until then no covers are drawn.
             NSC_TRACE("renderMonitor busy, retrying\n");
             g_hookRetry = makeShared<CEventLoopTimer>(
                 HOOK_RETRY_EVERY,
                 [](SP<CEventLoopTimer> self, void*) {
-                    if (tryInstallHook()) {
-                        NSC_TRACE("renderMonitor hooked after retry\n");
+                    try {
+                        if (tryInstallHook()) {
+                            NSC_TRACE("renderMonitor hooked after retry\n");
+                            self->updateTimeout(std::nullopt);
+                            return;
+                        }
+                        self->updateTimeout(HOOK_RETRY_EVERY);
+                    } catch (...) {
+                        NSC_TRACE("renderMonitor retry timer exception\n");
                         self->updateTimeout(std::nullopt);
-                        return;
                     }
-                    self->updateTimeout(HOOK_RETRY_EVERY);
                 },
                 nullptr);
             g_pEventLoopManager->addTimer(g_hookRetry);

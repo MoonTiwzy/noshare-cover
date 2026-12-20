@@ -1,13 +1,9 @@
 use crate::mp4box::{
-    box_start, read_box_header_ext, skip_bytes_to, BigEndian, BoxType, Read, ReadBox, ReadBytesExt,
-    Result, Seek, HEADER_EXT_SIZE, HEADER_SIZE,
+    box_start, read_box_header_ext, skip_bytes_to, BigEndian, Read, ReadBox, ReadBytesExt,
+    Result, Seek,
 };
-use crate::Mp4Box;
-#[cfg(feature = "json")]
-use serde::Serialize;
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
-#[cfg_attr(feature = "json", derive(Serialize))]
 pub struct VpccBox {
     pub version: u8,
     pub flags: u32,
@@ -25,25 +21,6 @@ pub struct VpccBox {
 impl VpccBox {
     pub const DEFAULT_VERSION: u8 = 1;
     pub const DEFAULT_BIT_DEPTH: u8 = 8;
-}
-
-impl Mp4Box for VpccBox {
-    fn box_type(&self) -> BoxType {
-        BoxType::VpccBox
-    }
-
-    fn box_size(&self) -> u64 {
-        HEADER_SIZE + HEADER_EXT_SIZE + 8
-    }
-
-    #[cfg(feature = "json")]
-    fn to_json(&self) -> Result<String> {
-        Ok(serde_json::to_string(&self).expect("Failed to convert to JSON"))
-    }
-
-    fn summary(&self) -> Result<String> {
-        Ok(format!("{self:?}"))
-    }
 }
 
 impl<R: Read + Seek> ReadBox<&mut R> for VpccBox {

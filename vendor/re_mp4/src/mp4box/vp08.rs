@@ -3,12 +3,8 @@ use crate::mp4box::{
     box_start, read_box_header_ext, skip_box, skip_bytes_to, BigEndian, BoxHeader, BoxType, Error,
     RawBox, Read, ReadBox, ReadBytesExt, Result, Seek,
 };
-use crate::Mp4Box;
-#[cfg(feature = "json")]
-use serde::Serialize;
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
-#[cfg_attr(feature = "json", derive(Serialize))]
 pub struct Vp08Box {
     pub version: u8,
     pub flags: u32,
@@ -25,25 +21,6 @@ pub struct Vp08Box {
     pub depth: u16, // This is usually 24, even for HDR with bit_depth=10
     pub end_code: u16,
     pub vpcc: RawBox<VpccBox>,
-}
-
-impl Mp4Box for Vp08Box {
-    fn box_type(&self) -> BoxType {
-        BoxType::Vp08Box
-    }
-
-    fn box_size(&self) -> u64 {
-        0x6A
-    }
-
-    #[cfg(feature = "json")]
-    fn to_json(&self) -> Result<String> {
-        Ok(serde_json::to_string(&self).expect("Failed to convert to JSON"))
-    }
-
-    fn summary(&self) -> Result<String> {
-        Ok(format!("{self:?}"))
-    }
 }
 
 impl<R: Read + Seek> ReadBox<&mut R> for Vp08Box {

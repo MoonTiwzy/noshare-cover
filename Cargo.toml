@@ -1,6 +1,6 @@
 [package]
 name = "noshare-cover"
-version = "2.3.4"
+version = "2.4.0"
 edition = "2024"
 rust-version = "1.89"
 description = "Hyprland plugin: image or video instead of the no_screen_share black box"
@@ -8,46 +8,45 @@ license = "GPL-3.0-only"
 publish = false
 
 [workspace]
-# gpu-helper: a separate .so (Vulkan Video + VA-API via cros-codecs), embedded into the plugin
-members = [".", "gpu-helper"]
+# gpu-helper: a separate .so (Vulkan Video + VA-API), embedded into the plugin at link time;
+# gpu-helper/vk-core: Vulkan infra split out to compile in parallel with cros-codecs(-vaapi).
+members = [".", "gpu-helper", "gpu-helper/vk-core"]
 default-members = ["."]
 
 [lib]
 # staticlib is linked into libnoshare-cover.so together with the thin C++ shim (shim/),
-# rlib is for cargo test.
+# rlib is for cargo test and integration tests.
 crate-type = ["staticlib", "rlib"]
 
 [features]
-default = ["vulkan", "nvdec", "vaapi", "cpu-av1", "cpu-h264", "cpu-vpx"]
+default = ["vulkan", "vaapi", "cpu-ffmpeg", "cpu-av1", "cpu-h264", "cpu-vpx"]
 # Vulkan Video (NVIDIA, AMD, Intel): zero-CUDA hardware decode via gpu-helper (memfd + dlopen)
-vulkan = ["dep:libloading"]
-# NVIDIA: NVDEC via libcuda/libnvcuvid from the driver (dlopen)
-nvdec = ["dep:libloading"]
+vulkan = []
+# NVIDIA: NVDEC via libcuda/libnvcuvid from the driver (dlopen, explicit opt-in)
+nvdec = []
 # Intel/AMD (and NVIDIA via nvidia-vaapi-driver): VA-API via gpu-helper (memfd + dlopen)
-vaapi = ["dep:libloading"]
-# software fallbacks
-cpu-av1 = ["dep:rav1d"]
-# H.264 on CPU: system libopenh264, dlopen-ed on the first video
-cpu-h264 = ["dep:libloading"]
-# VP8/VP9 on CPU: system libvpx via dlopen
-cpu-vpx = ["dep:libloading"]
+vaapi = []
+# Universal CPU decoder via system libavcodec (dlopen): H.264 High 10/4:2:2/4:4:4, HEVC, VP8/VP9, AV1
+cpu-ffmpeg = []
+# AV1 on CPU: system libdav1d (dlopen)
+cpu-av1 = []
+# H.264 on CPU: system libopenh264 (dlopen)
+cpu-h264 = []
+# VP8/VP9 on CPU: system libvpx (dlopen)
+cpu-vpx = []
 
 [dependencies]
+fdeflate = "0.3"
 gif = { version = "0.13", default-features = false, features = ["raii_no_panic", "std"] }
 libc = "0.2"
-libloading = { version = "0.8", optional = true }
-# Covers: PNG and JPEG straight from their decoders. The image crate on top of them
-# would pull in ICC color management (moxcms), half of the plugin's build time.
-png = "0.18"
-zune-jpeg = "0.5"
 matroska-demuxer = "0.8.1"
-re_mp4 = "0.4.0"
-# AV1 on CPU: dav1d in Rust, asm kernels via nasm (x86_64) / gas (aarch64)
-rav1d = { version = "1.1", optional = true, default-features = false, features = ["asm", "bitdepth_8", "bitdepth_16"] }
+re_mp4 = { path = "vendor/re_mp4" }
+zune-jpeg = "0.5"
 
 [profile.release]
 opt-level = 3
-lto = "thin"
+# "off" disables ThinLocal LTO too (`lto = false` still runs ThinLocal LTO).
+lto = "off"
 codegen-units = 16
 # A panic inside the compositor means a crashed Hyprland. Every C entry point catches
 # panics itself (ffi::guard), so keep unwind, not abort.
@@ -55,16 +54,43 @@ panic = "unwind"
 debug = false
 strip = "symbols"
 
+# GPU helper and codec/container parsers are control-plane / bitstream parsing code;
+# keep core (noshare-cover) and hot pixel/image codecs (zune-jpeg, fdeflate,
+# simd-adler32, weezl) at opt-level = 3 for full SIMD vectorization.
+[profile.release.package.noshare-cover-gpu]
+opt-level = "s"
+codegen-units = 32
+strip = "symbols"
+
+[profile.release.package.vk-core]
+opt-level = "s"
+codegen-units = 32
+strip = "symbols"
+
+[profile.release.package.vk-sys]
+opt-level = "s"
+codegen-units = 32
+
+[profile.release.package.cros-codecs]
+opt-level = "s"
+codegen-units = 32
+
+[profile.release.package.cros-codecs-vaapi]
+opt-level = "s"
+codegen-units = 32
+
+[profile.release.package.cros-libva]
+opt-level = "s"
+codegen-units = 32
+
+[profile.release.package.re_mp4]
+opt-level = 1
+
+[profile.release.package.matroska-demuxer]
+opt-level = 1
+
+[profile.release.package.gif]
+opt-level = 1
+
 [profile.dev]
 panic = "unwind"
-
-[patch.crates-io]
-# cros-codecs 0.0.6 fixes: (1) call dpb.remove_unused() after MMCO and before bump_as_needed
-# so H.264 B-pyramid MMCO=1 streams don't fail with DpbIsFull; (2) dynamic Vec for H.265
-# entry_point_offset_minus1 so >2048p WPP slices (>32 rows) don't panic on fixed [u32; 32].
-cros-codecs = { path = "vendor/cros-codecs" }
-# cros-codecs 0.0.6 pins cros-libva 0.0.12, which doesn't build against
-# libva 2.23+ (new fields in the VP9 encoder) and links libva directly; local copy uses dlopen.
-cros-libva = { path = "vendor/cros-libva" }
-# re_mp4 0.4.0 crashes on MP4 files with PNG cover art in metadata (data type 14)
-re_mp4 = { path = "vendor/re_mp4" }

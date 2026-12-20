@@ -26,14 +26,14 @@
 //! `next_frame_in` has the shim look again shortly, so it picks the cover up as
 //! soon as it lands. Closing doesn't happen there either (see `Retired`).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, TryRecvError};
 use std::time::{Duration, Instant};
 
-use crate::config::{ConfigError, PlayParams, Settings};
-use crate::frame::{Frame, FrameData};
+use crate::config::{ConfigError, GlUuids, PlayParams, Settings};
+use crate::frame::{DRM_FORMAT_NV12, Frame, FrameData};
 use crate::media::{self, Kind, MediaError, Source};
 use crate::notify::Notifier;
 use crate::worker::Worker;
@@ -43,6 +43,9 @@ pub type Opener = fn(&PlayParams, &Settings) -> Result<Box<dyn Source>, MediaErr
 
 /// How often the file of a shown cover is looked at (see `Registry::look`).
 const LOOK_EVERY: Duration = Duration::from_secs(1);
+/// How long an untouched cover waits during active capture before soft-idling its GPU
+/// buffers (e.g. off-workspace or occluded window).
+const SOFT_IDLE_AFTER: Duration = Duration::from_secs(2);
 const EVICT_AFTER: Duration = Duration::from_secs(5);
 /// How long the loader keeps polling a freshly opened source for its first
 /// frame before handing it over anyway (the render path then just polls it).
@@ -53,6 +56,9 @@ const OPENING_STEP: Duration = Duration::from_millis(8);
 /// Per-frame budget that the first capture frame (`wait_first`) may spend waiting
 /// for a cold cover so single-shot screenshots don't see a black box.
 const COLD_OPEN_WAIT: Duration = Duration::from_millis(120);
+const MAX_PREV_IDS: usize = 16;
+const MAX_EVICTED_QUEUE: usize = 256;
+const MAX_RULE_CACHE: usize = 32;
 
 /// What tells one version of a file from the next: its modification time and length.
 type Stamp = (std::time::SystemTime, u64);
@@ -65,6 +71,35 @@ fn stamp_of(path: &std::path::Path) -> Option<Stamp> {
 /// Plain pixels, as opposed to a frame in the decoder's video memory.
 fn in_memory(f: &Frame) -> bool {
     matches!(f.data, FrameData::Cpu(_))
+}
+
+fn is_cpu_nv12(f: &Frame) -> bool {
+    matches!(&f.data, FrameData::Cpu(c) if c.fourcc() == DRM_FORMAT_NV12)
+}
+
+fn push_evicted(queue: &mut VecDeque<u64>, ids: impl IntoIterator<Item = u64>) {
+    for id in ids {
+        if id == 0 {
+            continue;
+        }
+        if queue.len() >= MAX_EVICTED_QUEUE {
+            queue.pop_front();
+        }
+        queue.push_back(id);
+    }
+}
+
+fn retire_cover_state(
+    mut state: State,
+    dmabuf_ids: &mut Vec<u64>,
+    retired: &mut Retired,
+    evicted: &mut VecDeque<u64>,
+) {
+    if let State::Ready(ref mut src) = state {
+        push_evicted(evicted, src.take_evicted_buffers());
+    }
+    push_evicted(evicted, dmabuf_ids.drain(..));
+    retired.state(state);
 }
 
 fn normalize_target(size: (u32, u32)) -> (u32, u32) {
@@ -144,16 +179,33 @@ fn load(
     initial_target: (u32, u32),
     cancel: &AtomicBool,
 ) -> Loaded {
+    let cancelled = || MediaError::Open {
+        path: play.path.display().to_string(),
+        reason: "cancelled".into(),
+    };
+    if cancel.load(Ordering::Relaxed) {
+        return Err(cancelled());
+    }
     let mut src = opener(play, settings)?;
+    // Drop on this loader thread if already cancelled so `Retired` won't spawn a
+    // second `noshare-close` thread just to drop it.
+    if cancel.load(Ordering::Relaxed) {
+        drop(src);
+        return Err(cancelled());
+    }
     if initial_target.0 > 0 && initial_target.1 > 0 {
         src.set_target(initial_target.0, initial_target.1);
     }
     let deadline = Instant::now() + FIRST_FRAME_WAIT;
     loop {
-        if let Some(frame) = src.poll(Instant::now())? {
+        if let Some(frame) = src.wait_first_frame(deadline, cancel)? {
             return Ok((src, Some(frame)));
         }
-        if cancel.load(Ordering::Relaxed) || Instant::now() >= deadline {
+        if cancel.load(Ordering::Relaxed) {
+            drop(src);
+            return Err(cancelled());
+        }
+        if Instant::now() >= deadline {
             return Ok((src, None));
         }
         std::thread::sleep(FIRST_FRAME_STEP);
@@ -171,7 +223,13 @@ enum State {
     },
     Ready(Box<dyn Source>),
     Missing,
-    Failed,
+    /// Open or runtime decode failed. `waiting == true` means the file was changing on
+    /// disk (`written_over`), so `next_frame_in` keeps checking once per second until it
+    /// settles; `waiting == false` is a permanent failure on an unchanged file (`next_frame_in`
+    /// returns `None` so the compositor pump stops polling it).
+    Failed {
+        waiting: bool,
+    },
 }
 
 /// What goes away with a cover or its source, and can take a while: a loader nobody
@@ -193,7 +251,7 @@ impl Retired {
         match state {
             State::Opening { loader, .. } => self.loader(loader),
             State::Ready(src) => self.source(src),
-            State::Missing | State::Failed => {}
+            State::Missing | State::Failed { .. } => {}
         }
     }
 
@@ -251,15 +309,18 @@ struct Want {
 const FULL: (u32, u32) = (u32::MAX, u32::MAX);
 
 impl Want {
-    const STRETCH: Duration = Duration::from_secs(2);
+    const STRETCH: Duration = Duration::from_secs(1);
 
     /// `size` in pixels; a zero side means "at its own size".
+    /// A cold `(0, 0)` before any real window size has been seen leaves `now`/`before`
+    /// unset (still reporting `(0, 0)`) so the first real window size takes effect
+    /// immediately instead of pinning native 4K for `2 * STRETCH`.
     fn add(&mut self, size: (u32, u32), at: Instant) {
-        let size = if size.0 == 0 || size.1 == 0 {
-            FULL
-        } else {
-            size
-        };
+        let zero = size.0 == 0 || size.1 == 0;
+        if zero && self.now == (0, 0) && self.before == (0, 0) {
+            return;
+        }
+        let size = if zero { FULL } else { size };
         let age = self.since.map(|t| at.saturating_duration_since(t));
         match age {
             Some(a) if a < Self::STRETCH => {}
@@ -292,18 +353,24 @@ struct Cover {
     state: State,
     current: Option<Frame>,
     polled_in: u64,
+    pinned_in: u64,
+    pinned_id: u64,
+    pinned_gen: u64,
     last_used: Instant,
+    soft_idled: bool,
     want: Want,
     /// what the source was last told (see `Want::target`)
     target: (u32, u32),
     /// A source of this cover was opened before: the shim may still hold textures of it
     /// under `id`, so the next one gets a new id (see `resolve`).
     had_source: bool,
-    /// The id it was given first. The shim asks by the id it last drew the cover with, and
-    /// on another monitor that frame may have come before one or more new ids. A box asked
-    /// about by any of the earlier ones still shows an earlier picture: it is due now (see
-    /// `next_frame_in`).
-    first_id: u64,
+    /// Exact earlier ids this cover held before newer sources replaced it. The shim asks
+    /// by the id it last drew the cover with, and on another monitor that frame may have
+    /// come before one or more new ids (see `next_frame_in`).
+    prev_ids: Vec<u64>,
+    /// Non-zero DMA-BUF `buffer_id`s emitted by the current source so evicting/replacing
+    /// the cover reports them immediately to the shim.
+    dmabuf_ids: Vec<u64>,
     /// the file as it was before its source began to be opened (see `written_over`)
     stamp: Option<Stamp>,
     /// a newer file seen at the last look; opened once it is the same at the next one
@@ -314,6 +381,21 @@ struct Cover {
 }
 
 impl Cover {
+    fn set_current(&mut self, frame: Frame) {
+        #[cfg(target_os = "linux")]
+        if let FrameData::DmaBuf(ref d) = frame.data
+            && d.buffer != 0
+            && !self.dmabuf_ids.contains(&d.buffer)
+        {
+            const MAX_TRACKED_DMABUFS: usize = 16;
+            if self.dmabuf_ids.len() >= MAX_TRACKED_DMABUFS {
+                self.dmabuf_ids.remove(0);
+            }
+            self.dmabuf_ids.push(d.buffer);
+        }
+        self.current = Some(frame);
+    }
+
     fn look_due(&self, now: Instant) -> bool {
         !matches!(self.state, State::Opening { .. }) && now >= self.look_at
     }
@@ -347,14 +429,48 @@ pub struct CoverView<'a> {
     pub frame: &'a Frame,
 }
 
+struct RuleCacheEntry {
+    path: Option<String>,
+    speed: Option<String>,
+    looped: Option<String>,
+    fps: Option<String>,
+    play: PlayParams,
+}
+
+fn effective_settings_from(
+    settings: Option<&Settings>,
+    nv12_mods: &[u64],
+    gl_uuids: Option<&GlUuids>,
+) -> Settings {
+    let mut s = settings.cloned().unwrap_or_default();
+    if s.nv12_mods.is_empty() && !nv12_mods.is_empty() {
+        s.nv12_mods = nv12_mods.to_vec();
+    }
+    if s.gl_uuids.is_none() && gl_uuids.is_some() {
+        s.gl_uuids = gl_uuids.cloned();
+    }
+    s
+}
+
 pub struct Registry {
     settings: Option<Settings>,
+    nv12_mods: Vec<u64>,
+    gl_uuids: Option<GlUuids>,
     /// Cached default `PlayParams` so `resolve_rule` avoids cloning `PathBuf` on every frame.
     default_play: PlayParams,
+    /// Bounded cache of `(rule_path, rule_speed, rule_loop) -> PlayParams` cleared on
+    /// `set_settings`, eliminating per-frame heap allocations and `getenv("HOME")` on the
+    /// render loop for windows with rule overrides.
+    rule_cache: Vec<RuleCacheEntry>,
     epoch: u64,
     covers: HashMap<PlayParams, Cover>,
     next_id: u64,
     frame_no: u64,
+    /// Frames handed out during the current render frame, pinned until `end_frame()` so
+    /// FFI pointers/fds remain valid even if a cover is updated or refused mid-frame.
+    frame_pins: Vec<Frame>,
+    /// Evicted DMA-BUF `buffer_id`s queued for `take_evicted_buffers`.
+    evicted_buffers: VecDeque<u64>,
     wait_first: bool,
     wait_deadline: Option<Instant>,
     notifier: Notifier,
@@ -372,11 +488,16 @@ impl Registry {
     pub fn with_opener(opener: Opener) -> Self {
         Self {
             settings: None,
+            nv12_mods: Vec::new(),
+            gl_uuids: None,
             default_play: Settings::default().default_play(),
+            rule_cache: Vec::new(),
             epoch: 0,
             covers: HashMap::new(),
             next_id: 1,
             frame_no: 0,
+            frame_pins: Vec::new(),
+            evicted_buffers: VecDeque::new(),
             wait_first: false,
             wait_deadline: None,
             notifier: Notifier::default(),
@@ -389,8 +510,16 @@ impl Registry {
         self.epoch
     }
 
+    fn effective_settings(&self) -> Settings {
+        effective_settings_from(
+            self.settings.as_ref(),
+            &self.nv12_mods,
+            self.gl_uuids.as_ref(),
+        )
+    }
+
     pub fn settings(&self) -> Settings {
-        self.settings.clone().unwrap_or_default()
+        self.effective_settings()
     }
 
     /// The default cover's parameters (no window rules applied).
@@ -402,16 +531,53 @@ impl Registry {
         &mut self.notifier
     }
 
+    /// Record DRM format modifiers supported by the compositor for 2-plane NV12 (`R8` +
+    /// `GR88`) DMA-BUF import. Preserved across subsequent `set_settings` calls.
+    pub fn set_nv12_modifiers(&mut self, mods: Vec<u64>) {
+        if self.nv12_mods == mods {
+            return;
+        }
+        self.nv12_mods = mods.clone();
+        if let Some(s) = self.settings.as_mut() {
+            s.nv12_mods = mods;
+        }
+    }
+
+    /// Record OpenGL context driver and device UUIDs for Vulkan-to-GL `OPAQUE_FD` NV12
+    /// interop. Preserved across subsequent `set_settings` calls.
+    pub fn set_gl_uuids(&mut self, driver: [u8; 16], devices: Vec<[u8; 16]>) {
+        let next = Some(GlUuids { driver, devices });
+        if self.gl_uuids == next {
+            return;
+        }
+        self.gl_uuids = next.clone();
+        if let Some(s) = self.settings.as_mut() {
+            s.gl_uuids = next;
+        }
+    }
+
     /// New global settings. If they changed, reset everything without opening any files:
     /// covers are opened lazily on the first capture frame.
-    pub fn set_settings(&mut self, settings: Settings, error: Option<ConfigError>) {
+    pub fn set_settings(&mut self, mut settings: Settings, error: Option<ConfigError>) {
+        if settings.nv12_mods.is_empty() && !self.nv12_mods.is_empty() {
+            settings.nv12_mods = self.nv12_mods.clone();
+        }
+        if settings.gl_uuids.is_none() && self.gl_uuids.is_some() {
+            settings.gl_uuids = self.gl_uuids.clone();
+        }
         if self.settings.as_ref() == Some(&settings) {
             return;
         }
         // sources are closed and loaders parked off the render path (see `Retired`)
-        for (_, cover) in std::mem::take(&mut self.covers) {
-            self.retired.state(cover.state);
+        for (_, mut cover) in std::mem::take(&mut self.covers) {
+            retire_cover_state(
+                cover.state,
+                &mut cover.dmabuf_ids,
+                &mut self.retired,
+                &mut self.evicted_buffers,
+            );
         }
+        self.rule_cache.clear();
         self.default_play = settings.default_play();
         self.settings = Some(settings);
         self.epoch += 1;
@@ -422,6 +588,7 @@ impl Registry {
     }
 
     pub fn begin_frame(&mut self) {
+        self.frame_pins.clear();
         self.frame_no += 1;
         self.retired.reap();
     }
@@ -436,25 +603,88 @@ impl Registry {
     }
 
     /// Resolve a window's cover directly from optional rule overrides, borrowing
-    /// `default_play` without cloning `PathBuf` when no overrides are set.
+    /// `default_play` (or a cached rule `PlayParams`) with zero per-frame heap allocations.
     /// Returns `Ok(view)` when a frame is ready, or `Err(cover_id)` otherwise.
     pub fn resolve_rule(
         &mut self,
         rule_path: Option<&str>,
         rule_speed: Option<&str>,
         rule_loop: Option<&str>,
+        rule_fps: Option<&str>,
         size: (u32, u32),
         now: Instant,
     ) -> Result<CoverView<'_>, u64> {
-        let has_override = |v: Option<&str>| v.map(str::trim).is_some_and(|s| !s.is_empty());
-        if !has_override(rule_path) && !has_override(rule_speed) && !has_override(rule_loop) {
+        fn norm(v: Option<&str>) -> Option<&str> {
+            v.map(str::trim).filter(|s| !s.is_empty())
+        }
+        let rule_path = norm(rule_path);
+        let rule_speed = norm(rule_speed);
+        let rule_loop = norm(rule_loop);
+        let rule_fps = norm(rule_fps);
+        if rule_path.is_none() && rule_speed.is_none() && rule_loop.is_none() && rule_fps.is_none()
+        {
             return self.resolve_default(size, now);
         }
-        let play = self
-            .default_play
-            .clone()
-            .with_rule(rule_path, rule_speed, rule_loop);
-        self.resolve_entry(&play, size, now)
+        let idx = if let Some(pos) = self.rule_cache.iter().position(|e| {
+            e.path.as_deref() == rule_path
+                && e.speed.as_deref() == rule_speed
+                && e.looped.as_deref() == rule_loop
+                && e.fps.as_deref() == rule_fps
+        }) {
+            pos
+        } else {
+            let (play, warn) = self
+                .default_play
+                .clone()
+                .with_rule_full(rule_path, rule_speed, rule_loop, rule_fps);
+            if let Some(msg) = warn {
+                self.notifier.push(msg);
+            }
+            if self.rule_cache.len() >= MAX_RULE_CACHE {
+                self.rule_cache.remove(0);
+            }
+            self.rule_cache.push(RuleCacheEntry {
+                path: rule_path.map(str::to_owned),
+                speed: rule_speed.map(str::to_owned),
+                looped: rule_loop.map(str::to_owned),
+                fps: rule_fps.map(str::to_owned),
+                play,
+            });
+            self.rule_cache.len() - 1
+        };
+        if self.rule_cache[idx].play.path.as_os_str().is_empty() {
+            return Err(0);
+        }
+        if !self.covers.contains_key(&self.rule_cache[idx].play) {
+            let play = self.rule_cache[idx].play.clone();
+            self.start(&play, size, now);
+        }
+        if self
+            .covers
+            .get(&self.rule_cache[idx].play)
+            .is_some_and(|c| c.look_due(now))
+        {
+            let play = self.rule_cache[idx].play.clone();
+            self.look(&play, now);
+        }
+        finish_resolve(
+            &mut self.covers,
+            &mut self.retired,
+            &mut self.notifier,
+            &mut self.next_id,
+            &mut self.frame_pins,
+            &mut self.evicted_buffers,
+            self.opener,
+            self.settings.as_ref(),
+            &self.nv12_mods,
+            self.gl_uuids.as_ref(),
+            self.frame_no,
+            self.wait_first,
+            &mut self.wait_deadline,
+            &self.rule_cache[idx].play,
+            size,
+            now,
+        )
     }
 
     /// Cover for a window. `None` means nothing to draw (no file, error, no frame yet).
@@ -489,8 +719,12 @@ impl Registry {
             &mut self.retired,
             &mut self.notifier,
             &mut self.next_id,
+            &mut self.frame_pins,
+            &mut self.evicted_buffers,
             self.opener,
             self.settings.as_ref(),
+            &self.nv12_mods,
+            self.gl_uuids.as_ref(),
             self.frame_no,
             self.wait_first,
             &mut self.wait_deadline,
@@ -519,8 +753,12 @@ impl Registry {
             &mut self.retired,
             &mut self.notifier,
             &mut self.next_id,
+            &mut self.frame_pins,
+            &mut self.evicted_buffers,
             self.opener,
             self.settings.as_ref(),
+            &self.nv12_mods,
+            self.gl_uuids.as_ref(),
             self.frame_no,
             self.wait_first,
             &mut self.wait_deadline,
@@ -574,21 +812,24 @@ impl Registry {
             false
         };
         let initial_target = normalize_target(cover.want.target());
-        let loader = Loader::spawn(
-            self.opener,
-            play.clone(),
-            self.settings.clone().unwrap_or_default(),
-            initial_target,
-        );
-        let old = std::mem::replace(
-            &mut cover.state,
-            State::Opening {
-                loader,
-                retry,
-                loaded_target: initial_target,
-            },
-        );
-        self.retired.state(old);
+        let open_settings = self.effective_settings();
+        let loader = Loader::spawn(self.opener, play.clone(), open_settings, initial_target);
+        if let Some(cover) = self.covers.get_mut(play) {
+            let old = std::mem::replace(
+                &mut cover.state,
+                State::Opening {
+                    loader,
+                    retry,
+                    loaded_target: initial_target,
+                },
+            );
+            retire_cover_state(
+                old,
+                &mut cover.dmabuf_ids,
+                &mut self.retired,
+                &mut self.evicted_buffers,
+            );
+        }
     }
 
     /// Start opening a cover ahead of time: a window just got a rule with it,
@@ -610,7 +851,7 @@ impl Registry {
     fn start(&mut self, play: &PlayParams, size: (u32, u32), now: Instant) {
         let id = self.next_id;
         self.next_id += 1;
-        let settings = self.settings.clone().unwrap_or_default();
+        let settings = self.effective_settings();
         // the file as it is before the loader thread can read it (see `Cover::written_over`)
         let stamp = stamp_of(&play.path);
         let initial_target = normalize_target(size);
@@ -626,11 +867,16 @@ impl Registry {
                 state,
                 current: None,
                 polled_in: 0,
+                pinned_in: 0,
+                pinned_id: 0,
+                pinned_gen: 0,
                 last_used: now,
+                soft_idled: false,
                 want: Want::default(),
                 target: (0, 0),
                 had_source: false,
-                first_id: id,
+                prev_ids: Vec::new(),
+                dmabuf_ids: Vec::new(),
                 stamp,
                 changed: None,
                 look_at: now + LOOK_EVERY,
@@ -639,6 +885,7 @@ impl Registry {
     }
 
     /// The id of the cover with these parameters, also while it has no frame yet.
+    #[cfg(test)]
     pub fn id_of(&self, play: &PlayParams) -> Option<u64> {
         self.covers.get(play).map(|c| c.id)
     }
@@ -657,6 +904,39 @@ impl Registry {
         }
     }
 
+    /// The shim couldn't draw a CPU NV12 frame for cover `id` (e.g. HDR target or
+    /// unsupported GLES3 shader path): drop it and have the source emit packed BGRA/XRGB.
+    pub fn refuse_cpu_nv12(&mut self, id: u64) {
+        let Some(cover) = self.covers.values_mut().find(|c| c.id == id) else {
+            return;
+        };
+        if let State::Ready(src) = &mut cover.state {
+            src.refuse_cpu_nv12();
+        }
+        if cover.current.as_ref().is_some_and(is_cpu_nv12) {
+            cover.current = None;
+        }
+    }
+
+    /// Drain DMA-BUF `buffer_id`s whose backing buffers have been destroyed or trimmed
+    /// (from live sources and evicted/replaced covers) into `out`.
+    pub fn take_evicted_buffers(&mut self, out: &mut [u64]) -> usize {
+        for cover in self.covers.values_mut() {
+            if let State::Ready(src) = &mut cover.state {
+                push_evicted(&mut self.evicted_buffers, src.take_evicted_buffers());
+            }
+        }
+        let mut written = 0;
+        for slot in out.iter_mut() {
+            let Some(id) = self.evicted_buffers.pop_front() else {
+                break;
+            };
+            *slot = id;
+            written += 1;
+        }
+        written
+    }
+
     /// When cover `id` will have something new to show: zero if it has it now. The shim
     /// asks this about every cover on a captured monitor and repaints by it instead of at
     /// a fixed rate. A cover whose picture doesn't change by itself (a still, a video that
@@ -666,11 +946,7 @@ impl Registry {
     /// is on a monitor not drawn since then, so it shows an earlier picture, and its repaint
     /// draws the current one under the current id. `None`: no such cover.
     pub fn next_frame_in(&mut self, id: u64, now: Instant) -> Option<Duration> {
-        // Ids come from one counter for all covers: between a cover's first id and its
-        // current one there are other covers' ids. The cover that has the id now is the one
-        // asked about.
-        let now_has = self.covers.values().any(|c| c.id == id);
-        let asked = |c: &Cover| c.id == id || (!now_has && (c.first_id..c.id).contains(&id));
+        let asked = |c: &Cover| c.id == id || c.prev_ids.contains(&id);
         let (play, cover) = self.covers.iter().find(|(_, c)| asked(c))?;
         if cover.look_due(now) {
             let play = play.clone();
@@ -679,45 +955,67 @@ impl Registry {
         let cover = self.covers.values_mut().find(|c| asked(c))?;
         // the shim asks about what is on a captured monitor: shown, on a still one too
         cover.last_used = now;
+        cover.soft_idled = false;
         if cover.id != id {
             return Some(Duration::ZERO);
         }
         let look = cover.look_at.saturating_duration_since(now);
-        Some(match &mut cover.state {
+        match &mut cover.state {
             // picked up by the next resolve; until then look again shortly
-            State::Opening { loader, .. } => {
-                if loader.finished() {
-                    Duration::ZERO
-                } else {
-                    OPENING_STEP
-                }
-            }
-            State::Ready(src) => src.next_frame_in(now).map_or(look, |next| next.min(look)),
-            State::Missing | State::Failed => look,
-        })
+            State::Opening { loader, .. } => Some(if loader.finished() {
+                Duration::ZERO
+            } else {
+                OPENING_STEP
+            }),
+            State::Ready(src) => Some(src.next_frame_in(now).map_or(look, |next| next.min(look))),
+            State::Missing | State::Failed { waiting: true } => Some(look),
+            // Permanent open/decode failure on an unchanged file: tell the pump to stop
+            // polling so failed covers never spin Hyprland's render loop.
+            State::Failed { waiting: false } => None,
+        }
     }
 
-    /// End of frame: reset first-frame wait and close covers nobody has shown for a while.
+    /// End of frame: release frame pins, reset first-frame wait, soft-idle off-workspace
+    /// covers untouched for >2s, and close covers nobody has shown for >5s.
     pub fn end_frame(&mut self, now: Instant) {
+        self.frame_pins.clear();
         self.wait_first = false;
         self.wait_deadline = None;
         self.evict_stale(now);
     }
 
     fn evict_stale(&mut self, now: Instant) {
-        let old = |c: &Cover| now.saturating_duration_since(c.last_used) >= EVICT_AFTER;
-        if !self.covers.values().any(old) {
-            return;
+        let mut stale = Vec::new();
+        for (play, cover) in &mut self.covers {
+            let age = now.saturating_duration_since(cover.last_used);
+            if age >= EVICT_AFTER {
+                stale.push(play.clone());
+            } else if play.looped && !cover.soft_idled && age >= SOFT_IDLE_AFTER {
+                // Only soft-idle looped covers: a non-looped cover whose video already
+                // ended only has its final frame in `cover.current` (its worker exited),
+                // so clearing it here would turn the cover permanently black if shown
+                // again before `EVICT_AFTER`. Non-looped sources already drop/self-idle
+                // on their own and still evict at `EVICT_AFTER`.
+                // Drop held DMA-BUF frame first so its release callback runs before
+                // `idle(true)` trims the decoder's output ring.
+                if !cover.current.as_ref().is_some_and(in_memory) {
+                    cover.current = None;
+                }
+                if let State::Ready(src) = &mut cover.state {
+                    src.idle(true);
+                    push_evicted(&mut self.evicted_buffers, src.take_evicted_buffers());
+                }
+                cover.soft_idled = true;
+            }
         }
-        let stale: Vec<PlayParams> = self
-            .covers
-            .iter()
-            .filter(|(_, c)| old(c))
-            .map(|(play, _)| play.clone())
-            .collect();
         for play in stale {
-            if let Some(cover) = self.covers.remove(&play) {
-                self.retired.state(cover.state);
+            if let Some(mut cover) = self.covers.remove(&play) {
+                retire_cover_state(
+                    cover.state,
+                    &mut cover.dmabuf_ids,
+                    &mut self.retired,
+                    &mut self.evicted_buffers,
+                );
             }
         }
     }
@@ -727,9 +1025,15 @@ impl Registry {
     /// background load/close workers still remain.
     pub fn gc(&mut self, force: bool, now: Instant) -> bool {
         if force {
+            self.frame_pins.clear();
             if !self.covers.is_empty() {
-                for (_, cover) in std::mem::take(&mut self.covers) {
-                    self.retired.state(cover.state);
+                for (_, mut cover) in std::mem::take(&mut self.covers) {
+                    retire_cover_state(
+                        cover.state,
+                        &mut cover.dmabuf_ids,
+                        &mut self.retired,
+                        &mut self.evicted_buffers,
+                    );
                 }
                 self.epoch += 1;
             }
@@ -760,8 +1064,12 @@ fn finish_resolve<'a>(
     retired: &mut Retired,
     notifier: &mut Notifier,
     next_id: &mut u64,
+    frame_pins: &mut Vec<Frame>,
+    evicted_buffers: &mut VecDeque<u64>,
     opener: Opener,
     settings: Option<&Settings>,
+    nv12_mods: &[u64],
+    gl_uuids: Option<&GlUuids>,
     frame_no: u64,
     wait_first: bool,
     wait_deadline: &mut Option<Instant>,
@@ -773,6 +1081,7 @@ fn finish_resolve<'a>(
         return Err(0);
     };
     cover.last_used = now;
+    cover.soft_idled = false;
     cover.want.add(size, now);
 
     if let State::Opening {
@@ -811,6 +1120,10 @@ fn finish_resolve<'a>(
                 // after an earlier one it gets a new id. The id changes only here, with
                 // the picture: the shim asks about the cover by the id it last drew.
                 if cover.had_source {
+                    if cover.prev_ids.len() >= MAX_PREV_IDS {
+                        cover.prev_ids.remove(0);
+                    }
+                    cover.prev_ids.push(cover.id);
                     cover.id = *next_id;
                     *next_id += 1;
                     // the earlier picture, until the first frame is there, under a
@@ -821,7 +1134,7 @@ fn finish_resolve<'a>(
                 }
                 cover.had_source = true;
                 if let Some(f) = frame {
-                    cover.current = Some(f);
+                    cover.set_current(f);
                 }
                 Some(State::Ready(src))
             }
@@ -837,23 +1150,28 @@ fn finish_resolve<'a>(
             // it is first asked for, and a file may change again while it is opened.
             Ok(Err(_)) if cover.written_over(&play.path) => {
                 cover.wait_for_the_file(now);
-                Some(State::Failed)
+                Some(State::Failed { waiting: true })
             }
             Ok(Err(e)) => {
                 notifier.push(format!("noshare-cover: {e}"));
                 cover.current = None; // of the file's earlier version
-                Some(State::Failed)
+                cover.look_at = now + LOOK_EVERY;
+                Some(State::Failed { waiting: false })
             }
             Err(RecvTimeoutError::Disconnected) => {
                 notifier.push(String::from(
                     "noshare-cover: failed to start the cover loader",
                 ));
                 cover.current = None;
-                Some(State::Failed)
+                cover.look_at = now + LOOK_EVERY;
+                Some(State::Failed { waiting: false })
             }
         };
         if let Some(state) = next {
-            cover.state = state; // drops the loader, its thread has finished
+            // Retire the finished Loader rather than dropping it inline so the render
+            // thread never blocks in pthread_join while `noshare-open` unwinds its stack.
+            let old = std::mem::replace(&mut cover.state, state);
+            retired.state(old);
         }
     }
 
@@ -880,12 +1198,8 @@ fn finish_resolve<'a>(
         if !cover.current.as_ref().is_some_and(in_memory) {
             cover.current = None;
         }
-        let loader = Loader::spawn(
-            opener,
-            play.clone(),
-            settings.cloned().unwrap_or_default(),
-            target,
-        );
+        let open_settings = effective_settings_from(settings, nv12_mods, gl_uuids);
+        let loader = Loader::spawn(opener, play.clone(), open_settings, target);
         let old = std::mem::replace(
             &mut cover.state,
             State::Opening {
@@ -894,7 +1208,7 @@ fn finish_resolve<'a>(
                 loaded_target: target,
             },
         );
-        retired.state(old);
+        retire_cover_state(old, &mut cover.dmabuf_ids, retired, evicted_buffers);
     }
 
     if let State::Ready(src) = &mut cover.state {
@@ -902,27 +1216,37 @@ fn finish_resolve<'a>(
         if cover.polled_in != frame_no {
             cover.polled_in = frame_no;
             match src.poll(now) {
-                Ok(Some(f)) => cover.current = Some(f),
+                Ok(Some(f)) => cover.set_current(f),
                 Ok(None) => {}
                 Err(e) => {
-                    let old = std::mem::replace(&mut cover.state, State::Failed);
-                    retired.state(old);
                     // a video reads its file as it plays: one written over in place
                     // breaks it, and that is no error of the new file's
-                    if cover.written_over(&play.path) {
+                    let waiting = cover.written_over(&play.path);
+                    let old = std::mem::replace(&mut cover.state, State::Failed { waiting });
+                    retire_cover_state(old, &mut cover.dmabuf_ids, retired, evicted_buffers);
+                    if waiting {
                         cover.wait_for_the_file(now);
                     } else {
                         notifier.push(format!("noshare-cover: {e}"));
                         cover.current = None;
+                        cover.look_at = now + LOOK_EVERY;
                     }
                 }
             }
         }
     }
 
-    let Some(cover) = covers.get(play) else {
-        return Err(0);
-    };
+    if let Some(frame) = &cover.current
+        && (cover.pinned_in != frame_no
+            || cover.pinned_id != cover.id
+            || cover.pinned_gen != frame.generation)
+    {
+        frame_pins.push(frame.clone());
+        cover.pinned_in = frame_no;
+        cover.pinned_id = cover.id;
+        cover.pinned_gen = frame.generation;
+    }
+
     match &cover.current {
         Some(frame) => Ok(CoverView {
             id: cover.id,
@@ -1220,6 +1544,7 @@ mod tests {
             path: path.into(),
             speed: 1.0,
             looped: true,
+            max_fps: 0,
         }
     }
 
@@ -1394,7 +1719,11 @@ mod tests {
         assert!(r.notifier().pop().is_some(), "reported");
         let id = r.id_of(&p).unwrap();
         let t = Instant::now();
-        assert!(r.next_frame_in(id, t).is_some_and(|d| d > Duration::ZERO));
+        assert_eq!(
+            r.next_frame_in(id, t),
+            None,
+            "permanent failure stops pump polling"
+        );
 
         std::fs::write(&file, b"whole picture").unwrap();
         r.next_frame_in(id, t + LOOK_EVERY);
@@ -1607,7 +1936,10 @@ mod tests {
         std::fs::write(&file, b"green, half written").unwrap();
         assert_eq!(frame(&mut r, t), Some(b'r'), "the picture stays");
         assert!(r.notifier().pop().is_none(), "not reported");
-        assert!(matches!(r.covers[&p].state, State::Failed));
+        assert!(matches!(
+            r.covers[&p].state,
+            State::Failed { waiting: true }
+        ));
         // still being written at the next look, done at the one after: opened at the third
         frame(&mut r, t);
         std::fs::write(&file, b"green").unwrap();
@@ -2239,5 +2571,283 @@ mod tests {
         assert_eq!(v3.frame.data.size(), (64, 48));
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn evicted_cover_id_between_reopened_ids_returns_none() {
+        let dir = scratch("id-collision");
+        let file = dir.join("a.png");
+        std::fs::write(&file, b"red").unwrap();
+        let a = play(file.to_str().unwrap());
+        let b = play("/other-evicted");
+
+        let mut r = reg();
+        settle(&mut r, &a).expect("a loaded");
+        let a_id1 = r.id_of(&a).unwrap();
+        settle(&mut r, &b).expect("b loaded");
+        let b_id = r.id_of(&b).unwrap();
+
+        let t0 = Instant::now();
+        // Replace A on disk so A gets a new id > b_id.
+        std::fs::write(&file, b"green").unwrap();
+        r.next_frame_in(a_id1, t0 + LOOK_EVERY);
+        r.next_frame_in(a_id1, t0 + LOOK_EVERY * 2);
+        assert!(loaded(&r, &a));
+        r.begin_frame();
+        assert!(r.resolve(&a, (0, 0), t0 + LOOK_EVERY * 2).is_some());
+        let a_id2 = r.id_of(&a).unwrap();
+        assert!(a_id1 < b_id && b_id < a_id2, "{a_id1} {b_id} {a_id2}");
+
+        // Evict B while keeping A alive.
+        let t_evict = t0 + EVICT_AFTER * 2;
+        r.begin_frame();
+        assert!(r.resolve(&a, (0, 0), t_evict).is_some());
+        r.end_frame(t_evict);
+        assert_eq!(r.len(), 1);
+        assert!(r.id_of(&b).is_none());
+
+        // B's evicted id must NOT collide with A's earlier id history!
+        assert_eq!(r.next_frame_in(b_id, t_evict), None);
+        // A's own earlier id still triggers an immediate repaint on stale monitors.
+        assert_eq!(r.next_frame_in(a_id1, t_evict), Some(Duration::ZERO));
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn cold_zero_target_does_not_pin_full_size() {
+        let t = Instant::now();
+        let mut w = Want::default();
+        w.add((0, 0), t);
+        assert_eq!(w.target(), (0, 0));
+        // First real window size takes effect immediately instead of waiting 2*STRETCH.
+        w.add((640, 360), t + Duration::from_millis(16));
+        assert_eq!(w.target(), (640, 360));
+    }
+
+    #[test]
+    fn soft_idle_refuse_cpu_nv12_and_evicted_buffers() {
+        static SOFT_IDLE_CALLS: AtomicUsize = AtomicUsize::new(0);
+        static CPU_NV12_REFUSED: AtomicBool = AtomicBool::new(false);
+
+        struct Tracked {
+            evicted: Vec<u64>,
+        }
+        impl Source for Tracked {
+            fn kind(&self) -> Kind {
+                Kind::Video
+            }
+            fn poll(&mut self, _: Instant) -> Result<Option<Frame>, MediaError> {
+                Ok(Some(pixel(1, 42)))
+            }
+            fn refuse_cpu_nv12(&mut self) {
+                CPU_NV12_REFUSED.store(true, Ordering::SeqCst);
+            }
+            fn idle(&mut self, soft: bool) {
+                if soft {
+                    SOFT_IDLE_CALLS.fetch_add(1, Ordering::SeqCst);
+                    self.evicted.extend([101, 102, 103]);
+                }
+            }
+            fn take_evicted_buffers(&mut self) -> Vec<u64> {
+                std::mem::take(&mut self.evicted)
+            }
+        }
+        fn open_tracked(_: &PlayParams, _: &Settings) -> Result<Box<dyn Source>, MediaError> {
+            Ok(Box::new(Tracked {
+                evicted: Vec::new(),
+            }))
+        }
+
+        let mut r = Registry::with_opener(open_tracked);
+        r.set_nv12_modifiers(vec![0x1234, 0x5678]);
+        r.set_settings(defaults(), None);
+        assert_eq!(r.settings().nv12_mods, vec![0x1234, 0x5678]);
+        // Setting identical config preserves nv12_mods without bumping epoch.
+        let epoch = r.epoch();
+        r.set_settings(defaults(), None);
+        assert_eq!(r.epoch(), epoch);
+
+        let p = play("/tracked");
+        settle(&mut r, &p).expect("tracked loaded");
+        let id = r.id_of(&p).unwrap();
+
+        r.refuse_cpu_nv12(id);
+        assert!(CPU_NV12_REFUSED.load(Ordering::SeqCst));
+
+        let t0 = Instant::now();
+        r.begin_frame();
+        assert!(r.resolve(&p, (320, 180), t0).is_some());
+        r.end_frame(t0);
+        assert_eq!(SOFT_IDLE_CALLS.load(Ordering::SeqCst), 0);
+
+        // Untouched for >= SOFT_IDLE_AFTER (2s) triggers soft-idle once and queues evicted ids.
+        r.end_frame(t0 + SOFT_IDLE_AFTER);
+        assert_eq!(SOFT_IDLE_CALLS.load(Ordering::SeqCst), 1);
+        r.end_frame(t0 + SOFT_IDLE_AFTER + Duration::from_millis(500));
+        assert_eq!(SOFT_IDLE_CALLS.load(Ordering::SeqCst), 1);
+
+        let mut buf = [0u64; 2];
+        assert_eq!(r.take_evicted_buffers(&mut buf), 2);
+        assert_eq!(buf, [101, 102]);
+        assert_eq!(r.take_evicted_buffers(&mut buf), 1);
+        assert_eq!(buf[0], 103);
+        assert_eq!(r.take_evicted_buffers(&mut buf), 0);
+
+        // Resolving again clears soft_idled so another 2s pause triggers soft-idle again.
+        let t1 = t0 + SOFT_IDLE_AFTER + Duration::from_secs(1);
+        r.begin_frame();
+        assert!(r.resolve(&p, (320, 180), t1).is_some());
+        r.end_frame(t1);
+        r.end_frame(t1 + SOFT_IDLE_AFTER);
+        assert_eq!(SOFT_IDLE_CALLS.load(Ordering::SeqCst), 2);
+
+        // Non-looped cover must NOT soft-idle at 2s (preserves final frame until 5s eviction).
+        let once = PlayParams {
+            path: "/tracked-once".into(),
+            speed: 1.0,
+            looped: false,
+            max_fps: 0,
+        };
+        settle(&mut r, &once).expect("non-looped tracked loaded");
+        let t2 = t1 + SOFT_IDLE_AFTER + Duration::from_secs(1);
+        r.begin_frame();
+        assert!(r.resolve(&once, (320, 180), t2).is_some());
+        r.end_frame(t2);
+        let calls_before = SOFT_IDLE_CALLS.load(Ordering::SeqCst);
+        r.end_frame(t2 + SOFT_IDLE_AFTER);
+        assert_eq!(SOFT_IDLE_CALLS.load(Ordering::SeqCst), calls_before);
+        // Still evicts cleanly at EVICT_AFTER.
+        r.end_frame(t2 + EVICT_AFTER);
+        assert!(r.id_of(&once).is_none());
+    }
+
+    #[test]
+    fn set_gl_uuids_persists_across_set_settings() {
+        let mut r = Registry::with_opener(opener);
+        let driver = [0xAA; 16];
+        let devices = vec![[0x11; 16], [0x22; 16]];
+        r.set_gl_uuids(driver, devices.clone());
+        let expected = Some(GlUuids {
+            driver,
+            devices: devices.clone(),
+        });
+        assert_eq!(r.settings().gl_uuids, expected);
+
+        r.set_settings(defaults(), None);
+        assert_eq!(r.settings().gl_uuids, expected);
+        let epoch = r.epoch();
+        // Identical config does not bump epoch when gl_uuids is preserved.
+        r.set_settings(defaults(), None);
+        assert_eq!(r.epoch(), epoch);
+        // Identical gl_uuids is a no-op; updating after set_settings updates live settings.
+        r.set_gl_uuids(driver, devices);
+        let next_driver = [0xBB; 16];
+        r.set_gl_uuids(next_driver, vec![[0x33; 16]]);
+        assert_eq!(
+            r.settings().gl_uuids,
+            Some(GlUuids {
+                driver: next_driver,
+                devices: vec![[0x33; 16]],
+            })
+        );
+    }
+
+    #[test]
+    fn rule_cache_reuses_entries_and_invalidates_on_set_settings() {
+        let mut r = reg();
+        let now = Instant::now();
+        r.begin_frame();
+        // Whitespace-only overrides hit default path and do not populate rule_cache.
+        let _ = r.resolve_rule(Some("  "), None, Some(""), Some(" "), (0, 0), now);
+        assert!(r.rule_cache.is_empty());
+
+        // Repeated calls with same (or differently padded) override reuse one cached entry.
+        let _ = r.resolve_rule(Some("/rule-a"), Some("2.0"), None, Some("30"), (0, 0), now);
+        let _ = r.resolve_rule(
+            Some(" /rule-a "),
+            Some("2.0 "),
+            None,
+            Some(" 30 "),
+            (0, 0),
+            now,
+        );
+        assert_eq!(r.rule_cache.len(), 1);
+        assert_eq!(r.rule_cache[0].play.speed, 2.0);
+        assert!(r.rule_cache[0].play.looped);
+        assert_eq!(r.rule_cache[0].play.max_fps, 30);
+
+        // Invalid rule_fps warns once and falls back to global max_fps.
+        let _ = r.resolve_rule(Some("/rule-b"), None, None, Some("nope"), (0, 0), now);
+        assert_eq!(r.rule_cache[1].play.max_fps, 0);
+        assert!(
+            r.notifier()
+                .pop()
+                .is_some_and(|m| m.contains("invalid rule fps"))
+        );
+
+        // Changing global settings invalidates rule_cache so inherited fields update.
+        r.set_settings(
+            Settings {
+                looped: false,
+                max_fps: 24,
+                ..defaults()
+            },
+            None,
+        );
+        assert!(r.rule_cache.is_empty());
+        r.begin_frame();
+        let _ = r.resolve_rule(Some("/rule-a"), Some("2.0"), None, None, (0, 0), now);
+        assert_eq!(r.rule_cache.len(), 1);
+        assert!(!r.rule_cache[0].play.looped);
+        assert_eq!(r.rule_cache[0].play.max_fps, 24);
+
+        // Cache stays bounded at MAX_RULE_CACHE.
+        for i in 0..(MAX_RULE_CACHE + 8) {
+            let p = format!("/rule-{i}");
+            let _ = r.resolve_rule(Some(&p), None, None, None, (0, 0), now);
+        }
+        assert_eq!(r.rule_cache.len(), MAX_RULE_CACHE);
+    }
+
+    #[test]
+    fn failed_cover_returns_none_from_next_frame_in() {
+        let mut r = reg();
+        let bad = play("/bad");
+        assert!(settle(&mut r, &bad).is_none());
+        let bad_id = r.id_of(&bad).unwrap();
+        let now = Instant::now();
+        assert_eq!(r.next_frame_in(bad_id, now), None);
+
+        // Runtime failure on an unchanged source also returns None from next_frame_in
+        // (isolated opener so it does not touch `Sticky`'s shared `CLOSED` counter).
+        struct RuntimeFail(u64);
+        impl Source for RuntimeFail {
+            fn kind(&self) -> Kind {
+                Kind::Video
+            }
+            fn poll(&mut self, _: Instant) -> Result<Option<Frame>, MediaError> {
+                self.0 += 1;
+                if self.0 > 1 {
+                    return Err(MediaError::Video {
+                        path: "/runtime-fail".into(),
+                        reason: "broke".into(),
+                    });
+                }
+                Ok(Some(pixel(1, 0)))
+            }
+        }
+        fn open_runtime_fail(_: &PlayParams, _: &Settings) -> Result<Box<dyn Source>, MediaError> {
+            Ok(Box::new(RuntimeFail(0)))
+        }
+        let mut r2 = Registry::with_opener(open_runtime_fail);
+        r2.set_settings(defaults(), None);
+        let fails = play("/runtime-fail");
+        r2.warm(&fails, now);
+        assert!(loaded(&r2, &fails));
+        r2.begin_frame();
+        assert!(r2.resolve(&fails, (0, 0), now).is_none());
+        let fails_id = r2.id_of(&fails).unwrap();
+        assert_eq!(r2.next_frame_in(fails_id, now), None);
     }
 }

@@ -119,14 +119,16 @@ fn client_mut(c: &mut Clients, id: u64) -> Option<&mut Client> {
 }
 
 fn legacy(c: &mut Clients) -> &mut Client {
-    if !c.list.iter().any(|cl| cl.id == LEGACY_CLIENT) {
-        c.list.push(Client {
-            id: LEGACY_CLIENT,
-            name: "legacy".into(),
-            rects: Vec::new(),
-        });
+    if let Some(pos) = c.list.iter().position(|cl| cl.id == LEGACY_CLIENT) {
+        return &mut c.list[pos];
     }
-    client_mut(c, LEGACY_CLIENT).expect("legacy client exists")
+    c.list.push(Client {
+        id: LEGACY_CLIENT,
+        name: "legacy".into(),
+        rects: Vec::new(),
+    });
+    let last = c.list.len() - 1;
+    &mut c.list[last]
 }
 
 /// New client. The name is for debugging (who left the rects behind).
@@ -146,13 +148,10 @@ pub fn unregister(id: u64) {
     let mut c = clients();
     c.list.retain(|cl| cl.id != id);
     refresh_has_rects(&c);
-    drop(c);
     gone_list().retain(|g| g.client != id);
 }
 
-/// Replace all of the client's rects on a monitor. An empty list clears the monitor.
-/// `false` if the client doesn't exist (never registered or already unregistered).
-pub fn set_rects(id: u64, monitor: i64, rects: &[CoverRect]) -> bool {
+fn set_rects_iter(id: u64, monitor: i64, rects: impl IntoIterator<Item = CoverRect>) -> bool {
     let mut c = clients();
     let Some(cl) = client_mut(&mut c, id) else {
         return false;
@@ -161,8 +160,8 @@ pub fn set_rects(id: u64, monitor: i64, rects: &[CoverRect]) -> bool {
     let room = MAX_RECTS_PER_CLIENT.saturating_sub(cl.rects.len());
     cl.rects.extend(
         rects
-            .iter()
-            .filter_map(CoverRect::sane)
+            .into_iter()
+            .filter_map(|r| r.sane())
             .take(room)
             .map(|rect| MonitorRect { monitor, rect }),
     );
@@ -170,8 +169,14 @@ pub fn set_rects(id: u64, monitor: i64, rects: &[CoverRect]) -> bool {
     true
 }
 
+/// Replace all of the client's rects on a monitor. An empty list clears the monitor.
+/// `false` if the client doesn't exist (never registered or already unregistered).
+pub fn set_rects(id: u64, monitor: i64, rects: &[CoverRect]) -> bool {
+    set_rects_iter(id, monitor, rects.iter().copied())
+}
+
 /// Clear the client's rects on all monitors, keeping it registered.
-pub fn clear_client(id: u64) -> bool {
+fn clear_client(id: u64) -> bool {
     let mut c = clients();
     match client_mut(&mut c, id) {
         Some(cl) => {
@@ -184,6 +189,7 @@ pub fn clear_client(id: u64) -> bool {
 }
 
 /// All rects on a monitor from all clients (a copy, so the lock isn't held while drawing).
+#[cfg(test)]
 pub fn for_monitor(monitor: i64) -> Vec<CoverRect> {
     if !has_any() {
         return Vec::new();
@@ -229,11 +235,11 @@ pub(crate) fn test_lock() -> MutexGuard<'static, ()> {
 
 /// Reset on plugin unload.
 pub fn reset() {
-    gone_list().clear();
     let mut c = clients();
     c.list.clear();
     c.next_id = LEGACY_CLIENT + 1;
     refresh_has_rects(&c);
+    gone_list().clear();
 }
 
 /// For debugging: how many rects each client holds.
@@ -354,16 +360,29 @@ pub unsafe extern "C" fn nsc_api_set_rects(
     rects: *const CRect,
     count: usize,
 ) -> bool {
-    std::panic::catch_unwind(|| {
-        let slice = if rects.is_null() || count == 0 {
-            &[][..]
-        } else {
-            unsafe { std::slice::from_raw_parts(rects, count) }
+    crate::ffi::guard(false, || {
+        if count == 0 {
+            return set_rects(client, i64::from(monitor_id), &[]);
+        }
+        if rects.is_null() {
+            return false;
+        }
+        // Reject physically impossible counts (e.g. negative int cast to size_t / usize::MAX)
+        // before touching `rects`, avoiding both `from_raw_parts` UB and stack overreads.
+        let Some(total_bytes) = count.checked_mul(std::mem::size_of::<CRect>()) else {
+            return false;
         };
-        let converted: Vec<CoverRect> = slice.iter().map(CoverRect::from).collect();
-        set_rects(client, i64::from(monitor_id), &converted)
+        if total_bytes > isize::MAX as usize {
+            return false;
+        }
+        let n = count.min(MAX_RECTS_PER_CLIENT);
+        let slice = unsafe { std::slice::from_raw_parts(rects, n) };
+        set_rects_iter(
+            client,
+            i64::from(monitor_id),
+            slice.iter().map(CoverRect::from),
+        )
     })
-    .unwrap_or(false)
 }
 
 #[unsafe(no_mangle)]
@@ -398,8 +417,9 @@ pub unsafe extern "C" fn nsc_api_set_gone_callback(
     cb: Option<GoneCb>,
     user: *mut std::ffi::c_void,
 ) -> bool {
-    std::panic::catch_unwind(|| {
-        if client_mut(&mut clients(), client).is_none() {
+    crate::ffi::guard(false, || {
+        let mut c = clients();
+        if client_mut(&mut c, client).is_none() {
             return false;
         }
         let mut g = gone_list();
@@ -413,17 +433,18 @@ pub unsafe extern "C" fn nsc_api_set_gone_callback(
         }
         true
     })
-    .unwrap_or(false)
 }
 
 /// Send "going away" to all clients. The list is taken out before calling:
 /// a callback may call our own functions (unregister) without deadlocking.
 #[unsafe(no_mangle)]
 pub extern "C" fn nsc_api_notify_gone() {
-    let list = std::mem::take(&mut *gone_list());
-    for g in list {
-        let _ = std::panic::catch_unwind(|| unsafe { (g.cb)(g.user as *mut std::ffi::c_void) });
-    }
+    crate::ffi::guard((), || {
+        let list = std::mem::take(&mut *gone_list());
+        for g in list {
+            crate::ffi::guard((), || unsafe { (g.cb)(g.user as *mut std::ffi::c_void) });
+        }
+    });
 }
 
 #[cfg(test)]
@@ -505,8 +526,18 @@ mod tests {
         let many = vec![r(1.0); MAX_RECTS_PER_CLIENT + 100];
         assert!(set_rects(c, 1, &many));
         assert_eq!(for_monitor(1).len(), MAX_RECTS_PER_CLIENT);
+        assert!(has_any());
+
+        // bogus/overflowing count and NULL+nonzero must be rejected without UB or overread
+        assert!(!unsafe { nsc_api_set_rects(c, 1, &cover, usize::MAX) });
+        assert!(!unsafe { nsc_api_set_rects(c, 1, std::ptr::null(), usize::MAX) });
+        assert!(!unsafe { nsc_api_set_rects(c, 1, std::ptr::null(), 1) });
+        assert!(unsafe { nsc_api_set_rects(c, 1, std::ptr::null(), 0) });
+        assert!(for_monitor(1).is_empty());
+        assert!(!has_any());
 
         assert_eq!(nsc_api_api_version(), 2);
+        assert!(set_rects(c, 1, &[r(1.0)]));
         assert!(has_any());
         reset();
         assert!(!has_any());

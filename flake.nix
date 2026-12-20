@@ -27,10 +27,13 @@
       # Hyprland (otherwise it refuses to load), so hyprland is a parameter.
       mkNoshareCover =
         pkgs: hyprlandPkg:
+        let
+          lib = pkgs.lib;
+        in
         pkgs.hyprlandPlugins.mkHyprlandPlugin {
           hyprland = hyprlandPkg;
           pluginName = "noshare-cover";
-          version = "2.3.4";
+          version = "2.4.0";
           src = self;
 
           # Rust deps from Cargo.lock, no network needed in the sandbox
@@ -39,34 +42,42 @@
             pkgs.cargo
             pkgs.rustc
             pkgs.rustPlatform.cargoSetupHook
-            pkgs.nasm # rav1d asm kernels (AV1 on CPU)
           ];
-          # only for the GPU decode helper (gpu-helper); not linked into the plugin itself
-          buildInputs = [
-            pkgs.libgbm
-          ];
+          enableParallelBuilding = true;
 
-          # openh264, libvpx, libvulkan, and libva are dlopen-ed; on NixOS they can't be
-          # found by soname, so we embed store paths (the plugin keeps working if any are
-          # unused, falling back to other decoders)
+          # Runtime decoders and GPU loaders are dlopen-ed; on NixOS they can't be found
+          # by soname alone, so embed store paths (the plugin keeps working if any backend
+          # is unused, falling back to other decoders). lib.getLib handles multi-output
+          # packages like ffmpeg-headless whose default output is `bin`.
           env = {
-            NSC_LIB_OPENH264 = "${pkgs.openh264}/lib/libopenh264.so";
-            NSC_LIB_VPX = "${pkgs.libvpx}/lib/libvpx.so";
-            NSC_LIB_VULKAN = "${pkgs.vulkan-loader}/lib/libvulkan.so.1";
-            NSC_LIB_VA = "${pkgs.libva}/lib/libva.so.2";
-            NSC_LIB_VA_DRM = "${pkgs.libva}/lib/libva-drm.so.2";
+            NSC_LIB_AVCODEC = "${lib.getLib pkgs.ffmpeg-headless}/lib/libavcodec.so";
+            NSC_LIB_DAV1D = "${lib.getLib pkgs.dav1d}/lib/libdav1d.so.7";
+            NSC_LIB_OPENH264 = "${lib.getLib pkgs.openh264}/lib/libopenh264.so";
+            NSC_LIB_VPX = "${lib.getLib pkgs.libvpx}/lib/libvpx.so";
+            NSC_LIB_VULKAN = "${lib.getLib pkgs.vulkan-loader}/lib/libvulkan.so.1";
+            NSC_LIB_VA = "${lib.getLib pkgs.libva}/lib/libva.so.2";
+            NSC_LIB_VA_DRM = "${lib.getLib pkgs.libva}/lib/libva-drm.so.2";
+            NSC_LIB_GBM = "${lib.getLib (pkgs.libgbm or pkgs.mesa)}/lib/libgbm.so.1";
           };
 
-          # otherwise make treats a local .so in the tree as an up-to-date build
+          # Remove any local .so in the tree so make doesn't treat it as up to date,
+          # and fail loudly if a nixpkgs output split or soname bump breaks any dlopen path.
           preBuild = ''
             rm -f libnoshare-cover.so
+            for var in NSC_LIB_AVCODEC NSC_LIB_DAV1D NSC_LIB_OPENH264 NSC_LIB_VPX NSC_LIB_VULKAN NSC_LIB_VA NSC_LIB_VA_DRM NSC_LIB_GBM; do
+              p="''${!var}"
+              if [ ! -e "$p" ]; then
+                echo "noshare-cover: $var=$p does not exist" >&2
+                exit 1
+              fi
+            done
           '';
           makeFlags = [ "prefix=${placeholder "out"}" ];
 
           doCheck = true;
           checkPhase = ''
             runHook preCheck
-            cargo test --release --locked --offline
+            cargo test --release --locked --offline --workspace
             runHook postCheck
           '';
 
@@ -153,7 +164,6 @@
             pkgs.clippy
             pkgs.rustfmt
             pkgs.pkg-config
-            pkgs.nasm
           ];
         };
       });

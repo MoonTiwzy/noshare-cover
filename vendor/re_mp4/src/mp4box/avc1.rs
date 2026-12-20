@@ -1,26 +1,18 @@
-use byteorder::{BigEndian, ReadBytesExt};
-#[cfg(feature = "json")]
-use serde::Serialize;
+use crate::byteorder::{BigEndian, ReadBytesExt};
 use std::io::{Read, Seek};
 
-#[cfg(feature = "json")]
-use crate::mp4box::value_u32;
 use crate::mp4box::{
-    box_start, skip_box, skip_bytes, skip_bytes_to, BoxHeader, BoxType, Error, FixedPointU16,
-    Mp4Box, RawBox, ReadBox, Result, HEADER_SIZE,
+    box_start, skip_box, skip_bytes, skip_bytes_to, BoxHeader, BoxType, Error, FixedPointU16, RawBox, ReadBox, Result, HEADER_SIZE,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(feature = "json", derive(Serialize))]
 pub struct Avc1Box {
     pub data_reference_index: u16,
     pub width: u16,
     pub height: u16,
 
-    #[cfg_attr(feature = "json", serde(with = "value_u32"))]
     pub horizresolution: FixedPointU16,
 
-    #[cfg_attr(feature = "json", serde(with = "value_u32"))]
     pub vertresolution: FixedPointU16,
     pub frame_count: u16,
     pub depth: u16, // This is usually 24, even for HDR with bit_depth=10
@@ -42,38 +34,6 @@ impl Default for Avc1Box {
     }
 }
 
-impl Avc1Box {
-    pub fn get_type(&self) -> BoxType {
-        BoxType::Avc1Box
-    }
-
-    pub fn get_size(&self) -> u64 {
-        HEADER_SIZE + 8 + 70 + self.avcc.box_size()
-    }
-}
-
-impl Mp4Box for Avc1Box {
-    fn box_type(&self) -> BoxType {
-        self.get_type()
-    }
-
-    fn box_size(&self) -> u64 {
-        self.get_size()
-    }
-
-    #[cfg(feature = "json")]
-    fn to_json(&self) -> Result<String> {
-        Ok(serde_json::to_string(&self).expect("Failed to convert to JSON"))
-    }
-
-    fn summary(&self) -> Result<String> {
-        let s = format!(
-            "data_reference_index={} width={} height={} frame_count={}",
-            self.data_reference_index, self.width, self.height, self.frame_count
-        );
-        Ok(s)
-    }
-}
 
 impl<R: Read + Seek> ReadBox<&mut R> for Avc1Box {
     fn read_box(reader: &mut R, size: u64) -> Result<Self> {
@@ -134,7 +94,6 @@ impl<R: Read + Seek> ReadBox<&mut R> for Avc1Box {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
-#[cfg_attr(feature = "json", derive(Serialize))]
 pub struct AvcCBox {
     pub configuration_version: u8,
     pub avc_profile_indication: u8,
@@ -158,33 +117,6 @@ impl AvcCBox {
             picture_parameter_sets: vec![NalUnit::from(pps)],
             ext: Vec::new(),
         }
-    }
-}
-
-impl Mp4Box for AvcCBox {
-    fn box_type(&self) -> BoxType {
-        BoxType::AvcCBox
-    }
-
-    fn box_size(&self) -> u64 {
-        let mut size = HEADER_SIZE + 7;
-        for sps in &self.sequence_parameter_sets {
-            size += sps.size() as u64;
-        }
-        for pps in &self.picture_parameter_sets {
-            size += pps.size() as u64;
-        }
-        size
-    }
-
-    #[cfg(feature = "json")]
-    fn to_json(&self) -> Result<String> {
-        Ok(serde_json::to_string(&self).expect("Failed to convert to JSON"))
-    }
-
-    fn summary(&self) -> Result<String> {
-        let s = format!("avc_profile_indication={}", self.avc_profile_indication);
-        Ok(s)
     }
 }
 
@@ -234,7 +166,6 @@ impl<R: Read + Seek> ReadBox<&mut R> for AvcCBox {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
-#[cfg_attr(feature = "json", derive(Serialize))]
 pub struct NalUnit {
     pub bytes: Vec<u8>,
 }
@@ -248,10 +179,6 @@ impl From<&[u8]> for NalUnit {
 }
 
 impl NalUnit {
-    fn size(&self) -> usize {
-        2 + self.bytes.len()
-    }
-
     fn read<R: Read + Seek>(reader: &mut R) -> Result<Self> {
         let length = reader.read_u16::<BigEndian>()? as usize;
         let mut bytes = vec![0u8; length];

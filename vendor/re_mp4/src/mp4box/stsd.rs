@@ -1,51 +1,28 @@
-use byteorder::{BigEndian, ReadBytesExt};
-#[cfg(feature = "json")]
-use serde::Serialize;
+use crate::byteorder::{BigEndian, ReadBytesExt};
 use std::io::{Read, Seek};
 
 use crate::mp4box::{
     box_start, read_box_header_ext, skip_bytes_to, Av01Box, Avc1Box, BoxHeader, BoxType, Error,
-    FourCC, HevcBox, Mp4Box, Mp4aBox, ReadBox, Result, TrackKind, Tx3gBox, Vp08Box, Vp09Box,
-    HEADER_EXT_SIZE, HEADER_SIZE,
+    FourCC, HevcBox, ReadBox, Result, TrackKind, Vp08Box, Vp09Box,
 };
 
 /// Codec dependent contents of the stsd box.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(feature = "json", derive(Serialize))]
 pub enum StsdBoxContent {
     /// AV1 video codec
     Av01(Av01Box),
-
     /// AVC video codec (h.264), out-of-band parameter sets
     Avc1(Avc1Box),
-
     /// AVC video codec (h.264), in-band and/or out-of-band parameter sets
     Avc3(Avc1Box),
-
     /// HVC1 video codec (h.265)
-    ///
-    /// hvc1 parameter sets are stored out-of-band in the sample entry
-    /// (i.e. below the Sample Description Box (stsd) box)
     Hvc1(HevcBox),
-
     /// HEV1 video codec (h.265)
-    ///
-    /// hev1 parameter sets are stored out-of-band in the sample entry and/or in-band in the samples
-    /// (i.e. SPS/PPS/VPS NAL units in the bitstream/ mdat box)
     Hev1(HevcBox),
-
     /// VP8 video codec
     Vp08(Vp08Box),
-
     /// VP9 video codec
     Vp09(Vp09Box),
-
-    /// AAC audio codec
-    Mp4a(Mp4aBox),
-
-    /// TTXT subtitle codec
-    Tx3g(Tx3gBox),
-
     /// Unrecognized codecs
     Unknown(FourCC),
 }
@@ -56,29 +33,8 @@ impl Default for StsdBoxContent {
     }
 }
 
+#[cfg(test)]
 impl StsdBoxContent {
-    /// Per color component bit depth.
-    ///
-    /// Usually 8, but 10 for HDR (for example).
-    pub fn bit_depth(&self) -> Option<u8> {
-        #[allow(clippy::match_same_arms)]
-        match self {
-            Self::Av01(bx) => Some(bx.av1c.bit_depth),
-
-            Self::Avc1(_) | Self::Avc3(_) => None, // TODO(emilk): figure out bit depth
-
-            Self::Hvc1(_) => None, // TODO(emilk): figure out bit depth
-
-            Self::Hev1(_) => None, // TODO(emilk): figure out bit depth
-
-            Self::Vp08(bx) => Some(bx.vpcc.bit_depth),
-
-            Self::Vp09(bx) => Some(bx.vpcc.bit_depth),
-
-            Self::Mp4a(_) | Self::Tx3g(_) | Self::Unknown(_) => None, // Not applicable
-        }
-    }
-
     pub fn codec_string(&self) -> Option<String> {
         Some(match self {
             Self::Av01(Av01Box { av1c, .. }) => {
@@ -86,56 +42,38 @@ impl StsdBoxContent {
                 let level = av1c.level;
                 let tier = if av1c.tier == 0 { "M" } else { "H" };
                 let bit_depth = av1c.bit_depth;
-
                 format!("av01.{profile}.{level:02}{tier}.{bit_depth:02}")
             }
-
             Self::Avc1(Avc1Box { avcc, .. }) => {
-                let profile = avcc.avc_profile_indication;
-                let constraint = avcc.profile_compatibility;
-                let level = avcc.avc_level_indication;
-
-                // https://aomediacodec.github.io/av1-isobmff/#codecsparam
-                format!("avc1.{profile:02X}{constraint:02X}{level:02X}")
+                format!(
+                    "avc1.{:02X}{:02X}{:02X}",
+                    avcc.avc_profile_indication,
+                    avcc.profile_compatibility,
+                    avcc.avc_level_indication
+                )
             }
-
             Self::Avc3(Avc1Box { avcc, .. }) => {
-                let profile = avcc.avc_profile_indication;
-                let constraint = avcc.profile_compatibility;
-                let level = avcc.avc_level_indication;
-
-                format!("avc3.{profile:02X}{constraint:02X}{level:02X}")
+                format!(
+                    "avc3.{:02X}{:02X}{:02X}",
+                    avcc.avc_profile_indication,
+                    avcc.profile_compatibility,
+                    avcc.avc_level_indication
+                )
             }
-
-            Self::Hvc1(HevcBox { hvcc, .. }) => {
-                format!("hvc1{}", hevc_codec_details(hvcc))
-            }
-
-            Self::Hev1(HevcBox { hvcc, .. }) => {
-                format!("hev1{}", hevc_codec_details(hvcc))
-            }
-
+            Self::Hvc1(HevcBox { hvcc, .. }) => format!("hvc1{}", hevc_codec_details(hvcc)),
+            Self::Hev1(HevcBox { hvcc, .. }) => format!("hev1{}", hevc_codec_details(hvcc)),
             Self::Vp08(Vp08Box { vpcc, .. }) => {
-                let profile = vpcc.profile;
-                let level = vpcc.level;
-                let bit_depth = vpcc.bit_depth;
-
-                format!("vp08.{profile:02}.{level:02}.{bit_depth:02}")
+                format!("vp08.{:02}.{:02}.{:02}", vpcc.profile, vpcc.level, vpcc.bit_depth)
             }
-
             Self::Vp09(Vp09Box { vpcc, .. }) => {
-                let profile = vpcc.profile;
-                let level = vpcc.level;
-                let bit_depth = vpcc.bit_depth;
-
-                format!("vp09.{profile:02}.{level:02}.{bit_depth:02}")
+                format!("vp09.{:02}.{:02}.{:02}", vpcc.profile, vpcc.level, vpcc.bit_depth)
             }
-
-            Self::Mp4a(_) | Self::Tx3g(_) | Self::Unknown(_) => return None,
+            Self::Unknown(_) => return None,
         })
     }
 }
 
+#[cfg(test)]
 fn hevc_codec_details(hvcc: &crate::hevc::HevcDecoderConfigurationRecord) -> String {
     use std::fmt::Write as _;
 
@@ -185,7 +123,6 @@ fn hevc_codec_details(hvcc: &crate::hevc::HevcDecoderConfigurationRecord) -> Str
 
 /// Information about the video codec.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
-#[cfg_attr(feature = "json", derive(Serialize))]
 pub struct StsdBox {
     pub version: u8,
     pub flags: u32,
@@ -202,54 +139,8 @@ impl StsdBox {
             | StsdBoxContent::Hvc1(_)
             | StsdBoxContent::Vp08(_)
             | StsdBoxContent::Vp09(_) => Some(TrackKind::Video),
-            StsdBoxContent::Mp4a(_) => Some(TrackKind::Audio),
-            StsdBoxContent::Tx3g(_) => Some(TrackKind::Subtitle),
             StsdBoxContent::Unknown(_) => None,
         }
-    }
-
-    pub fn get_type(&self) -> BoxType {
-        BoxType::StsdBox
-    }
-
-    pub fn get_size(&self) -> u64 {
-        HEADER_SIZE
-            + HEADER_EXT_SIZE
-            + 4
-            + match &self.contents {
-                StsdBoxContent::Av01(contents) => contents.box_size(),
-                StsdBoxContent::Avc1(contents) | StsdBoxContent::Avc3(contents) => {
-                    contents.box_size()
-                }
-                StsdBoxContent::Hev1(contents) | StsdBoxContent::Hvc1(contents) => {
-                    contents.box_size()
-                }
-                StsdBoxContent::Vp08(contents) => contents.box_size(),
-                StsdBoxContent::Vp09(contents) => contents.box_size(),
-                StsdBoxContent::Mp4a(contents) => contents.box_size(),
-                StsdBoxContent::Tx3g(contents) => contents.box_size(),
-                StsdBoxContent::Unknown(_) => 0,
-            }
-    }
-}
-
-impl Mp4Box for StsdBox {
-    fn box_type(&self) -> BoxType {
-        self.get_type()
-    }
-
-    fn box_size(&self) -> u64 {
-        self.get_size()
-    }
-
-    #[cfg(feature = "json")]
-    fn to_json(&self) -> Result<String> {
-        Ok(serde_json::to_string(&self).expect("Failed to convert to JSON"))
-    }
-
-    fn summary(&self) -> Result<String> {
-        let s = String::new();
-        Ok(s)
     }
 }
 
@@ -259,9 +150,8 @@ impl<R: Read + Seek> ReadBox<&mut R> for StsdBox {
 
         let (version, flags) = read_box_header_ext(reader)?;
 
-        reader.read_u32::<BigEndian>()?; // XXX entry_count
+        reader.read_u32::<BigEndian>()?; // entry_count
 
-        // Get box header.
         let header = BoxHeader::read(reader)?;
         let BoxHeader { name, size: s } = header;
         if s > size {
@@ -272,16 +162,12 @@ impl<R: Read + Seek> ReadBox<&mut R> for StsdBox {
 
         let contents = match name {
             BoxType::Av01Box => StsdBoxContent::Av01(Av01Box::read_box(reader, s)?),
-            // According to MPEG-4 part 15, sections 5.4.2.1.2 and 5.4.4 (or the whole 5.4 section in general),
-            // the Avc1Box and Avc3Box are identical, but the Avc3Box is used in some cases.
             BoxType::Avc1Box => StsdBoxContent::Avc1(Avc1Box::read_box(reader, s)?),
             BoxType::Avc3Box => StsdBoxContent::Avc3(Avc1Box::read_box(reader, s)?),
             BoxType::Hvc1Box => StsdBoxContent::Hvc1(HevcBox::read_box(reader, s)?),
             BoxType::Hev1Box => StsdBoxContent::Hev1(HevcBox::read_box(reader, s)?),
             BoxType::Vp08Box => StsdBoxContent::Vp08(Vp08Box::read_box(reader, s)?),
             BoxType::Vp09Box => StsdBoxContent::Vp09(Vp09Box::read_box(reader, s)?),
-            BoxType::Mp4aBox => StsdBoxContent::Mp4a(Mp4aBox::read_box(reader, s)?),
-            BoxType::Tx3gBox => StsdBoxContent::Tx3g(Tx3gBox::read_box(reader, s)?),
             _ => StsdBoxContent::Unknown(name.into()),
         };
 

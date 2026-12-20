@@ -11,7 +11,6 @@ use crate::buffer::Buffer;
 use crate::context::Context;
 use crate::surface::Surface;
 use crate::va_check;
-use crate::Image;
 use crate::SurfaceMemoryDescriptor;
 use crate::VaError;
 
@@ -67,13 +66,6 @@ impl private::Sealed for PictureEnd {}
 pub enum PictureSync {}
 impl PictureState for PictureSync {}
 impl private::Sealed for PictureSync {}
-
-/// Represents a state where one can reclaim the underlying `Surface` for this `Picture`. This is
-/// true when either no decoding has been initiated or, alternatively, when the decoding operation
-/// has completed for the underlying `vaSurface`
-pub trait PictureReclaimableSurface: PictureState + private::Sealed {}
-impl PictureReclaimableSurface for PictureNew {}
-impl PictureReclaimableSurface for PictureSync {}
 
 /// Inner type for [`Picture`], that is, the part that exists in all states.
 struct PictureInner<T> {
@@ -245,58 +237,6 @@ impl<S: PictureState, T> Picture<S, T> {
         T: Borrow<Surface<D>>,
     {
         self.as_ref().borrow()
-    }
-}
-
-impl<S: PictureReclaimableSurface, T> Picture<S, T> {
-    /// Reclaim ownership of the Surface this picture has been created from, consuming the picture
-    /// in the process. Useful if the Surface is part of a pool.
-    ///
-    /// This will fail and return the passed object if there are more than one reference to the
-    /// underlying surface.
-    pub fn take_surface(self) -> Result<T, Self> {
-        let inner = self.inner;
-        match Rc::try_unwrap(inner.surface) {
-            Ok(surface) => Ok(surface),
-            Err(surface) => Err(Self {
-                inner: Box::new(PictureInner {
-                    surface,
-                    context: inner.context,
-                    buffers: inner.buffers,
-                    timestamp: inner.timestamp,
-                }),
-                phantom: PhantomData,
-            }),
-        }
-    }
-
-    /// Create a new derived image from this `Picture` using `vaDeriveImage`.
-    ///
-    /// Derived images are a direct view (i.e. without any copy) on the buffer content of the
-    /// `Picture`. On the other hand, not all `Pictures` can be derived.
-    pub fn derive_image<'a, D: SurfaceMemoryDescriptor + 'a>(
-        &'a self,
-        visible_rect: (u32, u32),
-    ) -> Result<Image<'a>, VaError>
-    where
-        T: Borrow<Surface<D>>,
-    {
-        Image::derive_from(self.surface(), visible_rect)
-    }
-
-    /// Create new image from the `Picture` using `vaCreateImage` and `vaGetImage`.
-    ///
-    /// The image will contain a copy of the `Picture` in the desired `format` and `coded_resolution`.
-    pub fn create_image<'a, D: SurfaceMemoryDescriptor + 'a>(
-        &'a self,
-        format: bindings::VAImageFormat,
-        coded_resolution: (u32, u32),
-        visible_rect: (u32, u32),
-    ) -> Result<Image<'a>, VaError>
-    where
-        T: Borrow<Surface<D>>,
-    {
-        Image::create_from(self.surface(), format, coded_resolution, visible_rect)
     }
 }
 

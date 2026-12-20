@@ -2,10 +2,12 @@
 //! "give me the frame for this position if it changed".
 
 pub mod gif;
+pub mod png_dec;
 pub mod still;
 pub mod video;
 
 use std::path::Path;
+use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
 use crate::config::{PlayParams, Settings};
@@ -48,6 +50,17 @@ pub trait Source: Send {
     /// also signals "someone is watching": without calls the decoder goes to sleep.
     fn poll(&mut self, now: Instant) -> Result<Option<Frame>, MediaError>;
 
+    /// Wait up to `deadline` (or until `cancel` is set) for the first frame during off-thread
+    /// cold open (`Loader::load`). Default just calls `poll` once; `VideoSource` overrides
+    /// this to wait on its decode thread's condition variable without sleep polling.
+    fn wait_first_frame(
+        &mut self,
+        _deadline: Instant,
+        _cancel: &AtomicBool,
+    ) -> Result<Option<Frame>, MediaError> {
+        self.poll(Instant::now())
+    }
+
     /// The cover reaches the screen for the first time. The loader thread has
     /// already pulled the first frame, possibly long before (covers are opened
     /// ahead of the first capture), so a timeline that started there restarts
@@ -67,6 +80,21 @@ pub trait Source: Send {
     /// The compositor couldn't show a frame that came in video memory (its GPU driver
     /// didn't take the dma-buf): from now on frames have to come as pixels.
     fn refuse_video_memory(&mut self) {}
+
+    /// The compositor couldn't show a CPU NV12 frame (e.g. HDR target or unsupported GL
+    /// shader path): from now on CPU frames have to come as packed BGRA/XRGB.
+    fn refuse_cpu_nv12(&mut self) {}
+
+    /// Drain DMA-BUF `buffer_id`s whose backing memory has been destroyed or trimmed since
+    /// the last call so the shim can release its cached EGLImage/GL textures immediately.
+    fn take_evicted_buffers(&mut self) -> Vec<u64> {
+        Vec::new()
+    }
+
+    /// Notify the source that it is currently unrendered (`soft = true` when off-workspace
+    /// or occluded during active capture, `soft = false` when capture stops) so it can
+    /// release transient GPU buffers.
+    fn idle(&mut self, _soft: bool) {}
 
     /// When the next `poll` will have a new frame: zero if it has one now, `None` if the
     /// picture won't change any more. Asking counts as watching, like `poll`: it is what
@@ -91,8 +119,29 @@ pub fn kind_for(path: &Path) -> Option<Kind> {
 pub fn open(play: &PlayParams, settings: &Settings) -> Result<Box<dyn Source>, MediaError> {
     let path = &play.path;
     let shown = path.display().to_string();
-    if !path.exists() {
-        return Err(MediaError::Missing(shown));
+    let meta = match std::fs::metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(MediaError::Missing(shown));
+        }
+        Err(e) => {
+            return Err(MediaError::Open {
+                path: shown,
+                reason: e.to_string(),
+            });
+        }
+    };
+    if meta.is_dir() {
+        return Err(MediaError::Open {
+            path: shown,
+            reason: "path is a directory".into(),
+        });
+    }
+    if !meta.is_file() {
+        return Err(MediaError::Open {
+            path: shown,
+            reason: "not a regular file".into(),
+        });
     }
     let kind = kind_for(path).ok_or_else(|| {
         MediaError::UnknownFormat(
@@ -103,12 +152,18 @@ pub fn open(play: &PlayParams, settings: &Settings) -> Result<Box<dyn Source>, M
     })?;
     Ok(match kind {
         Kind::Still => Box::new(still::StillSource::open(path)?),
-        Kind::Gif => Box::new(gif::GifSource::open(path, play.speed, play.looped)?),
+        Kind::Gif => Box::new(gif::GifSource::open(
+            path,
+            play.speed,
+            play.looped,
+            play.max_fps,
+        )?),
         Kind::Video => Box::new(video::VideoSource::open(
             path,
             play.speed,
             play.looped,
             settings,
+            play.max_fps,
         )?),
     })
 }

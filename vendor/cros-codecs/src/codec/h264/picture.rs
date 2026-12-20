@@ -7,7 +7,7 @@ use std::ops::Deref;
 use std::rc::Rc;
 use std::rc::Weak;
 
-use log::debug;
+use crate::log::debug;
 
 use crate::codec::h264::parser::MaxLongTermFrameIdx;
 use crate::codec::h264::parser::RefPicMarking;
@@ -204,8 +204,8 @@ impl PictureData {
         let visible_rect = sps.visible_rectangle();
 
         let display_resolution = Resolution {
-            width: visible_rect.max.x - visible_rect.min.x,
-            height: visible_rect.max.y - visible_rect.min.y,
+            width: visible_rect.max.x.saturating_sub(visible_rect.min.x),
+            height: visible_rect.max.y.saturating_sub(visible_rect.min.y),
         };
 
         let mut pic = PictureData {
@@ -256,12 +256,12 @@ impl PictureData {
 
     /// Mark the picture as a reference picture.
     pub fn set_reference(&mut self, reference: Reference, apply_to_other_field: bool) {
-        log::debug!("Set reference of {:#?} to {:?}", self, reference);
+        crate::log::debug!("Set reference of {:#?} to {:?}", self, reference);
         self.reference = reference;
 
         if apply_to_other_field {
             if let Some(other_field) = self.other_field() {
-                log::debug!(
+                crate::log::debug!(
                     "other_field: Set reference of {:#?} to {:?}",
                     &other_field.borrow(),
                     reference

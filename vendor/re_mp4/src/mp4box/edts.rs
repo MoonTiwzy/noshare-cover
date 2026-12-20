@@ -1,14 +1,10 @@
-#[cfg(feature = "json")]
-use serde::Serialize;
 use std::io::{Read, Seek};
 
 use crate::mp4box::elst::ElstBox;
 use crate::mp4box::{
-    box_start, skip_bytes_to, BoxHeader, BoxType, Error, Mp4Box, ReadBox, Result, HEADER_SIZE,
-};
+    box_start, skip_bytes_to, BoxHeader, BoxType, Error, ReadBox, Result,};
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
-#[cfg_attr(feature = "json", derive(Serialize))]
 pub struct EdtsBox {
     pub elst: Option<ElstBox>,
 }
@@ -18,37 +14,6 @@ impl EdtsBox {
         Default::default()
     }
 
-    pub fn get_type(&self) -> BoxType {
-        BoxType::EdtsBox
-    }
-
-    pub fn get_size(&self) -> u64 {
-        let mut size = HEADER_SIZE;
-        if let Some(ref elst) = self.elst {
-            size += elst.box_size();
-        }
-        size
-    }
-}
-
-impl Mp4Box for EdtsBox {
-    fn box_type(&self) -> BoxType {
-        self.get_type()
-    }
-
-    fn box_size(&self) -> u64 {
-        self.get_size()
-    }
-
-    #[cfg(feature = "json")]
-    fn to_json(&self) -> Result<String> {
-        Ok(serde_json::to_string(&self).expect("Failed to convert to JSON"))
-    }
-
-    fn summary(&self) -> Result<String> {
-        let s = String::new();
-        Ok(s)
-    }
 }
 
 impl<R: Read + Seek> ReadBox<&mut R> for EdtsBox {

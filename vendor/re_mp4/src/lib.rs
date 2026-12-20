@@ -6,6 +6,7 @@
 //!    * ISO/IEC 14496-17 - Streaming text format
 //!
 
+mod byteorder;
 mod error;
 pub use error::Error;
 

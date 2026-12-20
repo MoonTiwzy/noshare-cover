@@ -1,18 +1,30 @@
 // Embeds the GPU decode helper (gpu-helper: Vulkan Video + VA-API) into the plugin.
 //
-// The Makefile builds libnoshare_cover_gpu.so first, then the core with
-// NSC_GPU_HELPER=<path> (NSC_VAAPI_HELPER is kept as an env alias).
-// Without either variable (cargo test, Windows, builds without GPU helpers) the
-// plugin builds without an embedded helper and reports that cleanly at runtime.
+// Two embedding modes are supported:
+// - `NSC_GPU_HELPER_INCBIN=1` (used by the Makefile): enables `cfg(nsc_gpu_incbin)` so
+//   `gpu_helper.rs` reads `nsc_gpu_helper_start`/`nsc_gpu_helper_end` linked from
+//   `build/gpu_helper_embed.S` (.incbin). This lets Cargo compile `noshare-cover` and
+//   `noshare-cover-gpu` in parallel in a single invocation.
+// - `NSC_GPU_HELPER=<path>`: copies the helper into `OUT_DIR/gpu-helper.so` and enables
+//   `cfg(nsc_gpu_embedded)` for `include_bytes!`.
+//
+// Without either variable (`cargo test`, builds with `NSC_VULKAN=0 NSC_VAAPI=0`), neither
+// cfg is set and the plugin reports the missing helper cleanly at runtime.
 use std::path::PathBuf;
 
 fn main() {
+    println!("cargo::rustc-check-cfg=cfg(nsc_gpu_incbin)");
     println!("cargo::rustc-check-cfg=cfg(nsc_gpu_embedded)");
+    println!("cargo::rerun-if-env-changed=NSC_GPU_HELPER_INCBIN");
     println!("cargo::rerun-if-env-changed=NSC_GPU_HELPER");
-    println!("cargo::rerun-if-env-changed=NSC_VAAPI_HELPER");
+
+    if std::env::var("NSC_GPU_HELPER_INCBIN").as_deref() == Ok("1") {
+        println!("cargo::rustc-cfg=nsc_gpu_incbin");
+        return;
+    }
 
     let Some(src) = std::env::var_os("NSC_GPU_HELPER")
-        .or_else(|| std::env::var_os("NSC_VAAPI_HELPER"))
+        .filter(|v| !v.is_empty())
         .map(PathBuf::from)
     else {
         return;
