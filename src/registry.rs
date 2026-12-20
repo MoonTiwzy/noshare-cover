@@ -1458,6 +1458,12 @@ mod tests {
                     ready_at: Instant::now() + Duration::from_millis(150),
                 }))
             }
+            "/slow-unload" => {
+                UNLOAD_ENTERED.store(true, Ordering::Release);
+                std::thread::sleep(Duration::from_millis(120));
+                UNLOAD_DONE.store(true, Ordering::Release);
+                Ok(Box::new(Solid(0)))
+            }
             // files in a `scratch` directory, opened as media::open would: a file that isn't
             // there is missing, one that starts with `!` is broken, a clip (.mp4) is sticky,
             // a .webm is read as it plays (see `Rereads`)
@@ -2343,11 +2349,29 @@ mod tests {
         assert!(r.retired.loaders.is_empty());
     }
 
+    static UNLOAD_ENTERED: AtomicBool = AtomicBool::new(false);
+    static UNLOAD_DONE: AtomicBool = AtomicBool::new(false);
+
     #[test]
     fn unload_joins_parked_loaders() {
+        UNLOAD_ENTERED.store(false, Ordering::Release);
+        UNLOAD_DONE.store(false, Ordering::Release);
         let mut r = reg();
         r.begin_frame();
-        assert!(r.resolve(&play("/slow"), (0, 0), Instant::now()).is_none());
+        assert!(
+            r.resolve(&play("/slow-unload"), (0, 0), Instant::now())
+                .is_none()
+        );
+        // Wait until the loader thread has entered the opener; otherwise
+        // set_settings() can cancel it before opener() runs on a busy runner.
+        let entered_deadline = Instant::now() + Duration::from_secs(5);
+        while !UNLOAD_ENTERED.load(Ordering::Acquire) && Instant::now() < entered_deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(
+            UNLOAD_ENTERED.load(Ordering::Acquire),
+            "loader thread entered opener"
+        );
         r.set_settings(
             Settings {
                 speed: 4.0,
@@ -2358,6 +2382,10 @@ mod tests {
         assert_eq!(r.retired.loaders.len(), 1);
         let t = Instant::now();
         drop(r); // plugin unload: the parked loader is joined, not leaked
+        assert!(
+            UNLOAD_DONE.load(Ordering::Acquire),
+            "drop waited for the parked loader to finish"
+        );
         assert!(
             t.elapsed() >= Duration::from_millis(50),
             "drop waited for the loader ({:?})",
