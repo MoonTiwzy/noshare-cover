@@ -325,6 +325,11 @@ if (noshare_cover_bind(&nsc) == 0) {
 noshare_cover_rect r = {x, y, w, h, rounding, window_address, NOSHARE_COVER_FILL_WINDOW};
 nsc.set_rects(client, monitor_id, &r, 1);
 
+// то же для оверлея на весь монитор поверх всех окон (обзор): окна под ним не получают
+// своих обложек, иначе те легли бы поверх оверлея
+if (nsc.set_overlay)
+    nsc.set_overlay(client, monitor_id, &r, 1);
+
 // оверлей закрылся:  nsc.set_rects(client, monitor_id, NULL, 0);
 // PLUGIN_EXIT:       nsc.unregister_client(client); noshare_cover_unbind(&nsc);
 ```

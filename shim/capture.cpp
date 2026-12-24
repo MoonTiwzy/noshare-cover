@@ -408,6 +408,8 @@ namespace nsc {
                 bool   gone   = false;
                 bool   blur   = false;
             };
+            if (nsc_overlaid(mon->m_id))
+                return false; // no window gets a cover, see paintCovers
             const auto res = mon->resources();
             const bool canSwapScene =
                 !res.expired() && res->hasMirrorFB() && !mon->isMirror() && !(g_pSessionLockManager && g_pSessionLockManager->isSessionLocked());

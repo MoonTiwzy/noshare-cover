@@ -812,6 +812,13 @@ pub extern "C" fn nsc_has_extra_rects() -> bool {
     guard(false, extra::has_any)
 }
 
+/// Whether another plugin's picture lies over every window of the monitor right now, so
+/// that only its rects are covered and not the windows (see `extra::set_overlay`).
+#[unsafe(no_mangle)]
+pub extern "C" fn nsc_overlaid(monitor: i64) -> bool {
+    guard(false, || extra::overlaid(monitor))
+}
+
 /// Extra rects for one monitor. Returns the total count (may exceed `cap`).
 ///
 /// # Safety

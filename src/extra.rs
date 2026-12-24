@@ -9,6 +9,8 @@
 //! - fill: black or the cover of a specific window (by Hyprland window address,
 //!   as in `hyprctl clients`), so the overlay tile shows the same image
 //!   as the window itself in the screencast;
+//! - `set_overlay` is `set_rects` for a client whose picture lies over every window of
+//!   the monitor (an open overview): the windows below get no covers of their own then;
 //! - `unregister` removes everything the client holds (call it on plugin unload).
 //!
 //! API v1 (`nsc_api_clear_extra_rects` / `nsc_api_add_extra_rect`)
@@ -78,6 +80,8 @@ struct Client {
     id: u64,
     name: String,
     rects: Vec<MonitorRect>,
+    /// Monitors where its picture lies over every window (see `set_overlay`).
+    overlays: Vec<i64>,
 }
 
 #[derive(Debug)]
@@ -126,6 +130,7 @@ fn legacy(c: &mut Clients) -> &mut Client {
         id: LEGACY_CLIENT,
         name: "legacy".into(),
         rects: Vec::new(),
+        overlays: Vec::new(),
     });
     let last = c.list.len() - 1;
     &mut c.list[last]
@@ -140,6 +145,7 @@ pub fn register(name: &str) -> u64 {
         id,
         name: name.chars().take(64).collect(),
         rects: Vec::new(),
+        overlays: Vec::new(),
     });
     id
 }
@@ -151,11 +157,20 @@ pub fn unregister(id: u64) {
     gone_list().retain(|g| g.client != id);
 }
 
-fn set_rects_iter(id: u64, monitor: i64, rects: impl IntoIterator<Item = CoverRect>) -> bool {
+fn set_rects_iter(
+    id: u64,
+    monitor: i64,
+    rects: impl IntoIterator<Item = CoverRect>,
+    overlay: bool,
+) -> bool {
     let mut c = clients();
     let Some(cl) = client_mut(&mut c, id) else {
         return false;
     };
+    cl.overlays.retain(|&m| m != monitor);
+    if overlay {
+        cl.overlays.push(monitor);
+    }
     cl.rects.retain(|r| r.monitor != monitor);
     let room = MAX_RECTS_PER_CLIENT.saturating_sub(cl.rects.len());
     cl.rects.extend(
@@ -172,7 +187,22 @@ fn set_rects_iter(id: u64, monitor: i64, rects: impl IntoIterator<Item = CoverRe
 /// Replace all of the client's rects on a monitor. An empty list clears the monitor.
 /// `false` if the client doesn't exist (never registered or already unregistered).
 pub fn set_rects(id: u64, monitor: i64, rects: &[CoverRect]) -> bool {
-    set_rects_iter(id, monitor, rects.iter().copied())
+    set_rects_iter(id, monitor, rects.iter().copied(), false)
+}
+
+/// `set_rects` of a client whose picture covers the whole monitor and lies over every
+/// window there, until its next `set_rects`: nobody sees the windows, so only the rects
+/// are covered, and whatever the client left without one is its own to answer for.
+pub fn set_overlay(id: u64, monitor: i64, rects: &[CoverRect]) -> bool {
+    set_rects_iter(id, monitor, rects.iter().copied(), true)
+}
+
+/// Whether some client's picture lies over the windows of a monitor.
+pub fn overlaid(monitor: i64) -> bool {
+    clients()
+        .list
+        .iter()
+        .any(|cl| cl.overlays.contains(&monitor))
 }
 
 /// Clear the client's rects on all monitors, keeping it registered.
@@ -181,6 +211,7 @@ fn clear_client(id: u64) -> bool {
     match client_mut(&mut c, id) {
         Some(cl) => {
             cl.rects.clear();
+            cl.overlays.clear();
             refresh_has_rects(&c);
             true
         }
@@ -353,16 +384,17 @@ pub extern "C" fn nsc_api_unregister_client(client: u64) {
 
 /// # Safety
 /// `rects` points to `count` elements (or NULL when `count == 0`).
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn nsc_api_set_rects(
+unsafe fn set_from_c(
     client: u64,
     monitor_id: i32,
     rects: *const CRect,
     count: usize,
+    overlay: bool,
 ) -> bool {
     crate::ffi::guard(false, || {
+        let monitor = i64::from(monitor_id);
         if count == 0 {
-            return set_rects(client, i64::from(monitor_id), &[]);
+            return set_rects_iter(client, monitor, [], overlay);
         }
         if rects.is_null() {
             return false;
@@ -377,12 +409,32 @@ pub unsafe extern "C" fn nsc_api_set_rects(
         }
         let n = count.min(MAX_RECTS_PER_CLIENT);
         let slice = unsafe { std::slice::from_raw_parts(rects, n) };
-        set_rects_iter(
-            client,
-            i64::from(monitor_id),
-            slice.iter().map(CoverRect::from),
-        )
+        set_rects_iter(client, monitor, slice.iter().map(CoverRect::from), overlay)
     })
+}
+
+/// # Safety
+/// `rects` points to `count` elements (or NULL when `count == 0`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nsc_api_set_rects(
+    client: u64,
+    monitor_id: i32,
+    rects: *const CRect,
+    count: usize,
+) -> bool {
+    unsafe { set_from_c(client, monitor_id, rects, count, false) }
+}
+
+/// # Safety
+/// `rects` points to `count` elements (or NULL when `count == 0`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nsc_api_set_overlay(
+    client: u64,
+    monitor_id: i32,
+    rects: *const CRect,
+    count: usize,
+) -> bool {
+    unsafe { set_from_c(client, monitor_id, rects, count, true) }
 }
 
 #[unsafe(no_mangle)]
@@ -495,6 +547,28 @@ mod tests {
             "{xs:?}"
         );
         assert_eq!(for_monitor(2).len(), 1);
+
+        // an overlay is a set of rects too, on its monitor only, until the next plain set
+        assert!(set_overlay(a, 1, &[r(6.0)]));
+        assert!(overlaid(1) && !overlaid(2));
+        let xs: Vec<f64> = for_monitor(1).iter().map(|c| c.x).collect();
+        assert_eq!(
+            (xs.len(), xs.contains(&6.0), xs.contains(&5.0)),
+            (2, true, false)
+        );
+        assert!(set_overlay(a, 1, &[])); // one that shows nothing hidden
+        assert!(overlaid(1) && for_monitor(1).len() == 1);
+        assert!(set_rects(b, 1, &[r(3.0)])); // another client says nothing about it
+        assert!(overlaid(1));
+        assert!(set_rects(a, 1, &[r(5.0)]));
+        assert!(!overlaid(1));
+        assert!(set_overlay(a, 1, &[r(5.0)]) && set_overlay(a, 2, &[r(9.0)]));
+        assert!(clear_client(a) && !overlaid(1) && !overlaid(2));
+        let gone = register("gone");
+        assert!(set_overlay(gone, 1, &[]) && overlaid(1));
+        unregister(gone);
+        assert!(!overlaid(1) && !set_overlay(gone, 1, &[]) && !overlaid(1));
+        assert!(set_rects(a, 1, &[r(5.0)]) && set_rects(a, 2, &[r(9.0)]));
 
         // window cover fill is passed through
         let cover = CRect {

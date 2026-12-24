@@ -18,6 +18,9 @@
  *     noshare_cover_rect r[] = {{x, y, w, h, rounding, window_address, NOSHARE_COVER_FILL_WINDOW}};
  *     g_nsc.set_rects(g_client, monitor_id, r, 1);
  *
+ *     // an overlay over the whole monitor, windows and all (if g_nsc.set_overlay is there):
+ *     g_nsc.set_overlay(g_client, monitor_id, r, 1);
+ *
  *     // overlay closed:             g_nsc.set_rects(g_client, monitor_id, NULL, 0);
  *     // unloading your plugin:      g_nsc.unregister_client(g_client); noshare_cover_unbind(&g_nsc);
  *
@@ -66,6 +69,14 @@ typedef struct {
      * from here, renderMonitor is free. With a callback set you can release the handle
      * right away (noshare_cover_drop_handle) so it doesn't block noshare-cover unload. */
     bool (*set_gone_callback)(uint64_t client, void (*cb)(void* user), void* user);
+
+    /* v2, optional (NULL in older builds): set_rects for a client whose picture fills the
+     * monitor and lies over every window there, like an open overview. Nobody sees the
+     * windows then, so they get no covers at their own places, which would lie on top of
+     * your picture; only your rects do, and layers as ever. Whatever of a hidden window you
+     * show without a rect is in the capture. Call it instead of set_rects with every frame;
+     * the next set_rects (or clear_client_rects) takes it back. */
+    bool (*set_overlay)(uint64_t client, int monitor_id, const noshare_cover_rect* rects, size_t count);
 
     /* v1, kept for compatibility */
     void (*clear_extra_rects)(void);
@@ -150,6 +161,7 @@ static inline int noshare_cover_bind(noshare_cover_api* api) {
     NOSHARE_COVER__SYM(set_rects, "noshare_cover_set_rects");
     NOSHARE_COVER__SYM(clear_client_rects, "noshare_cover_clear_client_rects");
     NOSHARE_COVER__SYM(set_gone_callback, "noshare_cover_set_gone_callback");
+    NOSHARE_COVER__SYM(set_overlay, "noshare_cover_set_overlay");
 #undef NOSHARE_COVER__SYM
 
     return (api->register_client && api->unregister_client && api->set_rects && api->clear_client_rects) ? 0 : 2;

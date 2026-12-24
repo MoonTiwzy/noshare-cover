@@ -168,7 +168,11 @@ namespace nsc {
                     continue;
                 const double scale = (std::isfinite(mon->m_scale) && mon->m_scale > 0.0) ? mon->m_scale : 1.0;
                 const CBox   global{r.x, r.y, std::max(r.w, 1.0), std::max(r.h, 1.0)};
-                const auto   box   = zoomed(mon, global.copy().translate(-mon->m_position).scale(scale)).translate(-capturePos);
+                // whole pixels, outwards: CRegion cuts fractions off, and a line of the window would
+                // show along the edge of its cover
+                const auto   exact = zoomed(mon, global.copy().translate(-mon->m_position).scale(scale)).translate(-capturePos);
+                const double left = std::floor(exact.x), top = std::floor(exact.y);
+                const CBox   box{left, top, std::ceil(exact.x + exact.w) - left, std::ceil(exact.y + exact.h) - top};
                 const int    round = safeRound(r.rounding * scale * zoomScale(mon));
                 if (!std::isfinite(box.w) || !std::isfinite(box.h) || box.w < 1 || box.h < 1 || (!captureRect.empty() && !box.overlaps(captureRect)))
                     continue;
@@ -529,6 +533,9 @@ namespace nsc {
             return region;
         };
         std::vector<std::pair<size_t, CRegion>> drawn; // covers (or black) drawn, per window
+        // Another plugin's picture lies over all of them, an open overview: a cover here would
+        // lie on top of it. What it shows of hidden windows comes as rects (paintExtraRects).
+        const bool overlaid = nsc_overlaid(mon->m_id);
 
         // bottom to top, as Hyprland stacks them: where two covers overlap, the upper one stays
         std::vector<size_t> order(visible.size());
@@ -536,7 +543,7 @@ namespace nsc {
         std::ranges::stable_sort(order, {}, [&](size_t k) { return visible[k].geo.layer; });
 
         for (const size_t i : order) {
-            if (!visible[i].rules || visible[i].gone)
+            if (overlaid || !visible[i].rules || visible[i].gone)
                 continue;
             const auto& w     = visible[i].w;
             const auto& rules = *visible[i].rules;

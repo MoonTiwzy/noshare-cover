@@ -174,6 +174,9 @@ bool     nsc_cover_alive(uint64_t cover_id);
 size_t   nsc_take_notification(char* buf, size_t cap);
 /* Fast lock-free check: whether any plugin currently holds extra rects on any monitor. */
 bool     nsc_has_extra_rects(void);
+/* Whether another plugin's picture lies over every window of the monitor right now: then
+ * only its rects are covered, not the windows (see set_overlay in noshare_cover_api.h). */
+bool     nsc_overlaid(int64_t monitor_id);
 size_t   nsc_extra_rects(int64_t monitor_id, nsc_extra_rect* out, size_t cap);
 /* The answer of `hyprctl clients` or `activewindow` (text, len bytes) with noScreenShare and
  * noScreenShareCover for every window in it that windows has. Returns the length of the
@@ -189,6 +192,7 @@ void     nsc_api_notify_gone(void);
 uint64_t nsc_api_register_client(const char* name);
 void     nsc_api_unregister_client(uint64_t client);
 bool     nsc_api_set_rects(uint64_t client, int monitor_id, const noshare_cover_rect* rects, size_t count);
+bool     nsc_api_set_overlay(uint64_t client, int monitor_id, const noshare_cover_rect* rects, size_t count);
 bool     nsc_api_clear_client_rects(uint64_t client);
 void     nsc_api_clear_extra_rects(void);
 void     nsc_api_add_extra_rect(int monitor_id, double x, double y, double w, double h, double rounding);

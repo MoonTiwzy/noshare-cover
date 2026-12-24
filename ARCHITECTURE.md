@@ -91,6 +91,8 @@ legacy CUDA `nvdec` opt-in (`NSC_NVDEC=1`).
      stale GPU textures are freed immediately. Blur effects cap workbuffers to 2 ping-pong
      targets using sub-rect viewports.
 5. Rectangles from other plugins (gloview's overview tiles) get black or the window's cover.
+   While a client says that its picture lies over every window of the monitor (`set_overlay`),
+   step 3 paints nothing for windows: only the rectangles and the hidden layers are covered.
 6. `nsc_end_frame`: covers untouched for >2 s during active capture trigger soft-idle (`idle(true)`)
    to release GPU/scratch buffers promptly; covers nobody showed for 5 s (including the default
    cover) are closed (for video that stops the thread); one on a captured monitor that doesn't

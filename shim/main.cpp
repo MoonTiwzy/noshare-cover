@@ -193,6 +193,9 @@ NSC_PUBLIC void noshare_cover_unregister_client(uint64_t client) {
 NSC_PUBLIC bool noshare_cover_set_rects(uint64_t client, int monitor_id, const noshare_cover_rect* rects, size_t count) {
     return nsc_api_set_rects(client, monitor_id, rects, count);
 }
+NSC_PUBLIC bool noshare_cover_set_overlay(uint64_t client, int monitor_id, const noshare_cover_rect* rects, size_t count) {
+    return nsc_api_set_overlay(client, monitor_id, rects, count);
+}
 NSC_PUBLIC bool noshare_cover_clear_client_rects(uint64_t client) {
     return nsc_api_clear_client_rects(client);
 }
