@@ -111,48 +111,18 @@ static int noshare_cover__find(struct dl_phdr_info* info, size_t size, void* dat
     return 1;
 }
 
-/*
- * Find the loaded noshare-cover and bind its functions.
- * 0: ok (v2 available); 1: plugin not loaded; 2: old version without v2
- * (v1 functions are still filled in if present); 3: dlopen failed.
- *
- * Every loaded object with "noshare-cover" in its path is a candidate (another plugin built
- * in a directory of that name, say); the first one that exports the API is taken.
- */
-static inline int noshare_cover_bind(noshare_cover_api* api) {
-    void*  h      = NULL;
-    int    failed = 0;
-    size_t skip;
-
-    if (!api)
-        return 1;
-
-    memset(api, 0, sizeof *api);
-
-    for (skip = 0;; ++skip) {
-        noshare_cover__search search = {NULL, skip};
-        dl_iterate_phdr(noshare_cover__find, &search);
-        if (!search.path)
-            return failed ? 3 : 1;
-        h = dlopen(search.path, RTLD_LAZY | RTLD_NOLOAD);
-        if (!h) {
-            failed = 1;
-            continue;
-        }
-        /* every version exports add_extra_rect (v1), v2 on api_version too */
-        if (dlsym(h, "noshare_cover_add_extra_rect") || dlsym(h, "noshare_cover_api_version"))
-            break;
-        dlclose(h);
-    }
-    api->handle = h;
-
+/* Fills everything but the handle. */
+static inline int noshare_cover__fill(noshare_cover_api* api, void* h) {
 #define NOSHARE_COVER__SYM(field, name) *(void**)(&api->field) = dlsym(h, name)
     NOSHARE_COVER__SYM(clear_extra_rects, "noshare_cover_clear_extra_rects");
     NOSHARE_COVER__SYM(add_extra_rect, "noshare_cover_add_extra_rect");
 
     uint32_t (*version)(void) = NULL;
     *(void**)(&version)       = dlsym(h, "noshare_cover_api_version");
-    api->version              = version ? version() : 1;
+    /* every version exports add_extra_rect (v1), v2 on api_version too */
+    if (!version && !api->add_extra_rect)
+        return 1;
+    api->version = version ? version() : 1;
     if (api->version < 2)
         return 2;
 
@@ -165,6 +135,64 @@ static inline int noshare_cover_bind(noshare_cover_api* api) {
 #undef NOSHARE_COVER__SYM
 
     return (api->register_client && api->unregister_client && api->set_rects && api->clear_client_rects) ? 0 : 2;
+}
+
+/*
+ * Bind the functions of the plugin that was opened as `plugin` (CPlugin::m_handle, for each of
+ * g_pPluginSystem->getAllPlugins()). The sure way: noshare-cover may stay in memory after it
+ * was unloaded, and a search (noshare_cover_bind) can't tell such a copy from the one that
+ * runs. 0: ok (v2 available); 1: not noshare-cover; 2: old version without v2. Holds nothing:
+ * api->handle stays NULL, so set_gone_callback is a must.
+ */
+static inline int noshare_cover_bind_handle(noshare_cover_api* api, void* plugin) {
+    if (!api)
+        return 1;
+    memset(api, 0, sizeof *api);
+    return plugin ? noshare_cover__fill(api, plugin) : 1;
+}
+
+/*
+ * Find the loaded noshare-cover and bind its functions.
+ * 0: ok (v2 available); 1: plugin not loaded; 2: old version without v2
+ * (v1 functions are still filled in if present); 3: dlopen failed.
+ *
+ * Every loaded object with "noshare-cover" in its path is a candidate (another plugin built
+ * in a directory of that name, say). Of those that export the API the last one loaded is
+ * taken: after an update the previous copy may still be in memory, before it.
+ */
+static inline int noshare_cover_bind(noshare_cover_api* api) {
+    void*  found  = NULL;
+    int    failed = 0;
+    size_t skip;
+
+    if (!api)
+        return 1;
+
+    memset(api, 0, sizeof *api);
+
+    for (skip = 0;; ++skip) {
+        noshare_cover__search search = {NULL, skip};
+        void*                 h;
+        dl_iterate_phdr(noshare_cover__find, &search);
+        if (!search.path)
+            break;
+        h = dlopen(search.path, RTLD_LAZY | RTLD_NOLOAD);
+        if (!h) {
+            failed = 1;
+            continue;
+        }
+        if (dlsym(h, "noshare_cover_add_extra_rect") || dlsym(h, "noshare_cover_api_version")) {
+            void* const earlier = found;
+            found               = h;
+            h                   = earlier;
+        }
+        if (h)
+            dlclose(h);
+    }
+    if (!found)
+        return failed ? 3 : 1;
+    api->handle = found;
+    return noshare_cover__fill(api, found);
 }
 
 /* Release the RTLD_NOLOAD reference but keep the pointers. Only together with
