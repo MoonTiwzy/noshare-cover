@@ -169,10 +169,10 @@ namespace nsc {
                 const double scale = (std::isfinite(mon->m_scale) && mon->m_scale > 0.0) ? mon->m_scale : 1.0;
                 const CBox   global{r.x, r.y, std::max(r.w, 1.0), std::max(r.h, 1.0)};
                 // whole pixels, outwards: CRegion cuts fractions off, and a line of the window would
-                // show along the edge of its cover
+                // show along the edge of its cover. What the scale adds in the ninth digit is none.
                 const auto   exact = zoomed(mon, global.copy().translate(-mon->m_position).scale(scale)).translate(-capturePos);
-                const double left = std::floor(exact.x), top = std::floor(exact.y);
-                const CBox   box{left, top, std::ceil(exact.x + exact.w) - left, std::ceil(exact.y + exact.h) - top};
+                const double left = std::floor(exact.x + 1e-3), top = std::floor(exact.y + 1e-3);
+                const CBox   box{left, top, std::ceil(exact.x + exact.w - 1e-3) - left, std::ceil(exact.y + exact.h - 1e-3) - top};
                 const int    round = safeRound(r.rounding * scale * zoomScale(mon));
                 if (!std::isfinite(box.w) || !std::isfinite(box.h) || box.w < 1 || box.h < 1 || (!captureRect.empty() && !box.overlaps(captureRect)))
                     continue;

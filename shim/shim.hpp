@@ -337,6 +337,8 @@ namespace nsc {
 
     // capture.cpp
     void                installHooks();
+    // Whether captures go through us: not while another plugin holds renderMonitor.
+    bool                hooked();
     void                removeHooks();
     void                forgetCaptureClients(); // what was found out about the show_to / hide_from lists (config reload)
     void                onMonitorRemoved(const PHLMONITOR& mon);

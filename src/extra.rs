@@ -10,7 +10,9 @@
 //!   as in `hyprctl clients`), so the overlay tile shows the same image
 //!   as the window itself in the screencast;
 //! - `set_overlay` is `set_rects` for a client whose picture lies over every window of
-//!   the monitor (an open overview): the windows below get no covers of their own then;
+//!   the monitor (an open overview): the windows below get no covers of their own then.
+//!   It holds for the picture it was said for: the next one starts without it
+//!   (`end_overlays`), so a client that forgets it leaves nothing uncovered;
 //! - `unregister` removes everything the client holds (call it on plugin unload).
 //!
 //! API v1 (`nsc_api_clear_extra_rects` / `nsc_api_add_extra_rect`)
@@ -191,8 +193,8 @@ pub fn set_rects(id: u64, monitor: i64, rects: &[CoverRect]) -> bool {
 }
 
 /// `set_rects` of a client whose picture covers the whole monitor and lies over every
-/// window there, until its next `set_rects`: nobody sees the windows, so only the rects
-/// are covered, and whatever the client left without one is its own to answer for.
+/// window there, in the frame under way: nobody sees the windows, so only the rects are
+/// covered, and whatever the client left without one is its own to answer for.
 pub fn set_overlay(id: u64, monitor: i64, rects: &[CoverRect]) -> bool {
     set_rects_iter(id, monitor, rects.iter().copied(), true)
 }
@@ -203,6 +205,62 @@ pub fn overlaid(monitor: i64) -> bool {
         .list
         .iter()
         .any(|cl| cl.overlays.contains(&monitor))
+}
+
+/// A new picture of the monitor is drawn: whoever lies over its windows has to say so again.
+pub fn end_overlays(monitor: i64) {
+    for cl in &mut clients().list {
+        cl.overlays.retain(|&m| m != monitor);
+    }
+}
+
+/// The monitor is gone, and the next one may get its number.
+pub fn forget_monitor(monitor: i64) {
+    let mut c = clients();
+    for cl in &mut c.list {
+        cl.overlays.retain(|&m| m != monitor);
+        cl.rects.retain(|r| r.monitor != monitor);
+    }
+    refresh_has_rects(&c);
+}
+
+/// What one client says about a monitor: its id, its rects there, whether it is an overlay.
+type Said = (u64, Vec<CoverRect>, bool);
+
+/// What was said for the picture on the monitor, while a capture draws one of its own
+/// (without the surfaces with a transparent cover), for which clients speak anew.
+static PUT_BY: Mutex<Vec<(i64, Vec<Said>)>> = Mutex::new(Vec::new());
+
+fn put_by() -> MutexGuard<'static, Vec<(i64, Vec<Said>)>> {
+    PUT_BY.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Puts the clients' words about a monitor by. The rects stay for whoever says nothing.
+pub fn redraw_begins(monitor: i64) {
+    let said = clients()
+        .list
+        .iter()
+        .map(|cl| {
+            let rects = cl.rects.iter().filter(|r| r.monitor == monitor);
+            (
+                cl.id,
+                rects.map(|r| r.rect).collect(),
+                cl.overlays.contains(&monitor),
+            )
+        })
+        .collect();
+    put_by().push((monitor, said));
+    end_overlays(monitor);
+}
+
+/// And takes them back: they belong to the picture that is still on the monitor.
+pub fn redraw_ends() {
+    let Some((monitor, said)) = put_by().pop() else {
+        return;
+    };
+    for (id, rects, overlay) in said {
+        set_rects_iter(id, monitor, rects, overlay);
+    }
 }
 
 /// Clear the client's rects on all monitors, keeping it registered.
@@ -271,6 +329,7 @@ pub fn reset() {
     c.next_id = LEGACY_CLIENT + 1;
     refresh_has_rects(&c);
     gone_list().clear();
+    put_by().clear();
 }
 
 /// For debugging: how many rects each client holds.
@@ -568,6 +627,32 @@ mod tests {
         assert!(set_overlay(gone, 1, &[]) && overlaid(1));
         unregister(gone);
         assert!(!overlaid(1) && !set_overlay(gone, 1, &[]) && !overlaid(1));
+        assert!(set_rects(a, 1, &[r(5.0)]) && set_rects(a, 2, &[r(9.0)]));
+
+        // it ends with the picture it was said for, the rects do not
+        assert!(set_overlay(a, 1, &[r(5.0)]) && set_overlay(a, 2, &[r(9.0)]));
+        end_overlays(1);
+        assert!(!overlaid(1) && overlaid(2));
+        assert_eq!(for_monitor(1).len(), 2);
+
+        // a picture drawn for a capture alone has its own, and leaves the monitor's alone
+        redraw_begins(2);
+        assert!(!overlaid(2), "nobody has drawn into it yet");
+        assert_eq!(for_monitor(2).len(), 1, "covered all the same");
+        assert!(set_overlay(b, 2, &[r(7.0), r(8.0)]));
+        assert_eq!((overlaid(2), for_monitor(2).len()), (true, 3));
+        redraw_ends();
+        assert_eq!((overlaid(2), for_monitor(2).len()), (true, 1));
+        redraw_ends(); // one too many does nothing
+        redraw_begins(1);
+        assert!(set_overlay(a, 1, &[]) && overlaid(1));
+        redraw_ends();
+        assert_eq!((overlaid(1), for_monitor(1).len()), (false, 2));
+
+        // a monitor that is gone takes everything with it
+        assert!(set_overlay(a, 4, &[r(1.0)]));
+        forget_monitor(4);
+        assert!(!overlaid(4) && for_monitor(4).is_empty());
         assert!(set_rects(a, 1, &[r(5.0)]) && set_rects(a, 2, &[r(9.0)]));
 
         // window cover fill is passed through

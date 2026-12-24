@@ -318,12 +318,13 @@ boxes too - with black or with the same cover as the window. Header-only, nothin
 static noshare_cover_api nsc;
 static uint64_t          client;
 
-// PLUGIN_INIT (or later, once noshare-cover is there)
-if (noshare_cover_bind(&nsc) == 0) {
+// PLUGIN_INIT (or later, once noshare-cover is there). By its handle: after an update the
+// previous copy may still be in memory, and noshare_cover_bind, which searches, can find it
+for (auto* p : g_pPluginSystem->getAllPlugins()) {
+    if (noshare_cover_bind_handle(&nsc, p->m_handle) != 0 || !nsc.set_gone_callback)
+        continue;
     client = nsc.register_client("my-overlay");
-    // optional: hear about noshare-cover unloading and don't pin it in memory
-    if (nsc.set_gone_callback && nsc.set_gone_callback(client, on_gone, NULL))
-        noshare_cover_drop_handle(&nsc);
+    nsc.set_gone_callback(client, on_gone, NULL); // forget nsc and client there
 }
 
 // each overlay frame, per monitor - atomically replaces this client's rects there
@@ -331,7 +332,8 @@ noshare_cover_rect r = {x, y, w, h, rounding, window_address, NOSHARE_COVER_FILL
 nsc.set_rects(client, monitor_id, &r, 1);
 
 // the same for an overlay that fills the monitor and lies over every window (an overview):
-// the windows below get no covers of their own, which would lie on top of the overlay
+// the windows below get no covers of their own, which would lie on top of the overlay. It
+// counts for the picture being drawn: say it each time you add yours at RENDER_POST_WINDOWS
 if (nsc.set_overlay)
     nsc.set_overlay(client, monitor_id, &r, 1);
 

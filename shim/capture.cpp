@@ -345,6 +345,12 @@ namespace nsc {
             bool                      cursor = self && self->m_overlayCursor; // the scene has the software cursor
             SP<Render::ITexture>      image; // what Hyprland draws the frame from, for blur and pixelate
             std::optional<CSceneSwap> scene;
+            bool                      redrawn = false; // other plugins spoke about a picture of ours
+            const auto                endRedraw = [&redrawn] {
+                if (std::exchange(redrawn, false))
+                    nsc_redraw_ends();
+            };
+            const Hyprutils::Utils::CScopeGuard backToMonitor{endRedraw};
             {
                 const auto mon = ctx.m_data.pMonitor.lock();
                 if (mon && self && self->m_session) {
@@ -357,7 +363,12 @@ namespace nsc {
                         // transparent surface is shown. A client that sees hidden surfaces as they
                         // are (a screenshot tool, a shell's own captures) gets what it asked for.
                         cursor = cursor || !client.sees(SRuleValues{});
-                        left   = scene.emplace(ctx, mon, gone.keys, cursor).drawn();
+                        // An overlay of another plugin is drawn into the scene again, or no more.
+                        nsc_redraw_begins(mon->m_id);
+                        redrawn = true;
+                        left    = scene.emplace(ctx, mon, gone.keys, cursor).drawn();
+                        if (!left) // the monitor's own picture is captured after all
+                            endRedraw();
                     }
                 }
                 if (mon && !mon->resources().expired())
@@ -838,8 +849,14 @@ namespace nsc {
     }
 
     void onMonitorRemoved(const PHLMONITOR& mon) {
-        if (mon)
-            g_zoom.erase(mon->m_id);
+        if (!mon)
+            return;
+        g_zoom.erase(mon->m_id);
+        nsc_forget_monitor(mon->m_id);
+    }
+
+    bool hooked() {
+        return g_hook != nullptr;
     }
 
     std::optional<CBox> zoomBox(const PHLMONITOR& mon) {

@@ -177,6 +177,14 @@ bool     nsc_has_extra_rects(void);
 /* Whether another plugin's picture lies over every window of the monitor right now: then
  * only its rects are covered, not the windows (see set_overlay in noshare_cover_api.h). */
 bool     nsc_overlaid(int64_t monitor_id);
+/* A new picture of the monitor is drawn: overlays have to be said again. */
+void     nsc_end_overlays(int64_t monitor_id);
+/* The monitor is gone, and so is everything other plugins said about it. */
+void     nsc_forget_monitor(int64_t monitor_id);
+/* A capture draws the monitor anew for itself (CSceneSwap): what plugins say in between is
+ * about that picture, then what they said about the one on the monitor holds again. */
+void     nsc_redraw_begins(int64_t monitor_id);
+void     nsc_redraw_ends(void);
 size_t   nsc_extra_rects(int64_t monitor_id, nsc_extra_rect* out, size_t cap);
 /* The answer of `hyprctl clients` or `activewindow` (text, len bytes) with noScreenShare and
  * noScreenShareCover for every window in it that windows has. Returns the length of the

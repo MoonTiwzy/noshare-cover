@@ -313,12 +313,13 @@ hl.layer_rule({ match = { namespace = "waybar" }, no_screen_share = true,
 static noshare_cover_api nsc;
 static uint64_t          client;
 
-// PLUGIN_INIT (или позже, когда noshare-cover появился)
-if (noshare_cover_bind(&nsc) == 0) {
+// PLUGIN_INIT (или позже, когда noshare-cover появился). По дескриптору: после обновления
+// прежняя копия может остаться в памяти, и noshare_cover_bind, который ищет, найдёт её
+for (auto* p : g_pPluginSystem->getAllPlugins()) {
+    if (noshare_cover_bind_handle(&nsc, p->m_handle) != 0 || !nsc.set_gone_callback)
+        continue;
     client = nsc.register_client("my-overlay");
-    // необязательно: узнать о выгрузке noshare-cover и не держать его в памяти
-    if (nsc.set_gone_callback && nsc.set_gone_callback(client, on_gone, NULL))
-        noshare_cover_drop_handle(&nsc);
+    nsc.set_gone_callback(client, on_gone, NULL); // там забудьте nsc и client
 }
 
 // каждый кадр оверлея, на монитор: атомарно заменяет прямоугольники этого клиента на нём
@@ -326,7 +327,8 @@ noshare_cover_rect r = {x, y, w, h, rounding, window_address, NOSHARE_COVER_FILL
 nsc.set_rects(client, monitor_id, &r, 1);
 
 // то же для оверлея на весь монитор поверх всех окон (обзор): окна под ним не получают
-// своих обложек, иначе те легли бы поверх оверлея
+// своих обложек, иначе те легли бы поверх оверлея. Относится к картинке, которая сейчас
+// рисуется: вызывайте каждый раз, когда добавляете свою на RENDER_POST_WINDOWS
 if (nsc.set_overlay)
     nsc.set_overlay(client, monitor_id, &r, 1);
 

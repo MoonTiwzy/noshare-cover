@@ -819,6 +819,30 @@ pub extern "C" fn nsc_overlaid(monitor: i64) -> bool {
     guard(false, || extra::overlaid(monitor))
 }
 
+/// A new picture of the monitor is drawn: overlays have to be said again.
+#[unsafe(no_mangle)]
+pub extern "C" fn nsc_end_overlays(monitor: i64) {
+    guard((), || extra::end_overlays(monitor));
+}
+
+/// The monitor is gone, and so is everything other plugins said about it.
+#[unsafe(no_mangle)]
+pub extern "C" fn nsc_forget_monitor(monitor: i64) {
+    guard((), || extra::forget_monitor(monitor));
+}
+
+/// A capture draws the monitor anew for itself: what plugins say until `nsc_redraw_ends`
+/// is about that picture (see `extra::redraw_begins`).
+#[unsafe(no_mangle)]
+pub extern "C" fn nsc_redraw_begins(monitor: i64) {
+    guard((), || extra::redraw_begins(monitor));
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nsc_redraw_ends() {
+    guard((), extra::redraw_ends);
+}
+
 /// Extra rects for one monitor. Returns the total count (may exceed `cap`).
 ///
 /// # Safety

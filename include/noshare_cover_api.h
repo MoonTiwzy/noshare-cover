@@ -10,15 +10,19 @@
  *
  *     #include "noshare_cover_api.h"
  *
- *     static noshare_cover_api g_nsc;          // in PLUGIN_INIT:
- *     if (noshare_cover_bind(&g_nsc) == 0)
- *         g_client = g_nsc.register_client("gloview");
+ *     static noshare_cover_api g_nsc;          // in PLUGIN_INIT or later:
+ *     for (auto* p : g_pPluginSystem->getAllPlugins())
+ *         if (noshare_cover_bind_handle(&g_nsc, p->m_handle) == 0 && g_nsc.set_gone_callback) {
+ *             g_client = g_nsc.register_client("gloview");
+ *             g_nsc.set_gone_callback(g_client, on_gone, NULL);   // forget g_nsc and g_client there
+ *         }
  *
  *     // every overlay frame (or when tiles move), per monitor:
  *     noshare_cover_rect r[] = {{x, y, w, h, rounding, window_address, NOSHARE_COVER_FILL_WINDOW}};
  *     g_nsc.set_rects(g_client, monitor_id, r, 1);
  *
- *     // an overlay over the whole monitor, windows and all (if g_nsc.set_overlay is there):
+ *     // an overlay over the whole monitor, windows and all (if g_nsc.set_overlay is there),
+ *     // in every frame it is drawn into:
  *     g_nsc.set_overlay(g_client, monitor_id, r, 1);
  *
  *     // overlay closed:             g_nsc.set_rects(g_client, monitor_id, NULL, 0);
@@ -74,9 +78,17 @@ typedef struct {
      * monitor and lies over every window there, like an open overview. Nobody sees the
      * windows then, so they get no covers at their own places, which would lie on top of
      * your picture; only your rects do, and layers as ever. Whatever of a hidden window you
-     * show without a rect is in the capture. Call it instead of set_rects with every frame;
-     * the next set_rects (or clear_client_rects) takes it back. */
+     * show without a rect is in the capture.
+     *
+     * It is about the picture that is being drawn. Call it at RENDER_POST_WINDOWS, where you
+     * add your picture, every time that stage comes: a capture may draw the monitor once more
+     * for itself. The rects stay until they are replaced, but the next picture starts without
+     * the overlay, and the windows are covered again unless you say otherwise. */
     bool (*set_overlay)(uint64_t client, int monitor_id, const noshare_cover_rect* rects, size_t count);
+
+    /* v2, optional (NULL in older builds): whether captures are covered at all right now. Not
+     * so while another plugin holds the function that noshare-cover hooks. */
+    bool (*active)(void);
 
     /* v1, kept for compatibility */
     void (*clear_extra_rects)(void);
@@ -132,6 +144,7 @@ static inline int noshare_cover__fill(noshare_cover_api* api, void* h) {
     NOSHARE_COVER__SYM(clear_client_rects, "noshare_cover_clear_client_rects");
     NOSHARE_COVER__SYM(set_gone_callback, "noshare_cover_set_gone_callback");
     NOSHARE_COVER__SYM(set_overlay, "noshare_cover_set_overlay");
+    NOSHARE_COVER__SYM(active, "noshare_cover_active");
 #undef NOSHARE_COVER__SYM
 
     return (api->register_client && api->unregister_client && api->set_rects && api->clear_client_rects) ? 0 : 2;
@@ -158,7 +171,8 @@ static inline int noshare_cover_bind_handle(noshare_cover_api* api, void* plugin
  *
  * Every loaded object with "noshare-cover" in its path is a candidate (another plugin built
  * in a directory of that name, say). Of those that export the API the last one loaded is
- * taken: after an update the previous copy may still be in memory, before it.
+ * taken: after an update the previous copy may still be in memory, before it. That is a
+ * guess: a copy that was unloaded may as well be the last one. Prefer noshare_cover_bind_handle.
  */
 static inline int noshare_cover_bind(noshare_cover_api* api) {
     void*  found  = NULL;

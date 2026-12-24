@@ -30,6 +30,7 @@ namespace nsc {
         CHyprSignalListener g_onLayerRules;
         CHyprSignalListener g_onScreenshareState;
         CHyprSignalListener g_onMonitorRemoved;
+        CHyprSignalListener g_onRender;
 
         // Kept in main.cpp (which already instantiates std::format for PluginAPI) so
         // config.cpp doesn't pay for CConfigValue's RASSERT/std::format template bloat.
@@ -51,6 +52,7 @@ namespace nsc {
             g_onLayerRules.reset();
             g_onScreenshareState.reset();
             g_onMonitorRemoved.reset();
+            g_onRender.reset();
             removeHooks();
             unwrapHyprctl();
             releaseClosing();
@@ -113,6 +115,12 @@ namespace nsc {
             g_onMonitorRemoved   = Event::bus()->m_events.monitor.removed.listen([](PHLMONITOR mon) {
                 if (mon)
                     onMonitorRemoved(mon);
+            });
+            // An overlay of another plugin (set_overlay) is on the picture it was said for. A
+            // frame without damage draws none: the picture on the monitor stays, and so does it.
+            g_onRender = Event::bus()->m_events.render.stage.listen([](const Event::SRenderStageEvent& e) {
+                if (e.stage == RENDER_BEGIN && e.monitor && e.context && (e.monitor->m_solitaryClient || !e.context->get().m_data.finalDamage.empty()))
+                    nsc_end_overlays(e.monitor->m_id);
             });
             // windows already open when the plugin loads (hyprpm reload, config reload)
             if (const auto& ws = Desktop::windowState()) {
@@ -195,6 +203,9 @@ NSC_PUBLIC bool noshare_cover_set_rects(uint64_t client, int monitor_id, const n
 }
 NSC_PUBLIC bool noshare_cover_set_overlay(uint64_t client, int monitor_id, const noshare_cover_rect* rects, size_t count) {
     return nsc_api_set_overlay(client, monitor_id, rects, count);
+}
+NSC_PUBLIC bool noshare_cover_active() {
+    return hooked();
 }
 NSC_PUBLIC bool noshare_cover_clear_client_rects(uint64_t client) {
     return nsc_api_clear_client_rects(client);

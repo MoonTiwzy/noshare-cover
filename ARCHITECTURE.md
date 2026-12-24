@@ -93,6 +93,9 @@ legacy CUDA `nvdec` opt-in (`NSC_NVDEC=1`).
 5. Rectangles from other plugins (gloview's overview tiles) get black or the window's cover.
    While a client says that its picture lies over every window of the monitor (`set_overlay`),
    step 3 paints nothing for windows: only the rectangles and the hidden layers are covered.
+   That is said for one picture: `RENDER_BEGIN` of the next drawn frame ends it. A capture that
+   redraws the scene (transparent covers) puts what was said by (`nsc_redraw_begins`), hears
+   the clients anew while it draws, and takes the monitor's back when it is done.
 6. `nsc_end_frame`: covers untouched for >2 s during active capture trigger soft-idle (`idle(true)`)
    to release GPU/scratch buffers promptly; covers nobody showed for 5 s (including the default
    cover) are closed (for video that stops the thread); one on a captured monitor that doesn't
