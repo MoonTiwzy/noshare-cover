@@ -38,9 +38,10 @@ namespace nsc {
         const int    logical = border->borderSize();
         const double zoom    = zoomScale(mon);
         const double scale   = (std::isfinite(mon->m_scale) && mon->m_scale > 0.0) ? mon->m_scale : 1.0;
+        const double pixels  = geo.tile.x > 0 ? geo.tile.x : scale * zoom; // for a logical one
         // renderBorder takes the size in logical pixels and scales it by the monitor;
         // the zoom is ours to add, as for the box
-        const int size = safeRound(logical * zoom);
+        const int size = safeRound(logical * pixels / scale);
         if (size < 1)
             return;
         CRegion region{clip};
@@ -56,7 +57,7 @@ namespace nsc {
             const double power   = geo.roundingPower;
             const double correct = logical * (M_SQRT2 - 1) * std::max(2.0 - power, 0.0);
             data.round           = geo.round;
-            data.outerRound      = safeRound((w->presentation().rounding() + logical - correct) * scale * zoom);
+            data.outerRound      = safeRound((w->presentation().rounding() + logical - correct) * pixels);
         } else {
             data.round      = 0;
             data.outerRound = 0;

@@ -96,6 +96,9 @@ legacy CUDA `nvdec` opt-in (`NSC_NVDEC=1`).
    That is said for one picture: `RENDER_BEGIN` of the next drawn frame ends it. A capture that
    redraws the scene (transparent covers) puts what was said by (`nsc_redraw_begins`), hears
    the clients anew while it draws, and takes the monitor's back when it is done.
+   With `set_tiles` the client also lists the windows over the hidden ones, bottom to top. As on
+   the desktop (step 3), opaque ones are cut out of the covers below them and translucent ones
+   are drawn again over them, from their surfaces, at the size they have on the tile.
 6. `nsc_end_frame`: covers untouched for >2 s during active capture trigger soft-idle (`idle(true)`)
    to release GPU/scratch buffers promptly; covers nobody showed for 5 s (including the default
    cover) are closed (for video that stops the thread); one on a captured monitor that doesn't

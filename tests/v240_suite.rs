@@ -1226,7 +1226,7 @@ fn abi_v240_struct_layouts_match_header() {
     assert_eq!(size_of::<NscPlayRequest>(), 40);
     assert_eq!(offset_of!(NscPlayRequest, width), 24);
     assert_eq!(offset_of!(NscPlayRequest, rule_fps), 32);
-    assert_eq!(size_of::<NscExtraRect>(), 56);
+    assert_eq!(size_of::<NscExtraRect>(), 72);
     assert_eq!(offset_of!(NscExtraRect, fill), 48);
     assert_eq!(size_of::<NscWindowInfo>(), 32);
     assert_eq!(offset_of!(NscWindowInfo, hidden), 24);

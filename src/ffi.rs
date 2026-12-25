@@ -314,8 +314,11 @@ pub struct NscExtraRect {
     pub rounding: f64,
     /// Hyprland window address to fill with its cover, 0 = none
     pub window: u64,
-    /// 0 = black, 1 = cover of `window`
+    /// 0 = black, 1 = cover of `window`, 2 = `window` itself over the covers before it
     pub fill: u32,
+    pub group: u32,
+    pub brightness: f64,
+    pub flags: u32,
 }
 
 #[unsafe(no_mangle)]
@@ -865,6 +868,9 @@ pub unsafe extern "C" fn nsc_extra_rects(
                         rounding: r.rounding,
                         window: r.window,
                         fill: r.fill as u32,
+                        group: r.group,
+                        brightness: r.brightness,
+                        flags: r.flags,
                     }
                 };
             }
@@ -901,12 +907,16 @@ mod tests {
         assert_eq!(size_of::<NscPlayRequest>(), 40);
         assert_eq!(offset_of!(NscPlayRequest, width), 24);
         assert_eq!(offset_of!(NscPlayRequest, rule_fps), 32);
-        assert_eq!(size_of::<NscExtraRect>(), 56);
+        assert_eq!(size_of::<NscExtraRect>(), 72);
         assert_eq!(offset_of!(NscExtraRect, fill), 48);
+        assert_eq!(offset_of!(NscExtraRect, brightness), 56);
         assert_eq!(size_of::<crate::hyprctl::NscWindowInfo>(), 32);
         assert_eq!(offset_of!(crate::hyprctl::NscWindowInfo, hidden), 24);
         assert_eq!(size_of::<crate::extra::CRect>(), 56);
         assert_eq!(offset_of!(crate::extra::CRect, window), 40);
+        assert_eq!(size_of::<crate::extra::CTile>(), 72);
+        assert_eq!(offset_of!(crate::extra::CTile, group), 56);
+        assert_eq!(offset_of!(crate::extra::CTile, brightness), 64);
     }
 
     #[test]

@@ -333,6 +333,9 @@ nsc.set_rects(client, monitor_id, &r, 1);
 if (nsc.set_overlay)
     nsc.set_overlay(client, monitor_id, &r, 1);
 
+// а если на вашей картинке поверх скрытых окон лежат другие: nsc.set_tiles, все окна снизу
+// вверх (см. noshare_cover_tile). Тогда обложки лягут под эти окна
+
 // оверлей закрылся:  nsc.set_rects(client, monitor_id, NULL, 0);
 // PLUGIN_EXIT:       nsc.unregister_client(client); noshare_cover_unbind(&nsc);
 ```

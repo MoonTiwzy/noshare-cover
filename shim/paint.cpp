@@ -144,54 +144,6 @@ namespace nsc {
                 nullptr);
         }
 
-        // Rects from other plugins (noshare_cover_api.h): an overview's tiles of hidden windows.
-        // revealed: hidden windows this client sees as they are (see revealFor), tiles too.
-        void paintExtraRects(Render::CRenderContext& ctx, const PHLMONITOR& mon, const Vector2D& capturePos, const CBox& captureRect, const std::unordered_set<uintptr_t>& revealed,
-                             uintptr_t session) {
-            if (!nsc_has_extra_rects())
-                return;
-            std::array<nsc_extra_rect, 16> stackRects;
-            std::vector<nsc_extra_rect>    heapRects;
-            nsc_extra_rect*                data = stackRects.data();
-            size_t                         n    = nsc_extra_rects(mon->m_id, data, stackRects.size());
-            if (n > stackRects.size()) {
-                heapRects.resize(n);
-                data = heapRects.data();
-                n    = std::min(nsc_extra_rects(mon->m_id, data, heapRects.size()), heapRects.size());
-            }
-
-            for (size_t i = 0; i < n; ++i) {
-                const auto& r = data[i];
-                if (r.window && revealed.contains(uintptr_t(r.window)))
-                    continue;
-                if (!std::isfinite(r.x) || !std::isfinite(r.y) || !std::isfinite(r.w) || !std::isfinite(r.h))
-                    continue;
-                const double scale = (std::isfinite(mon->m_scale) && mon->m_scale > 0.0) ? mon->m_scale : 1.0;
-                const CBox   global{r.x, r.y, std::max(r.w, 1.0), std::max(r.h, 1.0)};
-                // whole pixels, outwards: CRegion cuts fractions off, and a line of the window would
-                // show along the edge of its cover. What the scale adds in the ninth digit is none.
-                const auto   exact = zoomed(mon, global.copy().translate(-mon->m_position).scale(scale)).translate(-capturePos);
-                const double left = std::floor(exact.x + 1e-3), top = std::floor(exact.y + 1e-3);
-                const CBox   box{left, top, std::ceil(exact.x + exact.w - 1e-3) - left, std::ceil(exact.y + exact.h - 1e-3) - top};
-                const int    round = safeRound(r.rounding * scale * zoomScale(mon));
-                if (!std::isfinite(box.w) || !std::isfinite(box.h) || box.w < 1 || box.h < 1 || (!captureRect.empty() && !box.overlaps(captureRect)))
-                    continue;
-
-                if (r.fill == 1) {
-                    uint64_t   cover = 0;
-                    nsc_frame  frame{};
-                    const bool ready = resolveCoverForWindowAddress(r.window, box.size(), cover, frame);
-                    // a video plays on the tile, and a cover still being opened shows up there,
-                    // also on a still screen: the pump repaints the tile as for the window
-                    if (cover)
-                        g_animBoxes.push_back({mon, global, cover, session});
-                    if (ready && drawMediaFrame(ctx, frame, box, round, 2.F, CRegion{box}, "extra rect"))
-                        continue;
-                }
-                drawBlack(ctx, box, round);
-            }
-        }
-
         // Take an opaque box out of a region, but keep its r x r corners: a rounded window
         // is transparent there, and whatever is below would show through. The window is
         // drawn again over its corners afterwards (see paintCovers).
@@ -228,7 +180,8 @@ namespace nsc {
                         return;
                     const bool main = surf == res;
                     const CBox px   = CBox{base + local, surf->m_current.size}.translate(-mon->m_position).scale(scale);
-                    const auto box  = canvas ? px.copy().translate(-*canvas) : zoomed(mon, px).translate(-capturePos);
+                    const auto box  = geo.tile.x > 0 ? CBox{geo.box.pos() + (base + local - geo.pos) * geo.tile, surf->m_current.size * geo.tile} :
+                        canvas ? px.copy().translate(-*canvas) : zoomed(mon, px).translate(-capturePos);
                     if (box.w < 1 || box.h < 1)
                         return;
                     drawSurfaceTexture(ctx, surf,
@@ -248,6 +201,174 @@ namespace nsc {
                                        clip);
                 },
                 nullptr);
+        }
+
+        // Rects from other plugins (noshare_cover_api.h): an overview's tiles of hidden windows,
+        // and of the windows over them.
+        struct STile {
+            nsc_extra_rect r;
+            PHLWINDOW      w;     // none for a cover
+            SWinGeo        geo;   // of w on the tile
+            CBox           box;   // of the cover, capture pixels
+            CBox           global;
+            CRegion        drawn; // where the cover went
+
+            bool on(const STile& below) const {
+                return !r.group || r.group == below.r.group;
+            }
+        };
+
+        // Bottom to top. revealed: hidden windows this client sees as they are (see revealFor).
+        std::vector<STile> tilesOn(const PHLMONITOR& mon, const Vector2D& capturePos, const std::unordered_set<uintptr_t>& revealed) {
+            std::vector<STile> out;
+            if (!nsc_has_extra_rects())
+                return out;
+            std::vector<nsc_extra_rect> rects(16);
+            const size_t                n = nsc_extra_rects(mon->m_id, rects.data(), rects.size());
+            if (n > rects.size()) {
+                rects.resize(n);
+                nsc_extra_rects(mon->m_id, rects.data(), rects.size());
+            } else
+                rects.resize(n);
+
+            const double                  scale  = (std::isfinite(mon->m_scale) && mon->m_scale > 0.0) ? mon->m_scale : 1.0;
+            const bool                    region = capturePos != Vector2D{};
+            std::unordered_set<uintptr_t> covered;
+            for (const auto& r : rects) {
+                if (!std::isfinite(r.x) || !std::isfinite(r.y) || !std::isfinite(r.w) || !std::isfinite(r.h))
+                    continue;
+                const CBox global{r.x, r.y, std::max(r.w, 1.0), std::max(r.h, 1.0)};
+                const auto exact = zoomed(mon, global.copy().translate(-mon->m_position).scale(scale)).translate(-capturePos);
+                if (!std::isfinite(exact.w) || !std::isfinite(exact.h) || exact.w <= 0 || exact.h <= 0)
+                    continue;
+                if (r.fill != NOSHARE_COVER_TILE_WINDOW) {
+                    if (r.window && revealed.contains(uintptr_t(r.window)))
+                        continue;
+                    // whole pixels, outwards: CRegion cuts fractions off, and a line of the window would
+                    // show along the edge of its cover. What the scale adds in the ninth digit is none.
+                    const double left = std::floor(exact.x + 1e-3), top = std::floor(exact.y + 1e-3);
+                    const CBox   box{left, top, std::ceil(exact.x + exact.w - 1e-3) - left, std::ceil(exact.y + exact.h - 1e-3) - top};
+                    if (box.w < 1 || box.h < 1)
+                        continue;
+                    covered.insert(uintptr_t(r.window));
+                    out.push_back(STile{.r = r, .box = box, .global = global});
+                    continue;
+                }
+                // Never a hidden window from its real content, nor one that the other plugin still
+                // counts as hidden: that one came as a cover before.
+                if (!r.window || covered.contains(uintptr_t(r.window)))
+                    continue;
+                const auto& all = Desktop::windowState()->windows();
+                const auto  it  = std::ranges::find_if(all, [&](const auto& w) { return reinterpret_cast<uintptr_t>(w.get()) == r.window; });
+                if (it == all.end() || !(*it)->mapped() || !(*it)->resource() || !(*it)->m_ruleApplicator || (*it)->m_ruleApplicator->noScreenShare().valueOrDefault() ||
+                    windowFade(*it) == 0.F)
+                    continue;
+                const auto& w = *it;
+                SWinGeo     g;
+                g.pos           = w->position(Desktop::View::IGeometric::GEOMETRIC_CURRENT);
+                g.size          = w->size(Desktop::View::IGeometric::GEOMETRIC_CURRENT);
+                // whole pixels, like a window on the desktop: a region would cut off the last line
+                const Vector2D from = exact.pos().round(), to = (exact.pos() + exact.size()).round();
+                g.box  = CBox{from, to - from};
+                g.area = g.box;
+                if (g.box.w < 1 || g.box.h < 1)
+                    continue;
+                g.tile          = {g.box.w / std::max(g.size.x, 5.0), g.box.h / std::max(g.size.y, 5.0)};
+                g.corner        = safeRound(r.rounding * scale * zoomScale(mon));
+                g.round         = region ? 0 : g.corner;
+                g.roundingPower = region ? 2.F : w->presentation().roundingPower();
+                g.opaque        = (r.flags & NOSHARE_COVER_TILE_OPAQUE) && windowFade(w) >= 1.F;
+                out.push_back(STile{.r = r, .w = w, .geo = g, .global = global});
+            }
+            return out;
+        }
+
+        // The windows after `from` that let nothing through, out of a region. A pixel less on every
+        // side: at their edges the other plugin's picture is mixed with what is below them.
+        void subtractTilesOver(CRegion& region, const std::vector<STile>& tiles, size_t from) {
+            for (size_t k = from + 1; k < tiles.size(); ++k) {
+                const auto& t = tiles[k];
+                if (!t.w || !t.geo.opaque || !t.on(tiles[from]))
+                    continue;
+                const auto&  b    = t.geo.box;
+                const double left = std::ceil(b.x) + 1, top = std::ceil(b.y) + 1;
+                const CBox   inner{left, top, std::floor(b.x + b.w) - 1 - left, std::floor(b.y + b.h) - 1 - top};
+                if (inner.w >= 1 && inner.h >= 1)
+                    subtractRounded(region, inner, t.geo.corner);
+            }
+        }
+
+        void paintExtraRects(Render::CRenderContext& ctx, const PHLMONITOR& mon, const Vector2D& capturePos, const CBox& captureRect, const std::unordered_set<uintptr_t>& revealed,
+                             uintptr_t session) {
+            auto         tiles = tilesOn(mon, capturePos, revealed);
+            const double scale = ((std::isfinite(mon->m_scale) && mon->m_scale > 0.0) ? mon->m_scale : 1.0) * zoomScale(mon);
+
+            // The other plugin's picture may be dimmed there, so what went over it is too: once
+            // for a group, with everything of it in place.
+            const auto dim = [&](size_t from, size_t to) {
+                CRegion above;
+                for (size_t i = to; i-- > from;) {
+                    const auto& t = tiles[i];
+                    if (t.w || t.drawn.copy().empty())
+                        continue;
+                    CRegion area{t.drawn};
+                    area.subtract(above);
+                    above.add(t.drawn);
+                    if (t.r.brightness >= 1.0 || area.empty())
+                        continue;
+                    g_pHyprRenderer->draw(
+                        ctx, CRectPassElement::SRectData{.box = t.box, .color = CHyprColor{0.F, 0.F, 0.F, float(1.0 - t.r.brightness)}, .round = safeRound(t.r.rounding * scale)}, area);
+                }
+            };
+
+            size_t first = 0; // of the group
+            for (size_t i = 0; i < tiles.size(); ++i) {
+                auto& t = tiles[i];
+                if (t.r.group != tiles[first].r.group) {
+                    dim(first, i);
+                    first = i;
+                }
+                if (t.w) {
+                    CRegion below;
+                    for (size_t k = 0; k < i; ++k)
+                        if (!tiles[k].w && t.on(tiles[k]))
+                            below.add(tiles[k].drawn);
+                    subtractTilesOver(below, tiles, i);
+                    if (below.empty())
+                        continue;
+                    CRegion region{below};
+                    region.intersect(CRegion{t.geo.box});
+                    if (!region.empty()) {
+                        NSC_TRACE("window %s: redrawn over a cover on a tile\n", windowClass(t.w).c_str());
+                        redrawWindow(ctx, t.w, t.geo, region, mon, capturePos);
+                    }
+                    if (t.r.flags & NOSHARE_COVER_TILE_BORDER)
+                        redrawBorder(ctx, t.w, t.geo, below, mon);
+                    continue;
+                }
+
+                CRegion clip{t.box};
+                if (!captureRect.empty())
+                    clip.intersect(captureRect);
+                subtractTilesOver(clip, tiles, i);
+                if (clip.empty())
+                    continue;
+                t.drawn         = clip;
+                const int round = safeRound(t.r.rounding * scale);
+                if (t.r.fill == NOSHARE_COVER_FILL_WINDOW) {
+                    uint64_t   cover = 0;
+                    nsc_frame  frame{};
+                    const bool ready = resolveCoverForWindowAddress(t.r.window, t.box.size(), cover, frame);
+                    // a video plays on the tile, and a cover still being opened shows up there,
+                    // also on a still screen: the pump repaints the tile as for the window
+                    if (cover)
+                        g_animBoxes.push_back({mon, t.global, cover, session});
+                    if (ready && drawMediaFrame(ctx, frame, t.box, round, 2.F, clip, "extra rect"))
+                        continue;
+                }
+                drawBlack(ctx, t.box, round, 2.F, clip);
+            }
+            dim(first, tiles.size());
         }
 
         bool windowPinned(const PHLWINDOW& w) {
@@ -313,6 +434,20 @@ namespace nsc {
         }
         drawBlack(ctx, box, round, roundingPower, area);
         return cover;
+    }
+
+    // Whether a window on another plugin's picture blurs a cover below it (see offscreenFor).
+    bool tilesMayBlur(const PHLMONITOR& mon, const Vector2D& capturePos, const std::unordered_set<uintptr_t>& revealed) {
+        const auto tiles = tilesOn(mon, capturePos, revealed);
+        for (size_t i = 0; i < tiles.size(); ++i) {
+            const auto& t = tiles[i];
+            if (!t.w || t.geo.opaque || t.w->m_ruleApplicator->noBlur().valueOrDefault())
+                continue;
+            for (size_t k = 0; k < i; ++k)
+                if (!tiles[k].w && t.on(tiles[k]) && tiles[k].box.overlaps(t.geo.box))
+                    return true;
+        }
+        return false;
     }
 
     // Where Hyprland draws a window among the others (renderWorkspaceWindows[Fullscreen]):

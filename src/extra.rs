@@ -13,6 +13,8 @@
 //!   the monitor (an open overview): the windows below get no covers of their own then.
 //!   It holds for the picture it was said for: the next one starts without it
 //!   (`end_overlays`), so a client that forgets it leaves nothing uncovered;
+//! - `set_tiles` is `set_overlay` for a client that also tells which windows lie over the
+//!   hidden ones on its picture, so that the covers go under them;
 //! - `unregister` removes everything the client holds (call it on plugin unload).
 //!
 //! API v1 (`nsc_api_clear_extra_rects` / `nsc_api_add_extra_rect`)
@@ -30,6 +32,8 @@ pub enum Fill {
     Black = 0,
     /// Cover of `window`; black if the window doesn't exist or has no cover.
     WindowCover = 1,
+    /// Not a cover: `window` itself is shown here, over the covers before it (tiles only).
+    Window = 2,
 }
 
 impl Fill {
@@ -52,6 +56,12 @@ pub struct CoverRect {
     /// Hyprland window address (as `address` in `hyprctl clients`), 0 = no window.
     pub window: u64,
     pub fill: Fill,
+    /// Tiles of one group lie on one another in their order, those of group 0 on all.
+    pub group: u32,
+    /// `NOSHARE_COVER_TILE_*`
+    pub flags: u32,
+    /// How bright the client shows it, 1 = as it is.
+    pub brightness: f64,
 }
 
 impl CoverRect {
@@ -64,6 +74,11 @@ impl CoverRect {
                 self.rounding.max(0.0)
             } else {
                 0.0
+            },
+            brightness: if self.brightness.is_finite() {
+                self.brightness.clamp(0.0, 1.0)
+            } else {
+                1.0
             },
             ..*self
         })
@@ -358,6 +373,9 @@ pub fn legacy_add(monitor: i64, x: f64, y: f64, w: f64, h: f64, rounding: f64) {
         rounding,
         window: 0,
         fill: Fill::Black,
+        group: 0,
+        flags: 0,
+        brightness: 1.0,
     };
     let Some(rect) = rect.sane() else { return };
     let mut c = clients();
@@ -410,6 +428,37 @@ impl From<&CRect> for CoverRect {
             rounding: r.rounding,
             window: r.window,
             fill: Fill::from_raw(r.fill),
+            group: 0,
+            flags: 0,
+            brightness: 1.0,
+        }
+    }
+}
+
+/// `noshare_cover_tile` from the public header.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct CTile {
+    pub rect: CRect,
+    pub group: u32,
+    pub flags: u32,
+    pub brightness: f64,
+}
+
+impl From<&CTile> for CoverRect {
+    fn from(t: &CTile) -> Self {
+        let rect = Self::from(&t.rect);
+        Self {
+            // only here: in a plain set it is an unknown fill, and those are black
+            fill: if t.rect.fill == Fill::Window as u32 {
+                Fill::Window
+            } else {
+                rect.fill
+            },
+            group: t.group,
+            flags: t.flags,
+            brightness: t.brightness,
+            ..rect
         }
     }
 }
@@ -443,13 +492,16 @@ pub extern "C" fn nsc_api_unregister_client(client: u64) {
 
 /// # Safety
 /// `rects` points to `count` elements (or NULL when `count == 0`).
-unsafe fn set_from_c(
+unsafe fn set_from_c<T>(
     client: u64,
     monitor_id: i32,
-    rects: *const CRect,
+    rects: *const T,
     count: usize,
     overlay: bool,
-) -> bool {
+) -> bool
+where
+    for<'a> CoverRect: From<&'a T>,
+{
     crate::ffi::guard(false, || {
         let monitor = i64::from(monitor_id);
         if count == 0 {
@@ -460,7 +512,7 @@ unsafe fn set_from_c(
         }
         // Reject physically impossible counts (e.g. negative int cast to size_t / usize::MAX)
         // before touching `rects`, avoiding both `from_raw_parts` UB and stack overreads.
-        let Some(total_bytes) = count.checked_mul(std::mem::size_of::<CRect>()) else {
+        let Some(total_bytes) = count.checked_mul(std::mem::size_of::<T>()) else {
             return false;
         };
         if total_bytes > isize::MAX as usize {
@@ -494,6 +546,18 @@ pub unsafe extern "C" fn nsc_api_set_overlay(
     count: usize,
 ) -> bool {
     unsafe { set_from_c(client, monitor_id, rects, count, true) }
+}
+
+/// # Safety
+/// `tiles` points to `count` elements (or NULL when `count == 0`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nsc_api_set_tiles(
+    client: u64,
+    monitor_id: i32,
+    tiles: *const CTile,
+    count: usize,
+) -> bool {
+    unsafe { set_from_c(client, monitor_id, tiles, count, true) }
 }
 
 #[unsafe(no_mangle)]
@@ -571,6 +635,9 @@ mod tests {
             rounding: 0.0,
             window: 0,
             fill: Fill::Black,
+            group: 0,
+            flags: 0,
+            brightness: 1.0,
         }
     }
 
@@ -671,6 +738,25 @@ mod tests {
         // unknown fill = black
         let odd = CRect { fill: 77, ..cover };
         assert!(unsafe { nsc_api_set_rects(a, 3, &odd, 1) });
+        assert_eq!(for_monitor(3)[0].fill, Fill::Black);
+
+        // tiles are an overlay, keep their order, and may be windows, which plain rects may not
+        let tile = |fill, brightness| CTile {
+            rect: CRect { fill, ..cover },
+            group: 4,
+            flags: 1,
+            brightness,
+        };
+        let tiles = [tile(1, 0.5), tile(2, f64::NAN), tile(77, 7.0)];
+        assert!(unsafe { nsc_api_set_tiles(a, 3, tiles.as_ptr(), 3) } && overlaid(3));
+        let got = for_monitor(3);
+        let fills: Vec<Fill> = got.iter().map(|t| t.fill).collect();
+        assert_eq!(fills, [Fill::WindowCover, Fill::Window, Fill::Black]);
+        let light: Vec<f64> = got.iter().map(|t| t.brightness).collect();
+        assert_eq!(light, [0.5, 1.0, 1.0]);
+        assert_eq!((got[1].group, got[1].flags), (4, 1));
+        let plain = CRect { fill: 2, ..cover };
+        assert!(unsafe { nsc_api_set_rects(a, 3, &plain, 1) } && !overlaid(3));
         assert_eq!(for_monitor(3)[0].fill, Fill::Black);
 
         // an unregistered client holds nothing and can't write

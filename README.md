@@ -338,6 +338,9 @@ nsc.set_rects(client, monitor_id, &r, 1);
 if (nsc.set_overlay)
     nsc.set_overlay(client, monitor_id, &r, 1);
 
+// and if other windows lie over the hidden ones on your picture: nsc.set_tiles, with all of
+// them bottom to top (see noshare_cover_tile). The covers then go under those windows
+
 // overlay closed:   nsc.set_rects(client, monitor_id, NULL, 0);
 // PLUGIN_EXIT:      nsc.unregister_client(client); noshare_cover_unbind(&nsc);
 ```

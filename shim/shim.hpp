@@ -263,6 +263,9 @@ namespace nsc {
         // then, but somewhere within area (capture pixels, the box otherwise)
         bool     bent = false;
         CBox     area;
+        // on another plugin's picture (see paintExtraRects): capture pixels for a logical one of
+        // the window, across and down. 0: the window itself
+        Vector2D tile;
     };
 
     // Hidden surfaces on mon with a transparent cover that this client doesn't see (after
@@ -376,6 +379,7 @@ namespace nsc {
     void           redrawBorder(Render::CRenderContext& ctx, const PHLWINDOW& w, const SWinGeo& geo, const CRegion& clip, const PHLMONITOR& mon);
     void           pruneTextures(std::chrono::steady_clock::time_point now);
     int            windowStack(const PHLWINDOW& w);
+    bool tilesMayBlur(const PHLMONITOR& mon, const Vector2D& capturePos, const std::unordered_set<uintptr_t>& revealed);
     std::optional<SWinGeo> windowGeo(const PHLWINDOW& w, const PHLMONITOR& mon, const Vector2D& capturePos);
     uint64_t paintCover(Render::CRenderContext& ctx, const SP<Render::ITexture>& image, std::string_view what, const SRuleValues& rules, const CBox& box, const Vector2D& capturePos,
                         int round, float roundingPower, const CRegion& clip = {});

@@ -407,7 +407,8 @@ namespace nsc {
             region.subtract(CBox{b.x, b.y + r, b.w, b.h - 2 * r});
         }
 
-        bool mayBlurOverCover(const PHLMONITOR& mon, const Vector2D& capturePos, const Vector2D& captureSize, const SCaptureClient& client) {
+        bool mayBlurOverCover(const PHLMONITOR& mon, const Vector2D& capturePos, const Vector2D& captureSize, const SCaptureClient& client,
+                              const std::unordered_set<uintptr_t>& revealed) {
             struct SWinEntry {
                 CBox   box;
                 CBox   area;
@@ -420,7 +421,7 @@ namespace nsc {
                 bool   blur   = false;
             };
             if (nsc_overlaid(mon->m_id))
-                return false; // no window gets a cover, see paintCovers
+                return tilesMayBlur(mon, capturePos, revealed); // no window gets a cover where it is, see paintCovers
             const auto res = mon->resources();
             const bool canSwapScene =
                 !res.expired() && res->hasMirrorFB() && !mon->isMirror() && !(g_pSessionLockManager && g_pSessionLockManager->isSessionLocked());
@@ -516,9 +517,10 @@ namespace nsc {
             return false;
         }
 
-        SP<Render::IFramebuffer> offscreenFor(const SP<Render::IFramebuffer>& target, const PHLMONITOR& mon, const Vector2D& capturePos, const SCaptureClient& client) {
+        SP<Render::IFramebuffer> offscreenFor(const SP<Render::IFramebuffer>& target, const PHLMONITOR& mon, const Vector2D& capturePos, const SCaptureClient& client,
+                                              const std::unordered_set<uintptr_t>& revealed) {
             if (!blurEnabled() || blurSize() <= 0 || !target || target->getTexture() || target->m_size.x < 1 || target->m_size.y < 1 || !mon || mon->resources().expired() ||
-                !mayBlurOverCover(mon, capturePos, target->m_size, client))
+                !mayBlurOverCover(mon, capturePos, target->m_size, client, revealed))
                 return nullptr;
             const auto format = target->m_drmFormat != DRM_FORMAT_INVALID ? target->m_drmFormat : DRM_FORMAT_ARGB8888;
             const auto res    = mon->resources();
@@ -590,7 +592,7 @@ namespace nsc {
 
                 // what is hidden and what is translucent is settled above (revealed, held)
                 const auto target = ctx.m_data.currentFB;
-                const auto off    = self->m_session ? offscreenFor(target, ctx.m_data.pMonitor.lock(), self->m_session->m_captureBox.pos(), client) : nullptr;
+                const auto off    = self->m_session ? offscreenFor(target, ctx.m_data.pMonitor.lock(), self->m_session->m_captureBox.pos(), client, revealedKeys) : nullptr;
                 if (!off) {
                     renderMonitorWithCovers(self, ctx, original, client, revealedKeys);
                     return;

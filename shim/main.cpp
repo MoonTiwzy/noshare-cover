@@ -204,6 +204,9 @@ NSC_PUBLIC bool noshare_cover_set_rects(uint64_t client, int monitor_id, const n
 NSC_PUBLIC bool noshare_cover_set_overlay(uint64_t client, int monitor_id, const noshare_cover_rect* rects, size_t count) {
     return nsc_api_set_overlay(client, monitor_id, rects, count);
 }
+NSC_PUBLIC bool noshare_cover_set_tiles(uint64_t client, int monitor_id, const noshare_cover_tile* tiles, size_t count) {
+    return nsc_api_set_tiles(client, monitor_id, tiles, count);
+}
 NSC_PUBLIC bool noshare_cover_active() {
     return hooked();
 }

@@ -92,7 +92,10 @@ typedef struct {
 typedef struct {
     double   x, y, w, h, rounding;
     uint64_t window; /* window address to fill with its cover, 0 = none */
-    uint32_t fill;   /* 0 = black, 1 = window cover */
+    uint32_t fill;   /* 0 = black, 1 = window cover, 2 = the window itself over the covers before it */
+    uint32_t group;  /* what lies on what, see noshare_cover_tile */
+    double   brightness;
+    uint32_t flags; /* NOSHARE_COVER_TILE_* */
 } nsc_extra_rect;
 
 /* One window for nsc_annotate_clients. */
@@ -127,8 +130,9 @@ NSC_ASSERT(sizeof(nsc_settings) == 56 && offsetof(nsc_settings, cpu_nv12) == 10 
            "nsc_settings layout");
 NSC_ASSERT(sizeof(nsc_play_request) == 40 && offsetof(nsc_play_request, width) == 24 && offsetof(nsc_play_request, rule_fps) == 32,
            "nsc_play_request layout");
-NSC_ASSERT(sizeof(nsc_extra_rect) == 56 && offsetof(nsc_extra_rect, fill) == 48, "nsc_extra_rect layout");
+NSC_ASSERT(sizeof(nsc_extra_rect) == 72 && offsetof(nsc_extra_rect, fill) == 48 && offsetof(nsc_extra_rect, brightness) == 56, "nsc_extra_rect layout");
 NSC_ASSERT(sizeof(noshare_cover_rect) == 56 && offsetof(noshare_cover_rect, window) == 40, "noshare_cover_rect layout");
+NSC_ASSERT(sizeof(noshare_cover_tile) == 72 && offsetof(noshare_cover_tile, group) == 56 && offsetof(noshare_cover_tile, brightness) == 64, "noshare_cover_tile layout");
 NSC_ASSERT(sizeof(nsc_window_info) == 32 && offsetof(nsc_window_info, hidden) == 24, "nsc_window_info layout");
 #undef NSC_ASSERT
 #endif
@@ -201,6 +205,7 @@ uint64_t nsc_api_register_client(const char* name);
 void     nsc_api_unregister_client(uint64_t client);
 bool     nsc_api_set_rects(uint64_t client, int monitor_id, const noshare_cover_rect* rects, size_t count);
 bool     nsc_api_set_overlay(uint64_t client, int monitor_id, const noshare_cover_rect* rects, size_t count);
+bool     nsc_api_set_tiles(uint64_t client, int monitor_id, const noshare_cover_tile* tiles, size_t count);
 bool     nsc_api_clear_client_rects(uint64_t client);
 void     nsc_api_clear_extra_rects(void);
 void     nsc_api_add_extra_rect(int monitor_id, double x, double y, double w, double h, double rounding);

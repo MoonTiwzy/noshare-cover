@@ -25,6 +25,8 @@
  *     // in every frame it is drawn into:
  *     g_nsc.set_overlay(g_client, monitor_id, r, 1);
  *
+ *     // windows that lie over hidden ones on it: g_nsc.set_tiles, see noshare_cover_tile.
+ *
  *     // overlay closed:             g_nsc.set_rects(g_client, monitor_id, NULL, 0);
  *     // unloading your plugin:      g_nsc.unregister_client(g_client); noshare_cover_unbind(&g_nsc);
  *
@@ -49,6 +51,15 @@ enum {
     NOSHARE_COVER_FILL_BLACK  = 0,
     /* Cover of `window` (per its rules or the global one). No window/cover: black. */
     NOSHARE_COVER_FILL_WINDOW = 1,
+    /* Tiles only. No cover: `window` itself is seen here, over the tiles before it. */
+    NOSHARE_COVER_TILE_WINDOW = 2,
+};
+
+enum {
+    /* Nothing below the window shows through it on your picture. */
+    NOSHARE_COVER_TILE_OPAQUE = 1,
+    /* It has its border there. */
+    NOSHARE_COVER_TILE_BORDER = 2,
 };
 
 typedef struct {
@@ -57,6 +68,21 @@ typedef struct {
     uint64_t window; /* window address, as `address` in `hyprctl clients -j`; 0 = none */
     uint32_t fill;   /* NOSHARE_COVER_FILL_* */
 } noshare_cover_rect;
+
+/* A window on your picture, for set_tiles. List them bottom to top. The covers of hidden windows
+ * then go under what lies over them: an opaque window stays as you drew it, a translucent one is
+ * drawn again over the cover.
+ * A window that is not hidden: fill NOSHARE_COVER_TILE_WINDOW, and the whole place of the
+ * window, even where your picture cuts it off (it is only drawn over covers). A hidden one: its
+ * cover's rect, cut off where your picture ends, and after it the window as above, for clients
+ * that may see it. */
+typedef struct {
+    noshare_cover_rect rect;
+    uint32_t           group;      /* tiles of a group lie on one another, and come together in the
+                                    * list; those of group 0 lie on everything before them */
+    uint32_t           flags;      /* NOSHARE_COVER_TILE_* */
+    double             brightness; /* 1: as it is, 0: black. The same for all of a group */
+} noshare_cover_tile;
 
 typedef struct {
     uint32_t version; /* as reported by the plugin */
@@ -85,6 +111,10 @@ typedef struct {
      * for itself. The rects stay until they are replaced, but the next picture starts without
      * the overlay, and the windows are covered again unless you say otherwise. */
     bool (*set_overlay)(uint64_t client, int monitor_id, const noshare_cover_rect* rects, size_t count);
+
+    /* v2, optional (NULL in older builds): set_overlay that also knows what lies over the hidden
+     * windows. With set_overlay their covers lie over everything on your picture. */
+    bool (*set_tiles)(uint64_t client, int monitor_id, const noshare_cover_tile* tiles, size_t count);
 
     /* v2, optional (NULL in older builds): whether captures are covered at all right now. Not
      * so while another plugin holds the function that noshare-cover hooks. */
@@ -144,6 +174,7 @@ static inline int noshare_cover__fill(noshare_cover_api* api, void* h) {
     NOSHARE_COVER__SYM(clear_client_rects, "noshare_cover_clear_client_rects");
     NOSHARE_COVER__SYM(set_gone_callback, "noshare_cover_set_gone_callback");
     NOSHARE_COVER__SYM(set_overlay, "noshare_cover_set_overlay");
+    NOSHARE_COVER__SYM(set_tiles, "noshare_cover_set_tiles");
     NOSHARE_COVER__SYM(active, "noshare_cover_active");
 #undef NOSHARE_COVER__SYM
 
