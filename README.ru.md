@@ -16,7 +16,8 @@
 
 </div>
 
-<p align="center"><img src="docs/preview.webp" alt="Один и тот же рабочий стол у тебя на экране и в стриме: чат там заменён на видео, убран или размыт" width="960"></p>
+<p align="center"><img src="docs/preview.webp" alt="Скрытое окно стоит на месте, а мир вокруг него меняется: в захвате оно чёрное, потом видео, пиксели, размытие, прозрачность; на твоём экране там чат" width="960"><br>
+<sub>Фото в превью, обработаны: <a href="https://commons.wikimedia.org/wiki/File:J%C3%B8lstravatnet_mars2011.jpg">озеро</a> - Cool guy, <a href="https://commons.wikimedia.org/wiki/File:3_colors_Led_bathroom_mirror.jpg">зеркало</a> - Josie-kimm, оба <a href="https://creativecommons.org/licenses/by-sa/4.0/">CC BY-SA 4.0</a></sub></p>
 
 ## Что он делает
 

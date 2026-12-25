@@ -16,7 +16,8 @@ A Hyprland plugin that shows an image, a GIF or a video in place of every
 
 </div>
 
-<p align="center"><img src="docs/preview.webp" alt="The same desktop on your screen and in the stream: the chat is a video there, or gone, or blurred" width="960"></p>
+<p align="center"><img src="docs/preview.webp" alt="A hidden window stays in one place while the world around it changes: black in the capture, then a video, pixelated, blurred, transparent; on your own screen it is a chat" width="960"><br>
+<sub>Photos in the preview, edited: <a href="https://commons.wikimedia.org/wiki/File:J%C3%B8lstravatnet_mars2011.jpg">lake</a> by Cool guy, <a href="https://commons.wikimedia.org/wiki/File:3_colors_Led_bathroom_mirror.jpg">mirror</a> by Josie-kimm, both <a href="https://creativecommons.org/licenses/by-sa/4.0/">CC BY-SA 4.0</a></sub></p>
 
 ## What it does
 
